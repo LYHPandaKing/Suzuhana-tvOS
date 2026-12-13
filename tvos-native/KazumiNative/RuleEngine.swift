@@ -30,7 +30,7 @@ struct KazumiRule: Codable {
     var chapterApiConfig: ApiConfig?
     var deprecated: Bool?
 
-    struct ApiConfig: Decodable {
+    struct ApiConfig: Codable {
         var request: Request?
         var listPath: String?
         var namePath: String?
@@ -48,7 +48,7 @@ struct KazumiRule: Codable {
         var episodeNamePath: String?
         var episodeUrlPath: String?
         var episodePage: EpisodePage?
-        struct Request: Decodable {
+        struct Request: Codable {
             var method: String?
             var url: String?
             var headers: [String: String]?
@@ -56,14 +56,14 @@ struct KazumiRule: Codable {
             var body: [String: JSONValue]?
             var bodyType: String?
         }
-        struct EpisodePage: Decodable {
+        struct EpisodePage: Codable {
             var url: String?
             var query: [String: JSONValue]?
         }
     }
 }
 
-enum JSONValue: Decodable {
+enum JSONValue: Codable {
     case string(String), number(Double), bool(Bool), null
     init(from decoder: Decoder) throws {
         let c = try decoder.singleValueContainer()
@@ -78,6 +78,15 @@ enum JSONValue: Decodable {
         case .number(let n): return n == n.rounded() ? String(Int(n)) : String(n)
         case .bool(let b): return b ? "true" : "false"
         case .null: return ""
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        switch self {
+        case .string(let v): try c.encode(v)
+        case .number(let v): try c.encode(v)
+        case .bool(let v): try c.encode(v)
+        case .null: try c.encodeNil()
         }
     }
     var any: Any {
