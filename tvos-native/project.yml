@@ -7,7 +7,9 @@ targets:
     platform: tvOS
     deploymentTarget: "16.0"
     sources:
-      - KazumiNative
+      - path: KazumiNative
+        excludes:
+          - Info.plist
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.kazumi.tvnative
