@@ -206,7 +206,46 @@ class _PopularPageState extends State<PopularPage> {
                           ],
                           builder: (context, toggle) => InkWell(
                             borderRadius: BorderRadius.circular(8),
-                            onTap: toggle,
+                            onTap: isTvOS
+                                ? () async {
+                                    // MenuAnchor focus escapes to the
+                                    // grid on tvOS; use a dialog list
+                                    // the remote can traverse instead.
+                                    final picked =
+                                        await showDialog<String>(
+                                      context: context,
+                                      builder: (context) => AlertDialog(
+                                        title: const Text('选择分类'),
+                                        content: SingleChildScrollView(
+                                          child: Column(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              for (final tag in [
+                                                '',
+                                                ...defaultAnimeTags
+                                              ])
+                                                ListTile(
+                                                  autofocus: tag ==
+                                                      popularController
+                                                          .currentTag,
+                                                  title: Text(tag.isEmpty
+                                                      ? '热门番组'
+                                                      : tag),
+                                                  selected: tag ==
+                                                      popularController
+                                                          .currentTag,
+                                                  onTap: () =>
+                                                      Navigator.of(context)
+                                                          .pop(tag),
+                                                ),
+                                            ],
+                                          ),
+                                        ),
+                                      ),
+                                    );
+                                    if (picked != null) _selectTag(picked);
+                                  }
+                                : toggle,
                             child: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
