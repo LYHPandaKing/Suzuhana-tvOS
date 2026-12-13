@@ -278,6 +278,7 @@ struct QRCodeView: View {
 
 struct UploadsView: View {
     @EnvironmentObject var uploads: UploadStore
+    @Environment(\.dismiss) var dismiss
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 28) {
@@ -309,5 +310,6 @@ struct UploadsView: View {
             }
             .padding(48)
         }
+        .onExitCommand { dismiss() }
     }
 }

@@ -11,7 +11,7 @@ import Foundation
 // XPath subset covers what the 89 rules actually use: //, /, ., *,
 // tag, [n], [@attr='v'], [contains(@attr,'v')], text(), @attr, |.
 
-struct KazumiRule: Decodable {
+struct KazumiRule: Codable {
     var name: String
     var baseURL: String?
     var searchURL: String?
@@ -410,23 +410,115 @@ enum JSONPath {
 
 // MARK: - Rule store + execution
 
-enum RuleStore {
+@MainActor
+final class RuleStore: ObservableObject {
+    static let shared = RuleStore()
     static let priority = ["giriGiriLove", "LMM", "mutefun", "AGE", "TvTFun",
                            "moonci", "mgnacg", "dalvdm", "xfdmnext", "MXdm",
                            "aafun", "akianime", "ezdmw", "7sefun", "sorani",
                            "xfdmneo", "DM84", "baimao"]
-    static let all: [KazumiRule] = {
-        guard let url = Bundle.main.url(forResource: "rules", withExtension: "json"),
-              let data = try? Data(contentsOf: url),
-              let rules = try? JSONDecoder().decode([KazumiRule].self, from: data)
-        else { return [] }
-        return rules.sorted { a, b in
+    @Published var all: [KazumiRule] = []
+    @Published var updatedAt: Date?
+    @Published var busy = false
+    @Published var status = ""
+
+    private var cacheURL: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("rules-cache.json")
+    }
+    init() {
+        if let data = try? Data(contentsOf: cacheURL),
+           let rules = try? JSONDecoder().decode([KazumiRule].self, from: data),
+           !rules.isEmpty {
+            all = Self.sorted(rules)
+        } else if let url = Bundle.main.url(forResource: "rules", withExtension: "json"),
+                  let data = try? Data(contentsOf: url),
+                  let rules = try? JSONDecoder().decode([KazumiRule].self, from: data) {
+            all = Self.sorted(rules)
+        }
+        let ts = UserDefaults.standard.double(forKey: "rulesUpdatedAt")
+        if ts > 0 { updatedAt = Date(timeIntervalSince1970: ts) }
+    }
+    static func sorted(_ rules: [KazumiRule]) -> [KazumiRule] {
+        rules.sorted { a, b in
             let ia = priority.firstIndex(of: a.name) ?? Int.max
             let ib = priority.firstIndex(of: b.name) ?? Int.max
             if ia != ib { return ia < ib }
             return a.name.lowercased() < b.name.lowercased()
         }
-    }()
+    }
+    private func persist(_ rules: [KazumiRule]) {
+        all = Self.sorted(rules)
+        if let data = try? JSONEncoder().encode(rules) {
+            try? data.write(to: cacheURL)
+        }
+        updatedAt = Date()
+        UserDefaults.standard.set(updatedAt!.timeIntervalSince1970, forKey: "rulesUpdatedAt")
+        SourceCache.shared.clear()
+    }
+    /// One-tap update from Predidit/KazumiRules on GitHub.
+    func updateFromGitHub() async {
+        busy = true; defer { busy = false }
+        status = L.t("updatingRules")
+        guard let list = await Net.json(
+                "https://api.github.com/repos/Predidit/KazumiRules/contents",
+                headers: ["User-Agent": "KazumiTV/1.0"]) as? [[String: Any]] else {
+            status = L.t("ruleUpdateFail"); return
+        }
+        let urls = list.compactMap { entry -> String? in
+            guard (entry["name"] as? String)?.hasSuffix(".json") == true else { return nil }
+            return entry["download_url"] as? String
+        }
+        var rules: [KazumiRule] = []
+        await withTaskGroup(of: KazumiRule?.self) { group in
+            for url in urls {
+                group.addTask {
+                    guard let body = await Net.get(url),
+                          let data = body.data(using: .utf8) else { return nil }
+                    return try? JSONDecoder().decode(KazumiRule.self, from: data)
+                }
+            }
+            for await rule in group { if let rule { rules.append(rule) } }
+        }
+        guard rules.count >= 10 else { status = L.t("ruleUpdateFail"); return }
+        persist(rules)
+        status = "\(L.t("rulesUpdated")) \(rules.count)"
+    }
+    /// Import from a pasted URL: a JSON array of rules replaces the
+    /// set; a single rule object merges by name.
+    func importFromURL(_ urlString: String) async {
+        busy = true; defer { busy = false }
+        status = L.t("updatingRules")
+        guard let body = await Net.get(urlString.trimmingCharacters(in: .whitespaces)),
+              let data = body.data(using: .utf8) else {
+            status = L.t("ruleUpdateFail"); return
+        }
+        if let rules = try? JSONDecoder().decode([KazumiRule].self, from: data),
+           !rules.isEmpty {
+            persist(rules)
+            status = "\(L.t("rulesUpdated")) \(rules.count)"
+        } else if let rule = try? JSONDecoder().decode(KazumiRule.self, from: data) {
+            var merged = all.filter { $0.name != rule.name }
+            merged.append(rule)
+            persist(merged)
+            status = "\(L.t("rulesUpdated")) \(merged.count)"
+        } else {
+            status = L.t("ruleUpdateFail")
+        }
+    }
+}
+
+@MainActor
+final class SourceCache {
+    static let shared = SourceCache()
+    private var store: [String: (Date, [SourceResult])] = [:]
+    func get(_ key: String) -> [SourceResult]? {
+        guard let (date, value) = store[key],
+              Date().timeIntervalSince(date) < 1800 else { return nil }
+        return value
+    }
+    func set(_ key: String, _ value: [SourceResult]) { store[key] = (Date(), value) }
+    func clear() { store = [:] }
 }
 
 enum RuleEngine {

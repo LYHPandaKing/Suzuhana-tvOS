@@ -24,6 +24,12 @@ struct BangumiItem: Identifiable, Codable, Hashable {
     var airDate: String?
     var ratingScore: Double?
     var altTitles: [String] = []
+    var titleEn: String?
+    var titleRomaji: String?
+    var titleJa: String?
+    var titleZhTw: String?
+    var summaryEn: String?
+    var summaryJa: String?
 
     struct Images: Codable, Hashable {
         var large: String?
@@ -51,7 +57,29 @@ struct BangumiItem: Identifiable, Codable, Hashable {
         airDate = try? c.decode(String.self, forKey: .airDate)
         ratingScore = nil
     }
-    var title: String { (nameCn?.isEmpty == false) ? nameCn! : name }
+    var title: String {
+        switch L.lang {
+        case .ja:
+            return titleJa ?? name
+        case .en:
+            return titleEn ?? titleRomaji ?? name
+        case .zhHant:
+            if let tw = titleZhTw, !tw.isEmpty { return tw }
+            if let cn = nameCn, !cn.isEmpty { return TitleVariants.traditional(cn) }
+            return name
+        case .zhHans:
+            if let cn = nameCn, !cn.isEmpty { return TitleVariants.simplified(cn) }
+            return name
+        }
+    }
+    var localizedSummary: String? {
+        switch L.lang {
+        case .ja: return summaryJa ?? summary
+        case .en: return summaryEn ?? summary
+        case .zhHant: return summary.map { TitleVariants.traditional($0) }
+        case .zhHans: return summary.map { TitleVariants.simplified($0) }
+        }
+    }
     var cover: URL? {
         URL(string: images?.large ?? images?.common ?? images?.medium ?? "")
     }
@@ -106,7 +134,7 @@ enum Net {
 
     static func get(_ url: String, headers: [String: String] = [:]) async -> String? {
         guard let u = URL(string: url) else { return nil }
-        var req = URLRequest(url: u, timeoutInterval: 20)
+        var req = URLRequest(url: u, timeoutInterval: 8)
         req.setValue(ua, forHTTPHeaderField: "User-Agent")
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
@@ -124,7 +152,7 @@ enum Net {
     static func postForm(_ url: String, fields: [URLQueryItem],
                          headers: [String: String] = [:]) async -> String? {
         guard let u = URL(string: url) else { return nil }
-        var req = URLRequest(url: u, timeoutInterval: 20)
+        var req = URLRequest(url: u, timeoutInterval: 8)
         req.httpMethod = "POST"
         req.setValue(ua, forHTTPHeaderField: "User-Agent")
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
@@ -140,7 +168,7 @@ enum Net {
     static func postJSON(_ url: String, body: [String: Any],
                          headers: [String: String] = [:]) async -> Any? {
         guard let u = URL(string: url) else { return nil }
-        var req = URLRequest(url: u, timeoutInterval: 20)
+        var req = URLRequest(url: u, timeoutInterval: 8)
         req.httpMethod = "POST"
         req.setValue(ua, forHTTPHeaderField: "User-Agent")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -318,6 +346,11 @@ final class AppStore: ObservableObject {
             var alts = [zh, en, romaji, ja].compactMap { $0 }
             alts.append(contentsOf: attrs["abbreviatedTitles"] as? [String] ?? [])
             item.altTitles = alts
+            item.titleEn = en
+            item.titleRomaji = romaji
+            item.titleJa = ja
+            item.titleZhTw = titles["zh_tw"] as? String
+            item.summaryEn = attrs["synopsis"] as? String
             return item
         }
     }
@@ -653,7 +686,7 @@ struct ExternalPlayer: Identifiable {
 struct CoverCard: View {
     let item: BangumiItem
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        ZStack(alignment: .bottomLeading) {
             AsyncImage(url: item.cover) { image in
                 image.resizable().aspectRatio(3 / 4, contentMode: .fill)
             } placeholder: {
@@ -662,23 +695,32 @@ struct CoverCard: View {
                     Image(systemName: "play.tv").font(.largeTitle)
                 }.aspectRatio(3 / 4, contentMode: .fill)
             }
-            .frame(width: 220, height: 293)
+            .frame(width: 240, height: 320)
             .clipped()
-            .cornerRadius(12)
-            Text(item.title).font(.headline).lineLimit(2)
-                .frame(width: 220, alignment: .leading)
-            if let score = item.ratingScore, score > 0 {
-                Text(String(format: "★ %.1f", score))
-                    .font(.subheadline).foregroundColor(.orange)
+            LinearGradient(colors: [.clear, .black.opacity(0.85)],
+                           startPoint: .center, endPoint: .bottom)
+                .frame(width: 240, height: 320)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(item.title).font(.headline).foregroundColor(.white)
+                    .lineLimit(2)
+                if let score = item.ratingScore, score > 0 {
+                    Text(String(format: "★ %.1f", score))
+                        .font(.subheadline.bold()).foregroundColor(.orange)
+                }
             }
+            .padding(14)
+            .frame(width: 240, alignment: .leading)
         }
+        .frame(width: 240, height: 320)
+        .cornerRadius(16)
+        .shadow(color: .black.opacity(0.5), radius: 12, y: 6)
     }
 }
 
 struct ItemGrid: View {
     let items: [BangumiItem]
     var body: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 240), spacing: 32)], spacing: 32) {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), spacing: 36)], spacing: 32) {
             ForEach(items) { item in
                 NavigationLink(value: item) { CoverCard(item: item) }
                     .buttonStyle(.card)
@@ -696,13 +738,20 @@ struct PlayRequest: Identifiable {
     let bgmId: Int
     let episode: Int
     var showTitle: String = ""
+    var stream: String = ""
+    var referer: String = ""
 }
 
 struct PlayerView: View {
     let request: PlayRequest
     @EnvironmentObject var store: AppStore
+    @EnvironmentObject var uploads: UploadStore
     @Environment(\.dismiss) var dismiss
     @State private var player: AVPlayer?
+    @State private var showInfo = false
+    @State private var infoText = ""
+    @State private var audioOptions: [AVMediaSelectionOption] = []
+    @State private var subtitleOptions: [AVMediaSelectionOption] = []
     @State private var danmaku: [DanmakuItem] = []
     @State private var now: Double = 0
     @State private var showCount = true
@@ -738,6 +787,55 @@ struct PlayerView: View {
                 }
                 .allowsHitTesting(false)
             }
+            VStack {
+                HStack(spacing: 20) {
+                    Spacer()
+                    Button {
+                        showInfo.toggle()
+                        if showInfo { refreshInfo() }
+                    } label: { Label(L.t("mediaInfo"), systemImage: "info.circle") }
+                    Button {
+                        Task {
+                            await uploads.downloadAndUpload(
+                                stream: request.stream.isEmpty ? request.url.absoluteString : request.stream,
+                                title: request.title, referer: request.referer)
+                        }
+                    } label: { Label(L.t("uploadToStorage"), systemImage: "icloud.and.arrow.up") }
+                    .disabled(uploads.busy)
+                }
+                if uploads.busy || !uploads.status.isEmpty {
+                    Text(uploads.status).foregroundColor(.white)
+                        .shadow(color: .black, radius: 2)
+                }
+                if showInfo {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text(infoText).font(.headline).foregroundColor(.white)
+                        if !audioOptions.isEmpty {
+                            Text(L.t("audioTrack")).font(.subheadline).foregroundColor(.secondary)
+                            HStack(spacing: 16) {
+                                ForEach(Array(audioOptions.enumerated()), id: \.offset) { _, opt in
+                                    Button(opt.displayName) { select(opt, audible: true) }
+                                }
+                            }
+                        }
+                        if !subtitleOptions.isEmpty {
+                            Text(L.t("subtitleTrack")).font(.subheadline).foregroundColor(.secondary)
+                            HStack(spacing: 16) {
+                                Button(L.t("subtitleOff")) { select(nil, audible: false) }
+                                ForEach(Array(subtitleOptions.enumerated()), id: \.offset) { _, opt in
+                                    Button(opt.displayName) { select(opt, audible: false) }
+                                }
+                            }
+                        }
+                    }
+                    .padding(28)
+                    .background(Color.black.opacity(0.75))
+                    .cornerRadius(16)
+                    .frame(maxWidth: 1100, alignment: .leading)
+                }
+                Spacer()
+            }
+            .padding(48)
         }
         .onAppear {
             let p = AVPlayer(url: request.url)
@@ -759,6 +857,32 @@ struct PlayerView: View {
             try? await Task.sleep(nanoseconds: 5_000_000_000)
             showCount = false
         }
+    }
+
+    private func refreshInfo() {
+        guard let item = player?.currentItem else { infoText = L.t("unknown"); return }
+        let size = item.presentationSize
+        var lines = ["\(request.title)"]
+        lines.append("\(L.t("resolution")): \(size.width > 0 ? "\(Int(size.width))×\(Int(size.height))" : L.t("unknown"))")
+        if let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: .audible) {
+            audioOptions = group.options
+            lines.append("\(L.t("audioTrack")): \(group.options.map(\.displayName).joined(separator: ", "))")
+        } else {
+            lines.append("\(L.t("audioTrack")): \(L.t("unknown"))")
+        }
+        if let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: .legible) {
+            subtitleOptions = group.options
+            lines.append("\(L.t("subtitleTrack")): \(group.options.isEmpty ? L.t("none") : group.options.map(\.displayName).joined(separator: ", "))")
+        } else {
+            lines.append("\(L.t("subtitleTrack")): \(L.t("none"))")
+        }
+        infoText = lines.joined(separator: "\n")
+    }
+    private func select(_ option: AVMediaSelectionOption?, audible: Bool) {
+        guard let item = player?.currentItem,
+              let group = item.asset.mediaSelectionGroup(
+                forMediaCharacteristic: audible ? .audible : .legible) else { return }
+        item.select(option, in: group)
     }
 
     private var visibleDanmaku: [DanmakuItem] {
@@ -801,8 +925,15 @@ struct DetailView: View {
     @State private var playing: PlayRequest?
     @State private var resolving = false
     @State private var selectedSource: SourceResult?
+    @State private var selectedRule: String?
+    @Environment(\.dismiss) private var dismissDetail
 
     var shown: BangumiItem { detail ?? item }
+    var groupedRules: [String] {
+        var seen: [String] = []
+        for src in sources where !seen.contains(src.rule) { seen.append(src.rule) }
+        return seen
+    }
 
     var body: some View {
         ScrollView {
@@ -824,13 +955,13 @@ struct DetailView: View {
                             Text(tags.prefix(8).joined(separator: " · "))
                                 .font(.subheadline).foregroundColor(.secondary)
                         }
-                        if let summary = shown.summary, !summary.isEmpty {
+                        if let summary = shown.localizedSummary, !summary.isEmpty {
                             Text(summary).font(.body).lineLimit(10)
                         }
                         HStack(spacing: 24) {
                             Button {
                                 // Go to source selection; never auto-play.
-                                selectedSource = nil
+                                selectedSource = nil; selectedRule = nil
                                 status = sources.isEmpty ? status : L.t("pickSourceBelow")
                             } label: {
                                 Label(L.t("startWatch"), systemImage: "play.fill")
@@ -853,13 +984,10 @@ struct DetailView: View {
                 if resolving { ProgressView(L.t("resolving")) }
 
                 if let source = selectedSource {
-                    // Step 2: episode list of the chosen source.
                     VStack(alignment: .leading, spacing: 16) {
                         HStack(spacing: 24) {
-                            Button {
-                                selectedSource = nil
-                            } label: {
-                                Label(L.t("backSources"), systemImage: "chevron.left")
+                            Button { selectedSource = nil } label: {
+                                Label(L.t("backRoads"), systemImage: "chevron.left")
                             }
                             Text("\(source.rule) · \(source.title) · \(source.road)（\(source.episodes.count) \(L.t("episodes"))）")
                                 .font(.title3.bold())
@@ -873,29 +1001,46 @@ struct DetailView: View {
                             }
                         }
                     }
-                } else {
-                    // Step 1: source list. Choosing a source only
-                    // shows its episodes; nothing plays yet.
+                } else if let rule = selectedRule {
                     VStack(alignment: .leading, spacing: 16) {
-                        ForEach(sources) { source in
-                            Button {
-                                selectedSource = source
-                                status = ""
-                            } label: {
+                        HStack(spacing: 24) {
+                            Button { selectedRule = nil } label: {
+                                Label(L.t("backSources"), systemImage: "chevron.left")
+                            }
+                            Text(rule).font(.title3.bold())
+                        }
+                        Text(L.t("pickRoad")).foregroundColor(.secondary)
+                        ForEach(sources.filter { $0.rule == rule }) { source in
+                            Button { selectedSource = source; status = "" } label: {
                                 HStack(spacing: 24) {
-                                    Image(systemName: "play.rectangle.on.rectangle")
+                                    Image(systemName: "list.bullet.rectangle")
                                     VStack(alignment: .leading, spacing: 4) {
-                                        Text("\(source.rule) · \(source.title)")
-                                            .font(.headline)
+                                        Text(source.title).font(.headline)
                                         Text("\(source.road) · \(source.episodes.count) \(L.t("episodes"))")
                                             .font(.subheadline).foregroundColor(.secondary)
                                     }
                                     Spacer()
                                     Image(systemName: "chevron.right")
-                                }
-                                .padding(.vertical, 8)
-                            }
-                            .buttonStyle(.card)
+                                }.padding(.vertical, 8)
+                            }.buttonStyle(.card)
+                        }
+                    }
+                } else {
+                    VStack(alignment: .leading, spacing: 16) {
+                        ForEach(groupedRules, id: \.self) { rule in
+                            let group = sources.filter { $0.rule == rule }
+                            Button { selectedRule = rule; status = "" } label: {
+                                HStack(spacing: 24) {
+                                    Image(systemName: "play.rectangle.on.rectangle")
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(rule).font(.headline)
+                                        Text("\(group.count) \(L.t("roads")) · \(group.first?.title ?? "")")
+                                            .font(.subheadline).foregroundColor(.secondary)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                }.padding(.vertical, 8)
+                            }.buttonStyle(.card)
                         }
                     }
                 }
@@ -913,13 +1058,25 @@ struct DetailView: View {
             }
             .padding(48)
         }
+        .background(
+            AsyncImage(url: shown.cover) { image in
+                image.resizable().aspectRatio(contentMode: .fill)
+                    .blur(radius: 60).opacity(0.35)
+            } placeholder: { Color.black }
+            .ignoresSafeArea()
+        )
         .task {
             manualKeyword = item.title
             await loadDetail()
             await loadSources(keyword: nil)
         }
+        .onExitCommand {
+            if selectedSource != nil { selectedSource = nil }
+            else if selectedRule != nil { selectedRule = nil }
+            else { dismissDetail() }
+        }
         .fullScreenCover(item: $playing) { req in
-            PlayerView(request: req).environmentObject(store)
+            PlayerView(request: req).environmentObject(store).environmentObject(uploads)
         }
         .confirmationDialog(L.t("choosePlayer"), isPresented: Binding(
             get: { picker != nil },
@@ -963,6 +1120,28 @@ struct DetailView: View {
                 common: images["common"] as? String,
                 medium: images["medium"] as? String)
         }
+        // 台灣譯名 sometimes in Bangumi infobox aliases.
+        if let infobox = obj["infobox"] as? [[String: Any]] {
+            for entry in infobox where (entry["key"] as? String)?.contains("别名") == true {
+                if let values = entry["value"] as? [[String: Any]] {
+                    for v in values {
+                        let k = v["k"] as? String ?? ""
+                        if k.contains("台") || k.contains("繁") {
+                            merged.titleZhTw = v["v"] as? String
+                        }
+                    }
+                }
+            }
+        }
+        // Fill en/romaji/ja titles + English synopsis from Kitsu.
+        if merged.titleEn == nil,
+           let found = await AppStore.kitsuSearch(merged.name).first {
+            merged.titleEn = found.titleEn
+            merged.titleRomaji = found.titleRomaji
+            merged.titleJa = found.titleJa
+            if merged.titleZhTw == nil { merged.titleZhTw = found.titleZhTw }
+            merged.summaryEn = found.summaryEn
+        }
         detail = merged
         dateText = (obj["date"] as? String) ?? item.airDate ?? ""
         if let rating = obj["rating"] as? [String: Any] {
@@ -975,23 +1154,35 @@ struct DetailView: View {
 
     func loadSources(keyword: String?) async {
         selectedSource = nil
+        selectedRule = nil
+        let cacheKey = "\(item.id)|\(keyword ?? item.title)|\(store.enabledRules.sorted().joined(separator: ","))"
+        if let cached = SourceCache.shared.get(cacheKey) {
+            sources = cached
+            loadingSources = false
+            status = cached.isEmpty ? L.t("noSource") : ""
+            return
+        }
         loadingSources = true
         status = ""
+        sources = []
         defer { loadingSources = false }
-        var variants = keyword.map { [$0, TitleVariants.simplified($0)] }
+        var variants = keyword.map { [TitleVariants.simplified($0), $0] }
             ?? TitleVariants.make(title: item.title, name: item.name)
         if keyword == nil {
-            for alt in item.altTitles where !variants.contains(alt) {
-                variants.append(alt)
+            for alt in item.altTitles {
                 let simp = TitleVariants.simplified(alt)
                 if !variants.contains(simp) { variants.append(simp) }
             }
         }
-        let rules = RuleStore.all.filter { store.enabledRules.contains($0.name) }
-        var found: [SourceResult] = []
-        // Search enabled rules in parallel; per rule try variants in
-        // order until one hits. 89 rules bundled, priority 18 on by
-        // default (more can be enabled in 我的).
+        // First pass: most likely variants only, so first results
+        // land in seconds instead of after every variant × rule.
+        variants = Array(variants.prefix(4))
+        let rules = RuleStore.shared.all.filter { store.enabledRules.contains($0.name) }
+        let order = Dictionary(uniqueKeysWithValues:
+            RuleStore.shared.all.enumerated().map { ($0.element.name, $0.offset) })
+        var seen = Set<String>()
+        // Stream results in as each rule finishes; priority rules
+        // are first in `rules` and all run in parallel (8s timeout).
         await withTaskGroup(of: [SourceResult].self) { group in
             for rule in rules {
                 group.addTask {
@@ -1002,16 +1193,16 @@ struct DetailView: View {
                     return []
                 }
             }
-            for await results in group { found.append(contentsOf: results) }
+            for await results in group {
+                let fresh = results.filter { seen.insert($0.id).inserted }
+                if !fresh.isEmpty {
+                    sources = (sources + fresh)
+                        .sorted { (order[$0.rule] ?? 999) < (order[$1.rule] ?? 999) }
+                }
+            }
         }
-        var seen = Set<String>()
-        let order = Dictionary(uniqueKeysWithValues:
-            RuleStore.all.enumerated().map { ($0.element.name, $0.offset) })
-        sources = found.filter { seen.insert($0.id).inserted }
-            .sorted { (order[$0.rule] ?? 999) < (order[$1.rule] ?? 999) }
-        if sources.isEmpty {
-            status = L.t("noSource")
-        }
+        SourceCache.shared.set(cacheKey, sources)
+        if sources.isEmpty { status = L.t("noSource") }
     }
 
     func play(_ ep: Episode, rule: String, referer: String = "") async {
@@ -1045,7 +1236,8 @@ struct DetailView: View {
                               title: "\(shown.title) \(choice.episode.name)",
                               bgmId: item.id,
                               episode: choice.episode.number,
-                              showTitle: shown.title)
+                              showTitle: shown.title,
+                              stream: choice.stream, referer: choice.referer)
     }
 }
 
@@ -1053,7 +1245,7 @@ struct DetailView: View {
 
 struct RecommendView: View {
     @EnvironmentObject var store: AppStore
-    @State private var path: [BangumiItem] = []
+    @State private var path = NavigationPath()
     var body: some View {
         NavigationStack(path: $path) {
             ScrollView {
@@ -1080,7 +1272,7 @@ struct RecommendView: View {
 
 struct TimelineView: View {
     @EnvironmentObject var store: AppStore
-    @State private var path: [BangumiItem] = []
+    @State private var path = NavigationPath()
     @State private var selectedDay: Int?
     var body: some View {
         NavigationStack(path: $path) {
@@ -1109,7 +1301,7 @@ struct TimelineView: View {
 
 struct SearchView: View {
     @EnvironmentObject var store: AppStore
-    @State private var path: [BangumiItem] = []
+    @State private var path = NavigationPath()
     @State private var query = ""
     var body: some View {
         NavigationStack(path: $path) {
@@ -1151,7 +1343,7 @@ struct SearchView: View {
 
 struct CollectView: View {
     @EnvironmentObject var store: AppStore
-    @State private var path: [BangumiItem] = []
+    @State private var path = NavigationPath()
     var body: some View {
         NavigationStack(path: $path) {
             ScrollView {
@@ -1200,7 +1392,7 @@ struct CollectView: View {
 struct MyView: View {
     @EnvironmentObject var store: AppStore
     @EnvironmentObject var uploads: UploadStore
-    @State private var path: [BangumiItem] = []
+    @State private var path = NavigationPath()
     var body: some View {
         NavigationStack(path: $path) {
             ScrollView {
@@ -1230,9 +1422,7 @@ struct MyView: View {
                         }
                     }
 
-                    NavigationLink {
-                        UploadsView()
-                    } label: {
+                    NavigationLink(value: "uploads") {
                         Label("\(L.t("myUploads")) (\(uploads.records.count))",
                               systemImage: "qrcode")
                     }
@@ -1241,25 +1431,11 @@ struct MyView: View {
                         Text(uploads.status).foregroundColor(.secondary)
                     }
 
-                    Text(L.t("sources")).font(.title2.bold()).padding(.top, 12)
-                    Text(L.t("ruleToggles")).foregroundColor(.secondary)
-                    HStack(spacing: 24) {
-                        Button(L.t("enableAll")) {
-                            store.enabledRules = Set(RuleStore.all.map { $0.name })
-                        }
-                        Button(L.t("priorityOnly")) {
-                            store.enabledRules = Set(RuleStore.priority)
-                        }
+                    NavigationLink(value: "rules") {
+                        Label("\(L.t("ruleSettings")) (\(RuleStore.shared.all.count))",
+                              systemImage: "list.bullet.rectangle")
                     }
-                    ForEach(RuleStore.all, id: \.name) { rule in
-                        Toggle(rule.name, isOn: Binding(
-                            get: { store.enabledRules.contains(rule.name) },
-                            set: { on in
-                                if on { store.enabledRules.insert(rule.name) }
-                                else { store.enabledRules.remove(rule.name) }
-                            }))
-                            .frame(maxWidth: 700)
-                    }
+                    .buttonStyle(.card)
 
                     Text(L.t("data")).font(.title2.bold()).padding(.top, 12)
                     HStack(spacing: 24) {
@@ -1272,6 +1448,9 @@ struct MyView: View {
                 .padding(48)
             }
             .navigationDestination(for: BangumiItem.self) { DetailView(item: $0) }
+            .navigationDestination(for: String.self) { route in
+                if route == "uploads" { UploadsView() } else { RulesView() }
+            }
         }
     }
 
@@ -1279,6 +1458,61 @@ struct MyView: View {
         Button(label) { store.defaultPlayer = id }
             .buttonStyle(.bordered)
             .tint(store.defaultPlayer == id ? .green : .gray)
+    }
+}
+
+struct RulesView: View {
+    @EnvironmentObject var store: AppStore
+    @ObservedObject var rules = RuleStore.shared
+    @Environment(\.dismiss) var dismiss
+    @State private var importURL = ""
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
+                Text(L.t("ruleSettings")).font(.largeTitle.bold())
+                if let updated = rules.updatedAt {
+                    Text("\(L.t("lastUpdated")): \(updated.formatted(date: .abbreviated, time: .shortened)) · \(rules.all.count)")
+                        .foregroundColor(.secondary)
+                }
+                HStack(spacing: 24) {
+                    Button(L.t("updateRulesGitHub")) {
+                        Task { await rules.updateFromGitHub() }
+                    }.disabled(rules.busy)
+                    if rules.busy { ProgressView() }
+                }
+                if !rules.status.isEmpty {
+                    Text(rules.status).foregroundColor(.secondary)
+                }
+                Text(L.t("importRuleURL")).font(.headline)
+                HStack(spacing: 24) {
+                    TextField("https://…/rule.json", text: $importURL)
+                        .frame(maxWidth: 900)
+                    Button(L.t("import")) {
+                        Task { await rules.importFromURL(importURL) }
+                    }.disabled(rules.busy || importURL.isEmpty)
+                }
+                Text(L.t("ruleToggles")).foregroundColor(.secondary)
+                HStack(spacing: 24) {
+                    Button(L.t("enableAll")) {
+                        store.enabledRules = Set(rules.all.map { $0.name })
+                    }
+                    Button(L.t("priorityOnly")) {
+                        store.enabledRules = Set(RuleStore.priority)
+                    }
+                }
+                ForEach(rules.all, id: \.name) { rule in
+                    Toggle(rule.name, isOn: Binding(
+                        get: { store.enabledRules.contains(rule.name) },
+                        set: { on in
+                            if on { store.enabledRules.insert(rule.name) }
+                            else { store.enabledRules.remove(rule.name) }
+                        }))
+                        .frame(maxWidth: 700)
+                }
+            }
+            .padding(48)
+        }
+        .onExitCommand { dismiss() }
     }
 }
 
@@ -1307,6 +1541,6 @@ struct ContentView: View {
 @main
 struct KazumiNativeApp: App {
     var body: some Scene {
-        WindowGroup { ContentView() }
+        WindowGroup { ContentView().preferredColorScheme(.dark) }
     }
 }
