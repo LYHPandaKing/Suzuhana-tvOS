@@ -18,6 +18,7 @@ import 'package:kazumi/services/storage/storage.dart';
 import 'package:kazumi/utils/constants.dart';
 import 'package:kazumi/utils/date_time.dart';
 import 'package:kazumi/utils/search_parser.dart';
+import 'package:kazumi/utils/device.dart';
 
 part 'search_filter_sheet.dart';
 part 'search_widgets.dart';
@@ -173,7 +174,21 @@ class _SearchPageState extends State<SearchPage> {
   Widget _header() => Padding(
         key: _searchHeaderKey,
         padding: EdgeInsets.only(top: _hasSearched ? 8 : 24, bottom: 16),
-        child: _searchField(),
+        child: isTvOS
+            ? Row(
+                children: [
+                  Expanded(child: _searchField()),
+                  const SizedBox(width: 12),
+                  // tvOS keyboard Done does not reliably submit;
+                  // give the remote an explicit search button.
+                  FilledButton.icon(
+                    onPressed: () => _submit(_input.text),
+                    icon: const Icon(Icons.search_rounded),
+                    label: const Text('搜索'),
+                  ),
+                ],
+              )
+            : _searchField(),
       );
 
   Widget _discovery() {
