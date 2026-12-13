@@ -71,3 +71,27 @@ jobs:
         with:
           name: tvos_outputs
           path: Kazumi_tvos_*.ipa
+      - name: Build native SwiftUI tvOS app
+        continue-on-error: true
+        run: |
+          brew install xcodegen
+          cd tvos-native
+          xcodegen generate
+          xcodebuild -project KazumiNative.xcodeproj -scheme KazumiNative \
+            -sdk appletvos -configuration Release \
+            CODE_SIGNING_ALLOWED=NO \
+            -derivedDataPath build build
+          APP=$(find build -name 'KazumiNative.app' | head -1)
+          echo "native app: $APP"
+          mkdir -p PayloadNative
+          cp -R "$APP" PayloadNative/KazumiNative.app
+          mv PayloadNative Payload
+          zip -q -r ../KazumiTV_native_no_sign.ipa Payload
+          rm -rf Payload
+      - name: Upload native tvOS build
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tvos_native_outputs
+          path: KazumiTV_native_*.ipa
+          if-no-files-found: ignore

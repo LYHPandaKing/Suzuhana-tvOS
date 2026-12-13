@@ -1,0 +1,19 @@
+name: KazumiNative
+options:
+  bundleIdPrefix: com.example
+targets:
+  KazumiNative:
+    type: application
+    platform: tvOS
+    deploymentTarget: "15.0"
+    sources:
+      - KazumiNative
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.kazumi.tvnative
+        PRODUCT_NAME: KazumiNative
+        INFOPLIST_FILE: KazumiNative/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        TARGETED_DEVICE_FAMILY: "3"
+        SWIFT_VERSION: "5.0"
+        CODE_SIGNING_ALLOWED: NO
