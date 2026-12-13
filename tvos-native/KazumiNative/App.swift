@@ -267,7 +267,10 @@ final class AppStore: ObservableObject {
     func isFavourite(_ item: BangumiItem) -> Bool { favourites.contains { $0.id == item.id } }
     func toggleFavourite(_ item: BangumiItem) {
         if isFavourite(item) { favourites.removeAll { $0.id == item.id } }
-        else { favourites.insert(item, at: 0) }
+        else {
+            favourites.insert(item, at: 0)
+            Task { await BangumiSync.shared.syncFavourite(subjectId: item.id) }
+        }
     }
     static func progressKey(bgmId: Int, episodeName: String) -> String {
         "\(bgmId)|\(episodeName)"
@@ -286,6 +289,14 @@ final class AppStore: ObservableObject {
             $0.item.id == bgmId && $0.episodeName == episodeName
         }) {
             history[idx].position = progress[key]
+        }
+        // Mostly watched: sync the episode to Bangumi (once).
+        if duration > 0 && seconds / duration >= 0.8 {
+            let number = Int(episodeName.filter { $0.isNumber }) ?? 0
+            Task {
+                await BangumiSync.shared.syncWatched(
+                    subjectId: bgmId, episodeNumber: number)
+            }
         }
     }
     func recordHistory(item: BangumiItem, episode: Episode, rule: String) {
@@ -799,17 +810,38 @@ enum Danmaku {
     }
 
     static func fetch(title: String, episode: Int) async -> [DanmakuItem] {
-        for keyword in [TitleVariants.simplified(title), title] {
+        // Auto-match by show title + episode number; try title
+        // variants and pick the closest title, not just the first.
+        var keywords: [String] = []
+        for kw in [TitleVariants.simplified(title), title,
+                   TitleVariants.traditional(title)] {
+            if !keywords.contains(kw) { keywords.append(kw) }
+        }
+        for keyword in keywords {
             let matches = await search(keyword)
-            guard let first = matches.first else { continue }
-            let eps = await episodes(animeId: first.id)
-            let match = eps.first { $0.number == episode }
-                ?? (episode >= 1 && episode <= eps.count ? eps[episode - 1] : nil)
-            let resolvedId = match?.id ?? first.id * 10000 + episode
-            let items = await comments(episodeId: resolvedId)
-            if !items.isEmpty { return items }
+            let target = TitleVariants.simplified(title)
+            let ranked = matches.sorted {
+                similarity(TitleVariants.simplified($0.title), target)
+                    > similarity(TitleVariants.simplified($1.title), target)
+            }
+            for candidate in ranked.prefix(3) {
+                let eps = await episodes(animeId: candidate.id)
+                let match = eps.first { $0.number == episode }
+                    ?? (episode >= 1 && episode <= eps.count ? eps[episode - 1] : nil)
+                let resolvedId = match?.id ?? candidate.id * 10000 + episode
+                let items = await comments(episodeId: resolvedId)
+                if !items.isEmpty { return items }
+            }
         }
         return []
+    }
+
+    private static func similarity(_ a: String, _ b: String) -> Int {
+        if a == b { return 1000 }
+        var score = 0
+        if a.contains(b) || b.contains(a) { score += 500 }
+        score += Set(a).intersection(Set(b)).count
+        return score
     }
 }
 
@@ -849,12 +881,15 @@ struct MarqueeText: View {
     @State private var offset: CGFloat = 0
     var body: some View {
         GeometryReader { geo in
-            Text(text).font(.headline).lineLimit(1).fixedSize()
+            Text(text)
+                .font(.system(size: 25, weight: .semibold))
+                .lineLimit(1).fixedSize()
+                .frame(height: geo.size.height, alignment: .center)
                 .offset(x: offset)
                 .onAppear {
                     // Scroll only when the title is wider than the card.
                     let width = (text as NSString).size(
-                        withAttributes: [.font: UIFont.preferredFont(forTextStyle: .headline)]).width
+                        withAttributes: [.font: UIFont.systemFont(ofSize: 25, weight: .semibold)]).width
                     let overflow = width - geo.size.width
                     guard overflow > 0 else { return }
                     withAnimation(.linear(duration: Double(overflow) / 30)
@@ -863,7 +898,7 @@ struct MarqueeText: View {
                     }
                 }
         }
-        .frame(height: 26)
+        .frame(height: 40)
         .clipped()
     }
 }
@@ -921,6 +956,7 @@ struct PlayRequest: Identifiable {
     var stream: String = ""
     var referer: String = ""
     var episodeName: String = ""
+    var episodeTitle: String = ""
     var resumeTime: Double = 0
 }
 
@@ -1257,6 +1293,8 @@ struct EpisodeListView: View {
     @State private var playing: PlayRequest?
     @State private var resolving = false
     @State private var status = ""
+    @State private var resumeAsk: Episode?
+    @State private var pendingResume: Double = 0
     @FocusState private var focusedEpisode: String?
 
     var body: some View {
@@ -1272,7 +1310,11 @@ struct EpisodeListView: View {
                     ForEach(source.episodes) { ep in
                         let pos = store.resumePosition(bgmId: item.id, episodeName: ep.name)
                         Button {
-                            Task { await play(ep) }
+                            if pos > 5 {
+                                resumeAsk = ep
+                            } else {
+                                Task { await play(ep, resume: 0) }
+                            }
                         } label: {
                             VStack(spacing: 4) {
                                 Text(ep.name)
@@ -1291,6 +1333,22 @@ struct EpisodeListView: View {
         }
         .onAppear {
             if focusedEpisode == nil { focusedEpisode = source.episodes.first?.id }
+        }
+        .confirmationDialog(L.t("resumePrompt"), isPresented: Binding(
+            get: { resumeAsk != nil },
+            set: { if !$0 { resumeAsk = nil } })) {
+            if let ep = resumeAsk {
+                let pos = store.resumePosition(bgmId: item.id, episodeName: ep.name)
+                Button("\(L.t("resumeContinue")) \(Self.mmss(pos))") {
+                    resumeAsk = nil
+                    Task { await play(ep, resume: pos) }
+                }
+                Button(L.t("fromStart")) {
+                    resumeAsk = nil
+                    Task { await play(ep, resume: 0) }
+                }
+            }
+            Button(L.t("cancel"), role: .cancel) { resumeAsk = nil }
         }
         .fullScreenCover(item: $playing) { req in
             PlayerView(request: req).environmentObject(store).environmentObject(uploads)
@@ -1329,7 +1387,7 @@ struct EpisodeListView: View {
         return String(format: "%d:%02d", total / 60, total % 60)
     }
 
-    func play(_ ep: Episode) async {
+    func play(_ ep: Episode, resume: Double) async {
         resolving = true
         status = ""
         defer { resolving = false }
@@ -1339,6 +1397,7 @@ struct EpisodeListView: View {
         }
         store.recordHistory(item: item, episode: ep, rule: source.rule)
         let choice = (episode: ep, rule: source.rule, stream: stream, referer: source.referer)
+        pendingResume = resume
         switch store.defaultPlayer {
         case "internal":
             startInternal(choice)
@@ -1363,8 +1422,8 @@ struct EpisodeListView: View {
                               showTitle: item.title,
                               stream: choice.stream, referer: choice.referer,
                               episodeName: choice.episode.name,
-                              resumeTime: store.resumePosition(
-                                bgmId: item.id, episodeName: choice.episode.name))
+                              episodeTitle: source.title,
+                              resumeTime: pendingResume)
     }
 }
 
@@ -1396,8 +1455,6 @@ struct RecommendView: View {
                         ItemGrid(items: store.prevSeasonItems)
                     } else {
                         Text(L.t("recentUpdates")).font(.largeTitle.bold())
-                        Text(L.t("recentNote"))
-                            .font(.subheadline).foregroundColor(.secondary)
                         ItemGrid(items: store.recentItems)
                     }
                 }
@@ -1499,8 +1556,6 @@ struct SearchView: View {
                     HStack(spacing: 24) {
                         Button(L.t("applyFilter")) { Task { await runSearch() } }
                             .disabled(!hasFilter)
-                        Text(L.t("filterNote"))
-                            .font(.subheadline).foregroundColor(.secondary)
                     }
 
                     if store.loading { ProgressView(L.t("searching")) }
@@ -1649,6 +1704,11 @@ struct MyView: View {
                         Text(uploads.status).foregroundColor(.secondary)
                     }
 
+                    NavigationLink(value: "bangumi") {
+                        Label(L.t("bangumiAccount"), systemImage: "person.crop.circle.badge.checkmark")
+                    }
+                    .buttonStyle(.card)
+
                     NavigationLink(value: "rules") {
                         Label("\(L.t("ruleSettings")) (\(RuleStore.shared.all.count))",
                               systemImage: "list.bullet.rectangle")
@@ -1660,8 +1720,6 @@ struct MyView: View {
                         Button(L.t("clearHistory"), role: .destructive) { store.history = [] }
                         Button(L.t("clearFav"), role: .destructive) { store.favourites = [] }
                     }
-                    Text(L.t("about"))
-                        .font(.subheadline).foregroundColor(.secondary)
                 }
                 .padding(48)
             }
@@ -1670,6 +1728,7 @@ struct MyView: View {
                 switch route {
                 case "uploads": UploadsView()
                 case "danmaku": DanmakuSettingsView()
+                case "bangumi": BangumiAccountView()
                 default: RulesView()
                 }
             }
@@ -1713,7 +1772,6 @@ struct RulesView: View {
                         Task { await rules.importFromURL(importURL) }
                     }.disabled(rules.busy || importURL.isEmpty)
                 }
-                Text(L.t("ruleToggles")).foregroundColor(.secondary)
                 HStack(spacing: 24) {
                     Button(L.t("enableAll")) {
                         store.enabledRules = Set(rules.all.map { $0.name })

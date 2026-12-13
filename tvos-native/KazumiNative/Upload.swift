@@ -22,6 +22,7 @@ final class UploadStore: ObservableObject {
     @Published var records: [UploadRecord] = [] { didSet { save() } }
     @Published var busy = false
     @Published var status = ""
+    @Published var progressPercent: Int? = nil
     private var loaded = false
 
     init() {
@@ -39,19 +40,30 @@ final class UploadStore: ObservableObject {
     func downloadAndUpload(stream: String, title: String, referer: String) async {
         guard !busy else { return }
         busy = true
-        defer { busy = false }
+        defer { busy = false; progressPercent = nil }
         do {
-            status = L.t("downloading") + "…"
+            progressPercent = 0
+            status = "\(L.t("downloading")) 0%"
             let (file, filename, contentType) = try await Self.download(
-                stream: stream, title: title, referer: referer) { [weak self] done, total in
+                stream: stream, title: title, referer: referer) { [weak self] fraction in
                 Task { @MainActor in
-                    self?.status = "\(L.t("downloading")) \(done)/\(total)"
+                    let pct = Int((fraction * 100).rounded())
+                    self?.progressPercent = pct
+                    self?.status = "\(L.t("downloading")) \(pct)%"
                 }
             }
             defer { try? FileManager.default.removeItem(at: file) }
-            status = L.t("uploading") + "…"
-            let record = try await Self.upload(file: file, filename: filename,
-                                               contentType: contentType, title: title)
+            progressPercent = 0
+            status = "\(L.t("uploading")) 0%"
+            let record = try await Self.upload(
+                file: file, filename: filename,
+                contentType: contentType, title: title) { [weak self] fraction in
+                Task { @MainActor in
+                    let pct = Int((fraction * 100).rounded())
+                    self?.progressPercent = pct
+                    self?.status = "\(L.t("uploading")) \(pct)%"
+                }
+            }
             records.insert(record, at: 0)
             status = L.t("uploadDone")
         } catch {
@@ -69,7 +81,7 @@ final class UploadStore: ObservableObject {
     }
 
     static func download(stream: String, title: String, referer: String,
-                         progress: @escaping (Int, Int) -> Void) async throws
+                         progress: @escaping (Double) -> Void) async throws
         -> (URL, String, String) {
         let safeTitle = title.components(separatedBy: CharacterSet(charactersIn: "/\\:*?\"<>|"))
             .joined(separator: " ")
@@ -104,18 +116,20 @@ final class UploadStore: ObservableObject {
             defer { try? handle.close() }
             for (i, segment) in segments.enumerated() {
                 let url = absolute(segment, base: playlistURL)
-                let data = try await fetchData(url, headers: headers)
+                let data = try await fetchData(url, headers: headers) { fraction in
+                    progress((Double(i) + fraction) / Double(segments.count))
+                }
                 try handle.write(contentsOf: data)
-                progress(i + 1, segments.count)
+                progress(Double(i + 1) / Double(segments.count))
             }
             return (out, "\(safeTitle).ts", "video/mp2t")
         }
 
         let ext = URL(string: stream)?.pathExtension.lowercased() ?? "mp4"
         let out = tmp.appendingPathComponent("\(safeTitle).\(ext.isEmpty ? "mp4" : ext)")
-        let data = try await fetchData(stream, headers: headers)
+        let data = try await fetchData(stream, headers: headers, progress: progress)
         try data.write(to: out)
-        progress(1, 1)
+        progress(1)
         return (out, out.lastPathComponent, ext == "mkv" ? "video/x-matroska" : "video/mp4")
     }
 
@@ -132,15 +146,23 @@ final class UploadStore: ObservableObject {
         return text
     }
 
-    static func fetchData(_ url: String, headers: [String: String]) async throws -> Data {
+    static func fetchData(_ url: String, headers: [String: String],
+                          progress: ((Double) -> Void)? = nil) async throws -> Data {
         guard let u = URL(string: url) else { throw UploadError.message("URL 無效") }
-        var req = URLRequest(url: u, timeoutInterval: 60)
+        var req = URLRequest(url: u, timeoutInterval: 3600)
         req.setValue(Net.ua, forHTTPHeaderField: "User-Agent")
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let delegate = TransferProgressDelegate()
+        delegate.onDownload = progress
+        let session = URLSession(configuration: .default, delegate: delegate,
+                                 delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        let (fileURL, resp) = try await session.download(for: req)
+        let data = try Data(contentsOf: fileURL)
         if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw UploadError.message("HTTP \(http.statusCode)")
         }
+        progress?(1)
         return data
     }
 
@@ -170,7 +192,9 @@ final class UploadStore: ObservableObject {
     }
 
     static func upload(file: URL, filename: String, contentType: String,
-                       title: String) async throws -> UploadRecord {
+                       title: String,
+                       progress: @escaping (Double) -> Void = { _ in })
+        async throws -> UploadRecord {
         let size = (try FileManager.default.attributesOfItem(atPath: file.path)[.size]
             as? NSNumber)?.intValue ?? 0
         guard size > 0 else { throw UploadError.message("檔案是空的") }
@@ -181,13 +205,19 @@ final class UploadStore: ObservableObject {
             throw UploadError.message("storage.to init 沒有 r2_key")
         }
         if (initResp["type"] as? String) == "multipart" {
-            try await uploadMultipart(file: file, initResp: initResp)
+            try await uploadMultipart(file: file, initResp: initResp, progress: progress)
         } else if let uploadURL = initResp["upload_url"] as? String,
                   let url = URL(string: uploadURL) {
             var req = URLRequest(url: url, timeoutInterval: 3600)
             req.httpMethod = "PUT"
             req.setValue(contentType, forHTTPHeaderField: "Content-Type")
-            let (_, resp) = try await URLSession.shared.upload(for: req, fromFile: file)
+            let delegate = TransferProgressDelegate()
+            delegate.onUpload = progress
+            let session = URLSession(configuration: .default, delegate: delegate,
+                                     delegateQueue: nil)
+            defer { session.finishTasksAndInvalidate() }
+            let (_, resp) = try await session.upload(for: req, fromFile: file)
+            progress(1)
             if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
                 throw UploadError.message("PUT HTTP \(http.statusCode)")
             }
@@ -207,7 +237,8 @@ final class UploadStore: ObservableObject {
                             date: Date())
     }
 
-    static func uploadMultipart(file: URL, initResp: [String: Any]) async throws {
+    static func uploadMultipart(file: URL, initResp: [String: Any],
+                                progress: @escaping (Double) -> Void = { _ in }) async throws {
         guard let uploadId = initResp["upload_id"] as? String,
               let partSize = (initResp["part_size"] as? NSNumber)?.intValue,
               let totalParts = (initResp["total_parts"] as? NSNumber)?.intValue
@@ -236,7 +267,15 @@ final class UploadStore: ObservableObject {
             let chunk = try handle.read(upToCount: partSize) ?? Data()
             var req = URLRequest(url: url, timeoutInterval: 3600)
             req.httpMethod = "PUT"
-            let (_, resp) = try await URLSession.shared.upload(for: req, from: chunk)
+            let delegate = TransferProgressDelegate()
+            delegate.onUpload = { fraction in
+                progress((Double(part - 1) + fraction) / Double(totalParts))
+            }
+            let session = URLSession(configuration: .default, delegate: delegate,
+                                     delegateQueue: nil)
+            let (_, resp) = try await session.upload(for: req, from: chunk)
+            session.finishTasksAndInvalidate()
+            progress(Double(part) / Double(totalParts))
             guard let http = resp as? HTTPURLResponse,
                   (200..<300).contains(http.statusCode),
                   let etag = http.value(forHTTPHeaderField: "ETag") else {
@@ -247,6 +286,30 @@ final class UploadStore: ObservableObject {
         _ = try await apiJSON("/upload/complete-multipart", body: [
             "upload_id": uploadId, "parts": parts,
         ])
+    }
+}
+
+/// Byte-level transfer progress for download/upload percentages.
+final class TransferProgressDelegate: NSObject, URLSessionTaskDelegate,
+                                      URLSessionDownloadDelegate {
+    var onDownload: ((Double) -> Void)?
+    var onUpload: ((Double) -> Void)?
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didFinishDownloadingTo location: URL) {}
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64,
+                    totalBytesWritten: Int64,
+                    totalBytesExpectedToWrite: Int64) {
+        guard totalBytesExpectedToWrite > 0 else { return }
+        onDownload?(min(1, Double(totalBytesWritten)
+                        / Double(totalBytesExpectedToWrite)))
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didSendBodyData bytesSent: Int64,
+                    totalBytesSent: Int64,
+                    totalBytesExpectedToSend: Int64) {
+        guard totalBytesExpectedToSend > 0 else { return }
+        onUpload?(min(1, Double(totalBytesSent) / Double(totalBytesExpectedToSend)))
     }
 }
 
@@ -287,6 +350,10 @@ struct UploadsView: View {
                     HStack(spacing: 16) {
                         if uploads.busy { ProgressView() }
                         Text(uploads.status).foregroundColor(.secondary)
+                    }
+                    if let pct = uploads.progressPercent {
+                        ProgressView(value: Double(pct), total: 100)
+                            .frame(maxWidth: 700)
                     }
                 }
                 if uploads.records.isEmpty {

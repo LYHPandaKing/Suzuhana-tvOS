@@ -9,6 +9,8 @@ struct DanmakuSettingsView: View {
     // In-player extras
     var inPlayer = false
     var danmakuCount = 0
+    var initialKeyword = ""
+    var initialEpisode = 0
     var onRematch: (([DanmakuItem]) -> Void)? = nil
 
     @State private var newKeyword = ""
@@ -27,6 +29,59 @@ struct DanmakuSettingsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
                 Text(L.t("danmakuSettings")).font(.largeTitle.bold())
+
+                if inPlayer {
+                    // Search / re-match first, then display settings.
+                    Text("\(L.t("danmakuLoaded")): \(danmakuCount) \(L.t("countUnit"))")
+                        .font(.headline)
+                    Text(L.t("rematchDanmaku")).font(.headline)
+                    HStack(spacing: 20) {
+                        TextField(L.t("danmakuSearchHint"), text: $rematchKeyword)
+                            .frame(maxWidth: 700)
+                        Button(L.t("search")) {
+                            Task { await searchRematch() }
+                        }
+                        .disabled(busy || rematchKeyword.trimmingCharacters(in: .whitespaces).isEmpty)
+                        if busy { ProgressView() }
+                    }
+                    if !rematchStatus.isEmpty {
+                        Text(rematchStatus).foregroundColor(.secondary)
+                    }
+                    if !matches.isEmpty && episodeMatches.isEmpty {
+                        Text(L.t("pickDanmakuAnime")).foregroundColor(.secondary)
+                        ForEach(matches) { match in
+                            Button {
+                                Task { await pickAnime(match) }
+                            } label: {
+                                HStack {
+                                    Text(match.title)
+                                    Spacer()
+                                    Text("\(match.episodeCount) \(L.t("episodes"))")
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                            .buttonStyle(.card)
+                        }
+                    }
+                    if !episodeMatches.isEmpty {
+                        Text(L.t("pickDanmakuEpisode")).foregroundColor(.secondary)
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 16)],
+                                  alignment: .leading, spacing: 16) {
+                            ForEach(episodeMatches) { ep in
+                                Button {
+                                    Task { await pickEpisode(ep) }
+                                } label: {
+                                    Text(ep.title.isEmpty ? "\(ep.number)" : ep.title)
+                                        .fontWeight(ep.number == initialEpisode ? .bold : .regular)
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(ep.number == initialEpisode ? .green : .gray)
+                                .disabled(busy)
+                            }
+                        }
+                    }
+                    Divider()
+                }
 
                 Group {
                     Toggle(L.t("danmakuEnabled"), isOn: binding(\.enabled))
@@ -91,54 +146,16 @@ struct DanmakuSettingsView: View {
                 Text("\(Danmaku.sourceName)\n\(Danmaku.sourceAddress)")
                     .foregroundColor(.secondary)
 
-                if inPlayer {
-                    Divider()
-                    Text("\(L.t("danmakuLoaded")): \(danmakuCount) \(L.t("countUnit"))")
-                        .font(.headline)
-                    Text(L.t("rematchDanmaku")).font(.headline)
-                    HStack(spacing: 20) {
-                        TextField(L.t("danmakuSearchHint"), text: $rematchKeyword)
-                            .frame(maxWidth: 700)
-                        Button(L.t("search")) {
-                            Task { await searchRematch() }
-                        }
-                        .disabled(busy || rematchKeyword.trimmingCharacters(in: .whitespaces).isEmpty)
-                        if busy { ProgressView() }
-                    }
-                    if !rematchStatus.isEmpty {
-                        Text(rematchStatus).foregroundColor(.secondary)
-                    }
-                    if !matches.isEmpty && episodeMatches.isEmpty {
-                        Text(L.t("pickDanmakuAnime")).foregroundColor(.secondary)
-                        ForEach(matches) { match in
-                            Button {
-                                Task { await pickAnime(match) }
-                            } label: {
-                                HStack {
-                                    Text(match.title)
-                                    Spacer()
-                                    Text("\(match.episodeCount) \(L.t("episodes"))")
-                                        .foregroundColor(.secondary)
-                                }
-                            }
-                            .buttonStyle(.card)
-                        }
-                    }
-                    if !episodeMatches.isEmpty {
-                        Text(L.t("pickDanmakuEpisode")).foregroundColor(.secondary)
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 16)],
-                                  alignment: .leading, spacing: 16) {
-                            ForEach(episodeMatches) { ep in
-                                Button(ep.title.isEmpty ? "\(ep.number)" : ep.title) {
-                                    Task { await pickEpisode(ep) }
-                                }
-                                .disabled(busy)
-                            }
-                        }
-                    }
-                }
             }
             .padding(48)
+        }
+        .onAppear {
+            // Inherit current show title + episode; prefill and
+            // search automatically so nothing needs retyping.
+            if inPlayer && rematchKeyword.isEmpty && !initialKeyword.isEmpty {
+                rematchKeyword = initialKeyword
+                Task { await searchRematch() }
+            }
         }
     }
 
@@ -361,6 +378,20 @@ struct PlayerView: View {
             .ignoresSafeArea()
 
             VStack(alignment: .leading, spacing: 10) {
+                if showCount {
+                    Text(L.t("nowPlaying"))
+                        .font(.subheadline).foregroundColor(.white.opacity(0.8))
+                        .shadow(color: .black, radius: 2)
+                    Text(request.showTitle.isEmpty ? request.title : request.showTitle)
+                        .font(.title2.bold()).foregroundColor(.white)
+                        .shadow(color: .black, radius: 2)
+                    Text(request.episodeTitle.isEmpty
+                         || request.episodeTitle == request.showTitle
+                         ? request.episodeName
+                         : "\(request.episodeName) · \(request.episodeTitle)")
+                        .font(.headline).foregroundColor(.white)
+                        .shadow(color: .black, radius: 2)
+                }
                 if showCount && store.danmakuOn {
                     Text("\(L.t("danmakuCount")) \(danmaku.count) \(L.t("countUnit"))")
                         .font(.headline).foregroundColor(.white)
@@ -374,6 +405,10 @@ struct PlayerView: View {
                 if uploads.busy || !uploads.status.isEmpty {
                     Text(uploads.status).foregroundColor(.white)
                         .shadow(color: .black, radius: 2)
+                    if let pct = uploads.progressPercent {
+                        ProgressView(value: Double(pct), total: 100)
+                            .frame(width: 520)
+                    }
                 }
             }
             .padding(.leading, 60).padding(.top, 40)
@@ -385,7 +420,9 @@ struct PlayerView: View {
             case .info:
                 MediaInfoView(title: request.title, player: playerRef)
             case .danmaku:
-                DanmakuSettingsView(inPlayer: true, danmakuCount: danmaku.count) { items in
+                DanmakuSettingsView(inPlayer: true, danmakuCount: danmaku.count,
+                                    initialKeyword: request.showTitle,
+                                    initialEpisode: request.episode) { items in
                     danmaku = items
                 }
                 .environmentObject(store)
@@ -396,7 +433,7 @@ struct PlayerView: View {
                 danmaku = await Danmaku.fetch(title: request.showTitle,
                                               episode: request.episode)
             }
-            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
             showCount = false
         }
     }
@@ -484,7 +521,16 @@ struct PlayerControllerView: UIViewControllerRepresentable {
     }
 
     func makeUIViewController(context: Context) -> AVPlayerViewController {
-        let player = AVPlayer(url: request.url)
+        let item = AVPlayerItem(url: request.url)
+        let titleMeta = AVMutableMetadataItem()
+        titleMeta.identifier = .commonIdentifierTitle
+        titleMeta.value = (request.showTitle.isEmpty
+            ? request.title : request.showTitle) as NSString
+        let subtitleMeta = AVMutableMetadataItem()
+        subtitleMeta.identifier = .iTunesMetadataTrackSubTitle
+        subtitleMeta.value = request.episodeName as NSString
+        item.externalMetadata = [titleMeta, subtitleMeta]
+        let player = AVPlayer(playerItem: item)
         context.coordinator.player = player
         let vc = AVPlayerViewController()
         vc.player = player
