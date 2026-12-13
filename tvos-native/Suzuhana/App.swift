@@ -125,7 +125,30 @@ struct DanmakuItem: Identifiable {
     let time: Double
     let type: Int
     let color: Int
-    let text: String
+    var text: String
+}
+
+/// Simplified ⇄ Traditional conversion for danmaku text.
+enum DanmakuTextConversion: String, Codable, CaseIterable {
+    case none, toTraditional, toSimplified
+
+    func convert(_ s: String) -> String {
+        switch self {
+        case .none: return s
+        case .toTraditional: return TitleVariants.traditional(s)
+        case .toSimplified: return TitleVariants.simplified(s)
+        }
+    }
+
+    /// Default follows the app language: Traditional UI converts
+    /// Simplified danmaku to Traditional, and vice versa.
+    static func defaultFor(_ language: AppLanguage) -> DanmakuTextConversion {
+        switch language {
+        case .zhHant: return .toTraditional
+        case .zhHans: return .toSimplified
+        case .en, .ja: return .none
+        }
+    }
 }
 
 // MARK: - Networking helpers
@@ -197,6 +220,10 @@ struct DanmakuSettings: Codable, Equatable {
     var fontSize: Double = 34
     var opacity: Double = 0.9
     var blockedKeywords: [String] = []
+    /// Optional so settings saved by older builds still decode;
+    /// nil means "not chosen yet" and follows the app language
+    /// (see AppStore.resolvedDanmakuSettings).
+    var textConversion: DanmakuTextConversion? = nil
 }
 
 // MARK: - App store (catalogue, favourites, history, settings)
@@ -218,6 +245,15 @@ final class AppStore: ObservableObject {
         didSet { save(danmakuSettings, "danmakuSettings") }
     }
     var danmakuOn: Bool { danmakuSettings.enabled }
+    /// Settings with the text-conversion default resolved: until
+    /// the user picks one explicitly, it follows the app language.
+    var resolvedDanmakuSettings: DanmakuSettings {
+        var s = danmakuSettings
+        if s.textConversion == nil {
+            s.textConversion = DanmakuTextConversion.defaultFor(language)
+        }
+        return s
+    }
     @Published var progress: [String: Double] = [:] {
         didSet { save(progress, "progress") }
     }

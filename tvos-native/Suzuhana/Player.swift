@@ -26,6 +26,15 @@ struct DanmakuSettingsView: View {
                 set: { store.danmakuSettings[keyPath: keyPath] = $0 })
     }
 
+    /// Same shared AppStore settings as the app settings page, so
+    /// changing conversion in the player persists everywhere.
+    private var conversionBinding: Binding<DanmakuTextConversion> {
+        Binding(
+            get: { store.danmakuSettings.textConversion
+                ?? DanmakuTextConversion.defaultFor(store.language) },
+            set: { store.danmakuSettings.textConversion = $0 })
+    }
+
     var body: some View {
         List {
                 if inPlayer {
@@ -119,6 +128,16 @@ struct DanmakuSettingsView: View {
                     Text(L.t("slow")).tag(0.7)
                     Text(L.t("normal")).tag(1.0)
                     Text(L.t("fast")).tag(1.4)
+                }
+                .pickerStyle(.segmented)
+                Picker(L.t("danmakuConversion"),
+                       selection: conversionBinding) {
+                    Text(L.t("conversionNone"))
+                        .tag(DanmakuTextConversion.none)
+                    Text(L.t("conversionToTraditional"))
+                        .tag(DanmakuTextConversion.toTraditional)
+                    Text(L.t("conversionToSimplified"))
+                        .tag(DanmakuTextConversion.toSimplified)
                 }
                 .pickerStyle(.segmented)
                 LabeledContent(L.t("danmakuSize")) {
@@ -255,13 +274,23 @@ final class DanmakuOverlayView: UIView {
 
     private func refilter() {
         let blocked = settings.blockedKeywords
-        visible = items.filter { item in
+        // Convert once here (on load / settings change), never per
+        // frame in draw(). Originals stay in `items`, so switching
+        // conversion in the player re-converts from the source text.
+        let conversion = settings.textConversion ?? .none
+        visible = items.compactMap { item in
             switch item.type {
-            case 4: if !settings.showBottom { return false }
-            case 5: if !settings.showTop { return false }
-            default: if !settings.showScroll { return false }
+            case 4: if !settings.showBottom { return nil }
+            case 5: if !settings.showTop { return nil }
+            default: if !settings.showScroll { return nil }
             }
-            return !blocked.contains { item.text.contains($0) }
+            var converted = item
+            converted.text = conversion.convert(item.text)
+            // Blocked keywords match either script.
+            if blocked.contains(where: {
+                item.text.contains($0) || converted.text.contains($0)
+            }) { return nil }
+            return converted
         }
         assignLanes()
     }
@@ -370,7 +399,7 @@ struct PlayerView: View {
             PlayerControllerView(
                 request: request,
                 danmaku: danmaku,
-                settings: store.danmakuSettings,
+                settings: store.resolvedDanmakuSettings,
                 onInfo: { sheet = .info },
                 onDanmakuSettings: { sheet = .danmaku },
                 onDownloadCurrent: {
