@@ -1889,17 +1889,17 @@ struct RulesView: View {
                         .multilineTextAlignment(.trailing)
                 }
                 TextField(RuleStore.defaultRepoURL, text: $repoInput)
-                HStack(spacing: 24) {
-                    Button(L.t("save")) {
-                        let value = repoInput.trimmingCharacters(in: .whitespaces)
-                        if !value.isEmpty { rules.repoURL = value }
-                    }
-                    .disabled(repoInput.trimmingCharacters(in: .whitespaces).isEmpty
-                              || repoInput == rules.repoURL)
-                    Button(L.t("resetDefault")) {
-                        rules.repoURL = RuleStore.defaultRepoURL
-                        repoInput = RuleStore.defaultRepoURL
-                    }
+                // Each action is its own List row: multiple Buttons
+                // in one tvOS List row merge into a single focus.
+                Button(L.t("save")) {
+                    let value = repoInput.trimmingCharacters(in: .whitespaces)
+                    if !value.isEmpty { rules.repoURL = value }
+                }
+                .disabled(repoInput.trimmingCharacters(in: .whitespaces).isEmpty
+                          || repoInput == rules.repoURL)
+                Button(L.t("resetDefault")) {
+                    rules.repoURL = RuleStore.defaultRepoURL
+                    repoInput = RuleStore.defaultRepoURL
                 }
                 Text(L.t("ruleRepoNotRecommended"))
                     .font(.subheadline).foregroundColor(.secondary)
@@ -1924,13 +1924,11 @@ struct RulesView: View {
                 }.disabled(rules.busy || importURL.isEmpty)
             }
             Section {
-                HStack(spacing: 24) {
-                    Button(L.t("enableAll")) {
-                        store.enabledRules = Set(rules.all.map { $0.name })
-                    }
-                    Button(L.t("priorityOnly")) {
-                        store.enabledRules = Set(RuleStore.priority)
-                    }
+                Button(L.t("enableAll")) {
+                    store.enabledRules = Set(rules.all.map { $0.name })
+                }
+                Button(L.t("priorityOnly")) {
+                    store.enabledRules = Set(RuleStore.priority)
                 }
                 ForEach(rules.all, id: \.name) { rule in
                     Toggle(rule.name, isOn: Binding(

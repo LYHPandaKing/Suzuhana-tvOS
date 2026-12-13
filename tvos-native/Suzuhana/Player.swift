@@ -34,15 +34,12 @@ struct DanmakuSettingsView: View {
                     Text("\(L.t("danmakuLoaded")): \(danmakuCount) \(L.t("countUnit"))")
                         .font(.headline)
                     Text(L.t("rematchDanmaku")).font(.headline)
-                    HStack(spacing: 20) {
-                        TextField(L.t("danmakuSearchHint"), text: $rematchKeyword)
-                            .frame(maxWidth: 700)
-                        Button(L.t("search")) {
-                            Task { await searchRematch() }
-                        }
-                        .disabled(busy || rematchKeyword.trimmingCharacters(in: .whitespaces).isEmpty)
-                        if busy { ProgressView() }
+                    TextField(L.t("danmakuSearchHint"), text: $rematchKeyword)
+                    Button(L.t("search")) {
+                        Task { await searchRematch() }
                     }
+                    .disabled(busy || rematchKeyword.trimmingCharacters(in: .whitespaces).isEmpty)
+                    if busy { ProgressView() }
                     if !rematchStatus.isEmpty {
                         Text(rematchStatus).foregroundColor(.secondary)
                     }
@@ -63,14 +60,11 @@ struct DanmakuSettingsView: View {
                         }
                     }
                     if !episodeMatches.isEmpty {
-                        HStack(spacing: 24) {
-                            Text(L.t("pickDanmakuEpisode")).foregroundColor(.secondary)
-                            Button(store.newestFirst(bgmId: animeId)
-                                   ? L.t("sortNewestFirst") : L.t("sortOldestFirst")) {
-                                store.setNewestFirst(
-                                    !store.newestFirst(bgmId: animeId), bgmId: animeId)
-                            }
-                            .buttonStyle(.bordered)
+                        Text(L.t("pickDanmakuEpisode")).foregroundColor(.secondary)
+                        Button(store.newestFirst(bgmId: animeId)
+                               ? L.t("sortNewestFirst") : L.t("sortOldestFirst")) {
+                            store.setNewestFirst(
+                                !store.newestFirst(bgmId: animeId), bgmId: animeId)
                         }
                         // Vertical list, long titles marquee-scroll.
                         ForEach(sortedEpisodeMatches) { ep in
@@ -109,51 +103,50 @@ struct DanmakuSettingsView: View {
                     Toggle(L.t("danmakuBottom"), isOn: binding(\.showBottom))
                 }
                 Section {
-                Text(L.t("danmakuArea")).font(.headline)
-                HStack(spacing: 14) {
-                    areaButton(L.t("fullScreen"), 1.0)
-                    areaButton("3/4", 0.75)
-                    areaButton(L.t("halfScreen"), 0.5)
-                    areaButton("1/4", 0.25)
-                    areaButton("1/8", 0.125)
-                    areaButton("1/16", 0.0625)
+                // Segmented Pickers and native Steppers: one
+                // focusable control per List row (multiple Buttons
+                // in one row would merge into a single focus).
+                Picker(L.t("danmakuArea"), selection: binding(\.area)) {
+                    Text(L.t("fullScreen")).tag(1.0)
+                    Text("3/4").tag(0.75)
+                    Text(L.t("halfScreen")).tag(0.5)
+                    Text("1/4").tag(0.25)
+                    Text("1/8").tag(0.125)
+                    Text("1/16").tag(0.0625)
                 }
-
-                Text(L.t("danmakuSpeed")).font(.headline)
-                HStack(spacing: 14) {
-                    speedButton(L.t("slow"), 0.7)
-                    speedButton(L.t("normal"), 1.0)
-                    speedButton(L.t("fast"), 1.4)
+                .pickerStyle(.segmented)
+                Picker(L.t("danmakuSpeed"), selection: binding(\.speed)) {
+                    Text(L.t("slow")).tag(0.7)
+                    Text(L.t("normal")).tag(1.0)
+                    Text(L.t("fast")).tag(1.4)
                 }
-
-                stepperRow(label: L.t("danmakuSize"),
-                           value: "\(Int(store.danmakuSettings.fontSize))",
-                           minus: { store.danmakuSettings.fontSize = max(20, store.danmakuSettings.fontSize - 2) },
-                           plus: { store.danmakuSettings.fontSize = min(56, store.danmakuSettings.fontSize + 2) })
-                stepperRow(label: L.t("danmakuOpacity"),
-                           value: "\(Int(store.danmakuSettings.opacity * 100))",
-                           minus: { store.danmakuSettings.opacity = max(0.1, store.danmakuSettings.opacity - 0.1) },
-                           plus: { store.danmakuSettings.opacity = min(1.0, store.danmakuSettings.opacity + 0.1) })
+                .pickerStyle(.segmented)
+                Stepper(value: binding(\.fontSize), in: 20...56, step: 2) {
+                    LabeledContent(L.t("danmakuSize")) {
+                        Text("\(Int(store.danmakuSettings.fontSize))")
+                    }
+                }
+                Stepper(value: binding(\.opacity), in: 0.1...1.0, step: 0.1) {
+                    LabeledContent(L.t("danmakuOpacity")) {
+                        Text("\(Int(store.danmakuSettings.opacity * 100))%")
+                    }
+                }
                 }
                 Section(L.t("blockedKeywords")) {
-                HStack(spacing: 20) {
-                    TextField(L.t("addKeyword"), text: $newKeyword)
-                        .frame(maxWidth: 600)
-                    Button(L.t("add")) {
-                        let kw = newKeyword.trimmingCharacters(in: .whitespaces)
-                        if !kw.isEmpty && !store.danmakuSettings.blockedKeywords.contains(kw) {
-                            store.danmakuSettings.blockedKeywords.append(kw)
-                        }
-                        newKeyword = ""
+                TextField(L.t("addKeyword"), text: $newKeyword)
+                Button(L.t("add")) {
+                    let kw = newKeyword.trimmingCharacters(in: .whitespaces)
+                    if !kw.isEmpty && !store.danmakuSettings.blockedKeywords.contains(kw) {
+                        store.danmakuSettings.blockedKeywords.append(kw)
                     }
-                    .disabled(newKeyword.trimmingCharacters(in: .whitespaces).isEmpty)
+                    newKeyword = ""
                 }
+                .disabled(newKeyword.trimmingCharacters(in: .whitespaces).isEmpty)
                 ForEach(store.danmakuSettings.blockedKeywords, id: \.self) { kw in
-                    HStack(spacing: 20) {
-                        Text(kw)
-                        Button(L.t("delete"), role: .destructive) {
-                            store.danmakuSettings.blockedKeywords.removeAll { $0 == kw }
-                        }
+                    Button(role: .destructive) {
+                        store.danmakuSettings.blockedKeywords.removeAll { $0 == kw }
+                    } label: {
+                        Label("\(L.t("delete"))：\(kw)", systemImage: "trash")
                     }
                 }
 
@@ -178,27 +171,6 @@ struct DanmakuSettingsView: View {
         episodeMatches.sorted {
             store.newestFirst(bgmId: animeId)
                 ? $0.number > $1.number : $0.number < $1.number
-        }
-    }
-
-    private func areaButton(_ label: String, _ value: Double) -> some View {
-        Button(label) { store.danmakuSettings.area = value }
-            .buttonStyle(.bordered)
-            .tint(abs(store.danmakuSettings.area - value) < 0.001 ? .green : .gray)
-    }
-    private func speedButton(_ label: String, _ value: Double) -> some View {
-        Button(label) { store.danmakuSettings.speed = value }
-            .buttonStyle(.bordered)
-            .tint(abs(store.danmakuSettings.speed - value) < 0.001 ? .green : .gray)
-    }
-    private func stepperRow(label: String, value: String,
-                            minus: @escaping () -> Void,
-                            plus: @escaping () -> Void) -> some View {
-        HStack(spacing: 20) {
-            Text(label).font(.headline).frame(width: 220, alignment: .leading)
-            Button("−") { minus() }
-            Text(value).frame(width: 90)
-            Button("+") { plus() }
         }
     }
 
@@ -499,19 +471,15 @@ struct MediaInfoView: View {
                 Text(infoText).font(.headline)
                 if !audioOptions.isEmpty {
                     Text(L.t("audioTrack")).font(.title3.bold())
-                    HStack(spacing: 16) {
-                        ForEach(Array(audioOptions.enumerated()), id: \.offset) { _, opt in
-                            Button(opt.displayName) { select(opt, audible: true) }
-                        }
+                    ForEach(Array(audioOptions.enumerated()), id: \.offset) { _, opt in
+                        Button(opt.displayName) { select(opt, audible: true) }
                     }
                 }
                 if !subtitleOptions.isEmpty {
                     Text(L.t("subtitleTrack")).font(.title3.bold())
-                    HStack(spacing: 16) {
-                        Button(L.t("subtitleOff")) { select(nil, audible: false) }
-                        ForEach(Array(subtitleOptions.enumerated()), id: \.offset) { _, opt in
-                            Button(opt.displayName) { select(opt, audible: false) }
-                        }
+                    Button(L.t("subtitleOff")) { select(nil, audible: false) }
+                    ForEach(Array(subtitleOptions.enumerated()), id: \.offset) { _, opt in
+                        Button(opt.displayName) { select(opt, audible: false) }
                     }
                 }
                 Button(L.t("close")) { dismiss() }
