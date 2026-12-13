@@ -1,0 +1,557 @@
+import SwiftUI
+import AVKit
+import UIKit
+
+// MARK: - Danmaku settings (shared by app settings page and player)
+
+struct DanmakuSettingsView: View {
+    @EnvironmentObject var store: AppStore
+    // In-player extras
+    var inPlayer = false
+    var danmakuCount = 0
+    var onRematch: (([DanmakuItem]) -> Void)? = nil
+
+    @State private var newKeyword = ""
+    @State private var rematchKeyword = ""
+    @State private var matches: [Danmaku.AnimeMatch] = []
+    @State private var episodeMatches: [Danmaku.EpisodeMatch] = []
+    @State private var rematchStatus = ""
+    @State private var busy = false
+
+    private func binding<T>(_ keyPath: WritableKeyPath<DanmakuSettings, T>) -> Binding<T> {
+        Binding(get: { store.danmakuSettings[keyPath: keyPath] },
+                set: { store.danmakuSettings[keyPath: keyPath] = $0 })
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
+                Text(L.t("danmakuSettings")).font(.largeTitle.bold())
+
+                Group {
+                    Toggle(L.t("danmakuEnabled"), isOn: binding(\.enabled))
+                    Toggle(L.t("danmakuBold"), isOn: binding(\.bold))
+                    Toggle(L.t("danmakuScroll"), isOn: binding(\.showScroll))
+                    Toggle(L.t("danmakuTop"), isOn: binding(\.showTop))
+                    Toggle(L.t("danmakuBottom"), isOn: binding(\.showBottom))
+                }
+                .frame(maxWidth: 700)
+
+                Text(L.t("danmakuArea")).font(.headline)
+                HStack(spacing: 14) {
+                    areaButton(L.t("fullScreen"), 1.0)
+                    areaButton("3/4", 0.75)
+                    areaButton(L.t("halfScreen"), 0.5)
+                    areaButton("1/4", 0.25)
+                    areaButton("1/8", 0.125)
+                    areaButton("1/16", 0.0625)
+                }
+
+                Text(L.t("danmakuSpeed")).font(.headline)
+                HStack(spacing: 14) {
+                    speedButton(L.t("slow"), 0.7)
+                    speedButton(L.t("normal"), 1.0)
+                    speedButton(L.t("fast"), 1.4)
+                }
+
+                stepperRow(label: L.t("danmakuSize"),
+                           value: "\(Int(store.danmakuSettings.fontSize))",
+                           minus: { store.danmakuSettings.fontSize = max(20, store.danmakuSettings.fontSize - 2) },
+                           plus: { store.danmakuSettings.fontSize = min(56, store.danmakuSettings.fontSize + 2) })
+                stepperRow(label: L.t("danmakuOpacity"),
+                           value: "\(Int(store.danmakuSettings.opacity * 100))",
+                           minus: { store.danmakuSettings.opacity = max(0.1, store.danmakuSettings.opacity - 0.1) },
+                           plus: { store.danmakuSettings.opacity = min(1.0, store.danmakuSettings.opacity + 0.1) })
+
+                Divider()
+                Text(L.t("blockedKeywords")).font(.headline)
+                HStack(spacing: 20) {
+                    TextField(L.t("addKeyword"), text: $newKeyword)
+                        .frame(maxWidth: 600)
+                    Button(L.t("add")) {
+                        let kw = newKeyword.trimmingCharacters(in: .whitespaces)
+                        if !kw.isEmpty && !store.danmakuSettings.blockedKeywords.contains(kw) {
+                            store.danmakuSettings.blockedKeywords.append(kw)
+                        }
+                        newKeyword = ""
+                    }
+                    .disabled(newKeyword.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+                ForEach(store.danmakuSettings.blockedKeywords, id: \.self) { kw in
+                    HStack(spacing: 20) {
+                        Text(kw)
+                        Button(L.t("delete"), role: .destructive) {
+                            store.danmakuSettings.blockedKeywords.removeAll { $0 == kw }
+                        }
+                    }
+                }
+
+                Divider()
+                Text(L.t("danmakuSource")).font(.headline)
+                Text("\(Danmaku.sourceName)\n\(Danmaku.sourceAddress)")
+                    .foregroundColor(.secondary)
+
+                if inPlayer {
+                    Divider()
+                    Text("\(L.t("danmakuLoaded")): \(danmakuCount) \(L.t("countUnit"))")
+                        .font(.headline)
+                    Text(L.t("rematchDanmaku")).font(.headline)
+                    HStack(spacing: 20) {
+                        TextField(L.t("danmakuSearchHint"), text: $rematchKeyword)
+                            .frame(maxWidth: 700)
+                        Button(L.t("search")) {
+                            Task { await searchRematch() }
+                        }
+                        .disabled(busy || rematchKeyword.trimmingCharacters(in: .whitespaces).isEmpty)
+                        if busy { ProgressView() }
+                    }
+                    if !rematchStatus.isEmpty {
+                        Text(rematchStatus).foregroundColor(.secondary)
+                    }
+                    if !matches.isEmpty && episodeMatches.isEmpty {
+                        Text(L.t("pickDanmakuAnime")).foregroundColor(.secondary)
+                        ForEach(matches) { match in
+                            Button {
+                                Task { await pickAnime(match) }
+                            } label: {
+                                HStack {
+                                    Text(match.title)
+                                    Spacer()
+                                    Text("\(match.episodeCount) \(L.t("episodes"))")
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                            .buttonStyle(.card)
+                        }
+                    }
+                    if !episodeMatches.isEmpty {
+                        Text(L.t("pickDanmakuEpisode")).foregroundColor(.secondary)
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 16)],
+                                  alignment: .leading, spacing: 16) {
+                            ForEach(episodeMatches) { ep in
+                                Button(ep.title.isEmpty ? "\(ep.number)" : ep.title) {
+                                    Task { await pickEpisode(ep) }
+                                }
+                                .disabled(busy)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(48)
+        }
+    }
+
+    private func areaButton(_ label: String, _ value: Double) -> some View {
+        Button(label) { store.danmakuSettings.area = value }
+            .buttonStyle(.bordered)
+            .tint(abs(store.danmakuSettings.area - value) < 0.001 ? .green : .gray)
+    }
+    private func speedButton(_ label: String, _ value: Double) -> some View {
+        Button(label) { store.danmakuSettings.speed = value }
+            .buttonStyle(.bordered)
+            .tint(abs(store.danmakuSettings.speed - value) < 0.001 ? .green : .gray)
+    }
+    private func stepperRow(label: String, value: String,
+                            minus: @escaping () -> Void,
+                            plus: @escaping () -> Void) -> some View {
+        HStack(spacing: 20) {
+            Text(label).font(.headline).frame(width: 220, alignment: .leading)
+            Button("−") { minus() }
+            Text(value).frame(width: 90)
+            Button("+") { plus() }
+        }
+    }
+
+    private func searchRematch() async {
+        busy = true
+        defer { busy = false }
+        episodeMatches = []
+        matches = await Danmaku.search(rematchKeyword)
+        if matches.isEmpty {
+            matches = await Danmaku.search(TitleVariants.simplified(rematchKeyword))
+        }
+        rematchStatus = matches.isEmpty ? L.t("noDanmakuMatch") : ""
+    }
+    private func pickAnime(_ match: Danmaku.AnimeMatch) async {
+        busy = true
+        defer { busy = false }
+        episodeMatches = await Danmaku.episodes(animeId: match.id)
+        rematchStatus = episodeMatches.isEmpty ? L.t("noDanmakuMatch") : ""
+    }
+    private func pickEpisode(_ ep: Danmaku.EpisodeMatch) async {
+        busy = true
+        defer { busy = false }
+        let items = await Danmaku.comments(episodeId: ep.id)
+        if items.isEmpty {
+            rematchStatus = L.t("noDanmakuMatch")
+        } else {
+            onRematch?(items)
+            rematchStatus = "\(L.t("danmakuLoaded")): \(items.count) \(L.t("countUnit"))"
+        }
+    }
+}
+
+// MARK: - 60fps danmaku overlay (Core Animation display link + draw)
+
+final class DanmakuOverlayView: UIView {
+    weak var player: AVPlayer?
+    var settings = DanmakuSettings() { didSet { refilter() } }
+    var items: [DanmakuItem] = [] { didSet { refilter() } }
+    private var visible: [DanmakuItem] = []
+    private var lanes: [UUID: Int] = [:]
+    private var link: CADisplayLink?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isUserInteractionEnabled = false
+        isOpaque = false
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) not used") }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil {
+            link?.invalidate()
+            let displayLink = CADisplayLink(target: self, selector: #selector(tick))
+            displayLink.preferredFramesPerSecond = 60
+            displayLink.add(to: .main, forMode: .common)
+            link = displayLink
+        } else {
+            link?.invalidate()
+            link = nil
+        }
+    }
+
+    @objc private func tick() { setNeedsDisplay() }
+
+    private func refilter() {
+        let blocked = settings.blockedKeywords
+        visible = items.filter { item in
+            switch item.type {
+            case 4: if !settings.showBottom { return false }
+            case 5: if !settings.showTop { return false }
+            default: if !settings.showScroll { return false }
+            }
+            return !blocked.contains { item.text.contains($0) }
+        }
+        assignLanes()
+    }
+
+    /// Greedy lane assignment so scrolling comments in one lane
+    /// never overlap: a lane frees once the previous comment's
+    /// tail has fully entered the screen.
+    private func assignLanes() {
+        lanes = [:]
+        let width = max(bounds.width, 1920)
+        let font = font()
+        let duration = 9.0 / max(settings.speed, 0.1)
+        var laneFreeAt: [Double] = []
+        for item in visible where item.type != 4 && item.type != 5 {
+            let textWidth = (item.text as NSString)
+                .size(withAttributes: [.font: font]).width
+            let enterTime = duration * Double(textWidth) / Double(width + textWidth)
+            var lane = laneFreeAt.firstIndex { $0 <= item.time } ?? laneFreeAt.count
+            if lane >= 24 { lane = laneFreeAt.indices.min(by: { laneFreeAt[$0] < laneFreeAt[$1] }) ?? 0 }
+            if lane == laneFreeAt.count { laneFreeAt.append(0) }
+            laneFreeAt[lane] = item.time + enterTime + 0.3
+            lanes[item.id] = lane
+        }
+    }
+
+    private func font() -> UIFont {
+        settings.bold
+            ? .boldSystemFont(ofSize: CGFloat(settings.fontSize))
+            : .systemFont(ofSize: CGFloat(settings.fontSize))
+    }
+
+    override func draw(_ rect: CGRect) {
+        guard settings.enabled, let player else { return }
+        let now = CMTimeGetSeconds(player.currentTime())
+        guard now.isFinite, now >= 0 else { return }
+        let font = font()
+        let lineHeight = CGFloat(settings.fontSize) * 1.35
+        let areaHeight = bounds.height * CGFloat(settings.area)
+        let maxLanes = max(1, Int(areaHeight / lineHeight))
+        let duration = 9.0 / max(settings.speed, 0.1)
+        let shadow = NSShadow()
+        shadow.shadowColor = UIColor.black.withAlphaComponent(0.9)
+        shadow.shadowOffset = CGSize(width: 1, height: 1)
+        shadow.shadowBlurRadius = 2
+
+        var drawn = 0
+        for item in visible {
+            let age = now - item.time
+            let isFixed = item.type == 4 || item.type == 5
+            let life = isFixed ? 4.0 : duration
+            if age < 0 { break }              // sorted by time
+            if age > life { continue }
+            if drawn >= 60 { break }
+            let rgb = item.color
+            let color = (rgb == 0 ? UIColor.white : UIColor(
+                red: CGFloat((rgb >> 16) & 0xFF) / 255,
+                green: CGFloat((rgb >> 8) & 0xFF) / 255,
+                blue: CGFloat(rgb & 0xFF) / 255, alpha: 1))
+                .withAlphaComponent(CGFloat(settings.opacity))
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font, .foregroundColor: color, .shadow: shadow,
+            ]
+            let text = item.text as NSString
+            let size = text.size(withAttributes: attrs)
+            let lane = (lanes[item.id] ?? 0) % maxLanes
+            let x: CGFloat
+            let y: CGFloat
+            if item.type == 5 {
+                x = (bounds.width - size.width) / 2
+                y = 40 + CGFloat(lane) * lineHeight
+            } else if item.type == 4 {
+                x = (bounds.width - size.width) / 2
+                y = bounds.height - 60 - CGFloat(lane + 1) * lineHeight
+            } else {
+                let progress = CGFloat(age / duration)
+                x = bounds.width - progress * (bounds.width + size.width)
+                y = 40 + CGFloat(lane) * lineHeight
+            }
+            text.draw(at: CGPoint(x: x, y: y), withAttributes: attrs)
+            drawn += 1
+        }
+    }
+}
+
+// MARK: - AVPlayerViewController wrapper (system transport bar)
+
+struct PlayerView: View {
+    let request: PlayRequest
+    @EnvironmentObject var store: AppStore
+    @EnvironmentObject var uploads: UploadStore
+    @Environment(\.dismiss) var dismiss
+    @State private var danmaku: [DanmakuItem] = []
+    @State private var showCount = true
+    @State private var sheet: PlayerSheet?
+    @State private var playerRef: AVPlayer?
+
+    enum PlayerSheet: Int, Identifiable {
+        case info, danmaku
+        var id: Int { rawValue }
+    }
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            PlayerControllerView(
+                request: request,
+                danmaku: danmaku,
+                settings: store.danmakuSettings,
+                onInfo: { sheet = .info },
+                onDanmakuSettings: { sheet = .danmaku },
+                onUpload: {
+                    Task {
+                        await uploads.downloadAndUpload(
+                            stream: request.stream.isEmpty
+                                ? request.url.absoluteString : request.stream,
+                            title: request.title, referer: request.referer)
+                    }
+                },
+                onPlayerReady: { playerRef = $0 },
+                onProgress: { seconds, duration in
+                    store.saveProgress(bgmId: request.bgmId,
+                                       episodeName: request.episodeName,
+                                       seconds: seconds, duration: duration)
+                })
+            .ignoresSafeArea()
+
+            VStack(alignment: .leading, spacing: 10) {
+                if showCount && store.danmakuOn {
+                    Text("\(L.t("danmakuCount")) \(danmaku.count) \(L.t("countUnit"))")
+                        .font(.headline).foregroundColor(.white)
+                        .shadow(color: .black, radius: 2)
+                }
+                if request.resumeTime > 5 {
+                    Text("\(L.t("resumeAt")) \(EpisodeListView.mmss(request.resumeTime))")
+                        .font(.headline).foregroundColor(.white)
+                        .shadow(color: .black, radius: 2)
+                }
+                if uploads.busy || !uploads.status.isEmpty {
+                    Text(uploads.status).foregroundColor(.white)
+                        .shadow(color: .black, radius: 2)
+                }
+            }
+            .padding(.leading, 60).padding(.top, 40)
+            .allowsHitTesting(false)
+        }
+        .onExitCommand { dismiss() }
+        .sheet(item: $sheet) { which in
+            switch which {
+            case .info:
+                MediaInfoView(title: request.title, player: playerRef)
+            case .danmaku:
+                DanmakuSettingsView(inPlayer: true, danmakuCount: danmaku.count) { items in
+                    danmaku = items
+                }
+                .environmentObject(store)
+            }
+        }
+        .task {
+            if store.danmakuOn {
+                danmaku = await Danmaku.fetch(title: request.showTitle,
+                                              episode: request.episode)
+            }
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            showCount = false
+        }
+    }
+}
+
+struct MediaInfoView: View {
+    let title: String
+    let player: AVPlayer?
+    @State private var infoText = ""
+    @State private var audioOptions: [AVMediaSelectionOption] = []
+    @State private var subtitleOptions: [AVMediaSelectionOption] = []
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                Text(L.t("mediaInfo")).font(.largeTitle.bold())
+                Text(infoText).font(.headline)
+                if !audioOptions.isEmpty {
+                    Text(L.t("audioTrack")).font(.title3.bold())
+                    HStack(spacing: 16) {
+                        ForEach(Array(audioOptions.enumerated()), id: \.offset) { _, opt in
+                            Button(opt.displayName) { select(opt, audible: true) }
+                        }
+                    }
+                }
+                if !subtitleOptions.isEmpty {
+                    Text(L.t("subtitleTrack")).font(.title3.bold())
+                    HStack(spacing: 16) {
+                        Button(L.t("subtitleOff")) { select(nil, audible: false) }
+                        ForEach(Array(subtitleOptions.enumerated()), id: \.offset) { _, opt in
+                            Button(opt.displayName) { select(opt, audible: false) }
+                        }
+                    }
+                }
+            }
+            .padding(48)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .onAppear { refresh() }
+    }
+
+    private func refresh() {
+        guard let item = player?.currentItem else { infoText = L.t("unknown"); return }
+        let size = item.presentationSize
+        var lines = [title]
+        lines.append("\(L.t("resolution")): \(size.width > 0 ? "\(Int(size.width))×\(Int(size.height))" : L.t("unknown"))")
+        if let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: .audible) {
+            audioOptions = group.options
+            lines.append("\(L.t("audioTrack")): \(group.options.map(\.displayName).joined(separator: ", "))")
+        } else {
+            lines.append("\(L.t("audioTrack")): \(L.t("unknown"))")
+        }
+        if let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: .legible) {
+            subtitleOptions = group.options
+            lines.append("\(L.t("subtitleTrack")): \(group.options.isEmpty ? L.t("none") : group.options.map(\.displayName).joined(separator: ", "))")
+        } else {
+            lines.append("\(L.t("subtitleTrack")): \(L.t("none"))")
+        }
+        infoText = lines.joined(separator: "\n")
+    }
+    private func select(_ option: AVMediaSelectionOption?, audible: Bool) {
+        guard let item = player?.currentItem,
+              let group = item.asset.mediaSelectionGroup(
+                forMediaCharacteristic: audible ? .audible : .legible) else { return }
+        item.select(option, in: group)
+    }
+}
+
+struct PlayerControllerView: UIViewControllerRepresentable {
+    let request: PlayRequest
+    let danmaku: [DanmakuItem]
+    let settings: DanmakuSettings
+    let onInfo: () -> Void
+    let onDanmakuSettings: () -> Void
+    let onUpload: () -> Void
+    let onPlayerReady: (AVPlayer) -> Void
+    let onProgress: (Double, Double) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    final class Coordinator {
+        var player: AVPlayer?
+        var overlay: DanmakuOverlayView?
+        var timeObserver: Any?
+    }
+
+    func makeUIViewController(context: Context) -> AVPlayerViewController {
+        let player = AVPlayer(url: request.url)
+        context.coordinator.player = player
+        let vc = AVPlayerViewController()
+        vc.player = player
+        vc.showsPlaybackControls = true
+
+        // Custom buttons in the system transport bar, same row and
+        // style as the CC / audio-track buttons.
+        let info = UIAction(title: L.t("mediaInfo"),
+                            image: UIImage(systemName: "info.circle")) { _ in onInfo() }
+        let danmakuAction = UIAction(title: L.t("danmakuSettings"),
+                                     image: UIImage(systemName: "text.bubble")) { _ in
+            onDanmakuSettings()
+        }
+        let upload = UIAction(title: L.t("uploadToStorage"),
+                              image: UIImage(systemName: "icloud.and.arrow.up")) { _ in
+            onUpload()
+        }
+        vc.transportBarCustomMenuItems = [info, danmakuAction, upload]
+
+        let overlay = DanmakuOverlayView()
+        overlay.player = player
+        overlay.settings = settings
+        overlay.items = danmaku
+        if let host = vc.contentOverlayView {
+            overlay.frame = host.bounds
+            overlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            host.addSubview(overlay)
+        }
+        context.coordinator.overlay = overlay
+
+        // Resume where the user left off.
+        if request.resumeTime > 5 {
+            let target = CMTime(seconds: request.resumeTime, preferredTimescale: 600)
+            player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                let now = CMTimeGetSeconds(player.currentTime())
+                if now.isFinite && now < request.resumeTime - 2 {
+                    player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+                }
+            }
+        }
+        // Save progress every 5 seconds.
+        let progress = onProgress
+        context.coordinator.timeObserver = player.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: 5, preferredTimescale: 600),
+            queue: .main) { time in
+            let seconds = CMTimeGetSeconds(time)
+            let duration = CMTimeGetSeconds(player.currentItem?.duration ?? .zero)
+            if seconds.isFinite {
+                progress(seconds, duration.isFinite ? duration : 0)
+            }
+        }
+        onPlayerReady(player)
+        player.play()
+        return vc
+    }
+
+    func updateUIViewController(_ vc: AVPlayerViewController, context: Context) {
+        context.coordinator.overlay?.settings = settings
+        context.coordinator.overlay?.items = danmaku
+    }
+
+    static func dismantleUIViewController(_ vc: AVPlayerViewController,
+                                          coordinator: Coordinator) {
+        if let observer = coordinator.timeObserver {
+            coordinator.player?.removeTimeObserver(observer)
+        }
+        coordinator.player?.pause()
+    }
+}

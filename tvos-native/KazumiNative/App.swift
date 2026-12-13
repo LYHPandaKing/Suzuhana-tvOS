@@ -97,6 +97,7 @@ struct HistoryEntry: Identifiable, Codable {
     let episodeName: String
     let sourceRule: String
     let date: Date
+    var position: Double? = nil
 }
 
 struct Episode: Identifiable, Hashable {
@@ -185,6 +186,19 @@ enum Net {
     }
 }
 
+struct DanmakuSettings: Codable, Equatable {
+    var enabled = true
+    var bold = true
+    var showTop = true
+    var showBottom = true
+    var showScroll = true
+    var area: Double = 0.5          // fraction of screen height
+    var speed: Double = 1.0         // multiplier
+    var fontSize: Double = 34
+    var opacity: Double = 0.9
+    var blockedKeywords: [String] = []
+}
+
 // MARK: - App store (catalogue, favourites, history, settings)
 
 @MainActor
@@ -198,7 +212,13 @@ final class AppStore: ObservableObject {
     @Published var history: [HistoryEntry] = [] { didSet { save(history, "history") } }
 
     // Settings (persisted)
-    @Published var danmakuOn = true { didSet { saveSetting(danmakuOn, "danmakuOn") } }
+    @Published var danmakuSettings = DanmakuSettings() {
+        didSet { save(danmakuSettings, "danmakuSettings") }
+    }
+    var danmakuOn: Bool { danmakuSettings.enabled }
+    @Published var progress: [String: Double] = [:] {
+        didSet { save(progress, "progress") }
+    }
     @Published var defaultPlayer = "ask" { didSet { saveSetting(defaultPlayer, "defaultPlayer") } }
     @Published var language: AppLanguage = .zhHant {
         didSet { L.lang = language; saveSetting(language.rawValue, "language") }
@@ -215,7 +235,14 @@ final class AppStore: ObservableObject {
            let v = try? JSONDecoder().decode([BangumiItem].self, from: data) { favourites = v }
         if let data = defaults.data(forKey: "history"),
            let v = try? JSONDecoder().decode([HistoryEntry].self, from: data) { history = v }
-        if defaults.object(forKey: "danmakuOn") != nil { danmakuOn = defaults.bool(forKey: "danmakuOn") }
+        if let data = defaults.data(forKey: "danmakuSettings"),
+           let v = try? JSONDecoder().decode(DanmakuSettings.self, from: data) {
+            danmakuSettings = v
+        } else if defaults.object(forKey: "danmakuOn") != nil {
+            danmakuSettings.enabled = defaults.bool(forKey: "danmakuOn")
+        }
+        if let data = defaults.data(forKey: "progress"),
+           let v = try? JSONDecoder().decode([String: Double].self, from: data) { progress = v }
         if let v = defaults.string(forKey: "defaultPlayer") { defaultPlayer = v }
         if let v = defaults.string(forKey: "language"),
            let lang = AppLanguage(rawValue: v) { language = lang }
@@ -240,10 +267,31 @@ final class AppStore: ObservableObject {
         if isFavourite(item) { favourites.removeAll { $0.id == item.id } }
         else { favourites.insert(item, at: 0) }
     }
+    static func progressKey(bgmId: Int, episodeName: String) -> String {
+        "\(bgmId)|\(episodeName)"
+    }
+    func resumePosition(bgmId: Int, episodeName: String) -> Double {
+        progress[Self.progressKey(bgmId: bgmId, episodeName: episodeName)] ?? 0
+    }
+    func saveProgress(bgmId: Int, episodeName: String, seconds: Double, duration: Double) {
+        let key = Self.progressKey(bgmId: bgmId, episodeName: episodeName)
+        if duration > 0 && seconds > duration - 30 {
+            progress[key] = nil
+        } else if seconds > 5 {
+            progress[key] = seconds
+        }
+        if let idx = history.firstIndex(where: {
+            $0.item.id == bgmId && $0.episodeName == episodeName
+        }) {
+            history[idx].position = progress[key]
+        }
+    }
     func recordHistory(item: BangumiItem, episode: Episode, rule: String) {
+        let pos = resumePosition(bgmId: item.id, episodeName: episode.name)
         history.removeAll { $0.item.id == item.id && $0.episodeName == episode.name }
         history.insert(HistoryEntry(item: item, episodeName: episode.name,
-                                    sourceRule: rule, date: Date()), at: 0)
+                                    sourceRule: rule, date: Date(),
+                                    position: pos > 0 ? pos : nil), at: 0)
         if history.count > 100 { history = Array(history.prefix(100)) }
     }
 
@@ -615,31 +663,48 @@ enum Danmaku {
     // free without an account (verified live 2026-12-13: search,
     // episode list and 7304 comments for Frieren ep.1).
     static let base = "https://danmaku-api.152468.xyz/api/v2"
+    static let sourceName = "DanDanPlay（免費代理）"
+    static let sourceAddress = "https://danmaku-api.152468.xyz"
 
-    static func fetch(title: String, episode: Int) async -> [DanmakuItem] {
-        var animeId: Int?
-        for keyword in [TitleVariants.simplified(title), title] {
-            guard let obj = await Net.json(
-                    "\(base)/search/anime?keyword=\(Net.enc(keyword))") as? [String: Any],
-                  let animes = obj["animes"] as? [[String: Any]],
-                  let first = animes.first,
-                  let aid = (first["animeId"] as? NSNumber)?.intValue else { continue }
-            animeId = aid
-            break
-        }
-        guard let animeId else { return [] }
-        var episodeId: Int?
-        if let info = await Net.json("\(base)/bangumi/\(animeId)") as? [String: Any],
-           let bangumi = info["bangumi"] as? [String: Any],
-           let episodes = bangumi["episodes"] as? [[String: Any]] {
-            let match = episodes.first {
-                Int($0["episodeNumber"] as? String ?? "") == episode
-            } ?? (episode >= 1 && episode <= episodes.count ? episodes[episode - 1] : nil)
-            episodeId = (match?["episodeId"] as? NSNumber)?.intValue
-        }
-        let resolvedId = episodeId ?? animeId * 10000 + episode
+    struct AnimeMatch: Identifiable {
+        let id: Int
+        let title: String
+        let episodeCount: Int
+    }
+    struct EpisodeMatch: Identifiable {
+        let id: Int
+        let number: Int
+        let title: String
+    }
+
+    static func search(_ keyword: String) async -> [AnimeMatch] {
         guard let obj = await Net.json(
-                "\(base)/comment/\(resolvedId)?withRelated=true") as? [String: Any],
+                "\(base)/search/anime?keyword=\(Net.enc(keyword))") as? [String: Any],
+              let animes = obj["animes"] as? [[String: Any]] else { return [] }
+        return animes.compactMap { a in
+            guard let aid = (a["animeId"] as? NSNumber)?.intValue else { return nil }
+            return AnimeMatch(id: aid,
+                              title: a["animeTitle"] as? String ?? "",
+                              episodeCount: (a["episodeCount"] as? NSNumber)?.intValue ?? 0)
+        }
+    }
+
+    static func episodes(animeId: Int) async -> [EpisodeMatch] {
+        guard let info = await Net.json("\(base)/bangumi/\(animeId)") as? [String: Any],
+              let bangumi = info["bangumi"] as? [String: Any],
+              let episodes = bangumi["episodes"] as? [[String: Any]] else { return [] }
+        return episodes.enumerated().compactMap { idx, ep in
+            guard let eid = (ep["episodeId"] as? NSNumber)?.intValue else { return nil }
+            return EpisodeMatch(
+                id: eid,
+                number: Int(ep["episodeNumber"] as? String ?? "") ?? (idx + 1),
+                title: ep["episodeTitle"] as? String ?? "")
+        }
+    }
+
+    static func comments(episodeId: Int) async -> [DanmakuItem] {
+        guard let obj = await Net.json(
+                "\(base)/comment/\(episodeId)?withRelated=true") as? [String: Any],
               let comments = obj["comments"] as? [[String: Any]] else { return [] }
         return comments.compactMap { c in
             guard let text = c["m"] as? String,
@@ -649,6 +714,20 @@ enum Danmaku {
             return DanmakuItem(time: t, type: Int(parts[1]) ?? 1,
                                color: Int(parts[2]) ?? 0, text: text)
         }.sorted { $0.time < $1.time }
+    }
+
+    static func fetch(title: String, episode: Int) async -> [DanmakuItem] {
+        for keyword in [TitleVariants.simplified(title), title] {
+            let matches = await search(keyword)
+            guard let first = matches.first else { continue }
+            let eps = await episodes(animeId: first.id)
+            let match = eps.first { $0.number == episode }
+                ?? (episode >= 1 && episode <= eps.count ? eps[episode - 1] : nil)
+            let resolvedId = match?.id ?? first.id * 10000 + episode
+            let items = await comments(episodeId: resolvedId)
+            if !items.isEmpty { return items }
+        }
+        return []
     }
 }
 
@@ -729,7 +808,7 @@ struct ItemGrid: View {
     }
 }
 
-// MARK: - Player (AVPlayer + danmaku overlay)
+// MARK: - Player request (player itself in Player.swift)
 
 struct PlayRequest: Identifiable {
     let id = UUID()
@@ -740,174 +819,17 @@ struct PlayRequest: Identifiable {
     var showTitle: String = ""
     var stream: String = ""
     var referer: String = ""
-}
-
-struct PlayerView: View {
-    let request: PlayRequest
-    @EnvironmentObject var store: AppStore
-    @EnvironmentObject var uploads: UploadStore
-    @Environment(\.dismiss) var dismiss
-    @State private var player: AVPlayer?
-    @State private var showInfo = false
-    @State private var infoText = ""
-    @State private var audioOptions: [AVMediaSelectionOption] = []
-    @State private var subtitleOptions: [AVMediaSelectionOption] = []
-    @State private var danmaku: [DanmakuItem] = []
-    @State private var now: Double = 0
-    @State private var showCount = true
-    private let ticker = Timer.publish(every: 0.25, on: .main, in: .common).autoconnect()
-
-    var body: some View {
-        ZStack {
-            if let player {
-                VideoPlayer(player: player).ignoresSafeArea()
-            } else {
-                Color.black.ignoresSafeArea()
-                ProgressView()
-            }
-            if store.danmakuOn {
-                GeometryReader { geo in
-                    ZStack(alignment: .topLeading) {
-                        ForEach(visibleDanmaku) { item in
-                            Text(item.text)
-                                .font(.system(size: 34, weight: .bold))
-                                .foregroundColor(color(item.color))
-                                .shadow(color: .black, radius: 2, x: 1, y: 1)
-                                .lineLimit(1)
-                                .offset(x: xOffset(item, width: geo.size.width),
-                                        y: yOffset(item, height: geo.size.height))
-                        }
-                        if showCount {
-                            Text("\(L.t("danmakuCount")) \(danmaku.count) \(L.t("countUnit"))")
-                                .font(.headline).foregroundColor(.white)
-                                .shadow(color: .black, radius: 2)
-                                .padding(.leading, 60).padding(.top, 40)
-                        }
-                    }
-                }
-                .allowsHitTesting(false)
-            }
-            VStack {
-                HStack(spacing: 20) {
-                    Spacer()
-                    Button {
-                        showInfo.toggle()
-                        if showInfo { refreshInfo() }
-                    } label: { Label(L.t("mediaInfo"), systemImage: "info.circle") }
-                    Button {
-                        Task {
-                            await uploads.downloadAndUpload(
-                                stream: request.stream.isEmpty ? request.url.absoluteString : request.stream,
-                                title: request.title, referer: request.referer)
-                        }
-                    } label: { Label(L.t("uploadToStorage"), systemImage: "icloud.and.arrow.up") }
-                    .disabled(uploads.busy)
-                }
-                if uploads.busy || !uploads.status.isEmpty {
-                    Text(uploads.status).foregroundColor(.white)
-                        .shadow(color: .black, radius: 2)
-                }
-                if showInfo {
-                    VStack(alignment: .leading, spacing: 14) {
-                        Text(infoText).font(.headline).foregroundColor(.white)
-                        if !audioOptions.isEmpty {
-                            Text(L.t("audioTrack")).font(.subheadline).foregroundColor(.secondary)
-                            HStack(spacing: 16) {
-                                ForEach(Array(audioOptions.enumerated()), id: \.offset) { _, opt in
-                                    Button(opt.displayName) { select(opt, audible: true) }
-                                }
-                            }
-                        }
-                        if !subtitleOptions.isEmpty {
-                            Text(L.t("subtitleTrack")).font(.subheadline).foregroundColor(.secondary)
-                            HStack(spacing: 16) {
-                                Button(L.t("subtitleOff")) { select(nil, audible: false) }
-                                ForEach(Array(subtitleOptions.enumerated()), id: \.offset) { _, opt in
-                                    Button(opt.displayName) { select(opt, audible: false) }
-                                }
-                            }
-                        }
-                    }
-                    .padding(28)
-                    .background(Color.black.opacity(0.75))
-                    .cornerRadius(16)
-                    .frame(maxWidth: 1100, alignment: .leading)
-                }
-                Spacer()
-            }
-            .padding(48)
-        }
-        .onAppear {
-            let p = AVPlayer(url: request.url)
-            player = p
-            p.play()
-        }
-        .onDisappear { player?.pause() }
-        .onExitCommand { dismiss() }
-        .onReceive(ticker) { _ in
-            if let player {
-                let t = CMTimeGetSeconds(player.currentTime())
-                if t.isFinite { now = t }
-            }
-        }
-        .task {
-            if store.danmakuOn {
-                danmaku = await Danmaku.fetch(title: request.showTitle, episode: request.episode)
-            }
-            try? await Task.sleep(nanoseconds: 5_000_000_000)
-            showCount = false
-        }
-    }
-
-    private func refreshInfo() {
-        guard let item = player?.currentItem else { infoText = L.t("unknown"); return }
-        let size = item.presentationSize
-        var lines = ["\(request.title)"]
-        lines.append("\(L.t("resolution")): \(size.width > 0 ? "\(Int(size.width))×\(Int(size.height))" : L.t("unknown"))")
-        if let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: .audible) {
-            audioOptions = group.options
-            lines.append("\(L.t("audioTrack")): \(group.options.map(\.displayName).joined(separator: ", "))")
-        } else {
-            lines.append("\(L.t("audioTrack")): \(L.t("unknown"))")
-        }
-        if let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: .legible) {
-            subtitleOptions = group.options
-            lines.append("\(L.t("subtitleTrack")): \(group.options.isEmpty ? L.t("none") : group.options.map(\.displayName).joined(separator: ", "))")
-        } else {
-            lines.append("\(L.t("subtitleTrack")): \(L.t("none"))")
-        }
-        infoText = lines.joined(separator: "\n")
-    }
-    private func select(_ option: AVMediaSelectionOption?, audible: Bool) {
-        guard let item = player?.currentItem,
-              let group = item.asset.mediaSelectionGroup(
-                forMediaCharacteristic: audible ? .audible : .legible) else { return }
-        item.select(option, in: group)
-    }
-
-    private var visibleDanmaku: [DanmakuItem] {
-        danmaku.filter { now - $0.time >= 0 && now - $0.time < 9 }
-            .prefix(40).map { $0 }
-    }
-    private func xOffset(_ item: DanmakuItem, width: CGFloat) -> CGFloat {
-        if item.type == 4 || item.type == 5 { return width / 2 - 200 }
-        let progress = (now - item.time) / 9
-        return width - CGFloat(progress) * (width + 500)
-    }
-    private func yOffset(_ item: DanmakuItem, height: CGFloat) -> CGFloat {
-        let lane = CGFloat(abs(item.text.hashValue) % 10)
-        if item.type == 4 { return height - 140 - lane * 46 }
-        return 70 + lane * 46
-    }
-    private func color(_ rgb: Int) -> Color {
-        rgb == 0 ? .white : Color(
-            red: Double((rgb >> 16) & 0xFF) / 255,
-            green: Double((rgb >> 8) & 0xFF) / 255,
-            blue: Double(rgb & 0xFF) / 255)
-    }
+    var episodeName: String = ""
+    var resumeTime: Double = 0
 }
 
 // MARK: - Detail
+
+enum DetailRoute: Hashable {
+    case sources
+    case roads(String)
+    case episodes(String)   // SourceResult.id
+}
 
 struct DetailView: View {
     let item: BangumiItem
@@ -921,19 +843,8 @@ struct DetailView: View {
     @State private var loadingSources = true
     @State private var status = ""
     @State private var manualKeyword = ""
-    @State private var picker: (episode: Episode, rule: String, stream: String, referer: String)?
-    @State private var playing: PlayRequest?
-    @State private var resolving = false
-    @State private var selectedSource: SourceResult?
-    @State private var selectedRule: String?
-    @Environment(\.dismiss) private var dismissDetail
 
     var shown: BangumiItem { detail ?? item }
-    var groupedRules: [String] {
-        var seen: [String] = []
-        for src in sources where !seen.contains(src.rule) { seen.append(src.rule) }
-        return seen
-    }
 
     var body: some View {
         ScrollView {
@@ -959,14 +870,9 @@ struct DetailView: View {
                             Text(summary).font(.body).lineLimit(10)
                         }
                         HStack(spacing: 24) {
-                            Button {
-                                // Go to source selection; never auto-play.
-                                selectedSource = nil; selectedRule = nil
-                                status = sources.isEmpty ? status : L.t("pickSourceBelow")
-                            } label: {
+                            NavigationLink(value: DetailRoute.sources) {
                                 Label(L.t("startWatch"), systemImage: "play.fill")
                             }
-                            .disabled(sources.isEmpty || resolving)
                             Button {
                                 store.toggleFavourite(shown)
                             } label: {
@@ -979,70 +885,14 @@ struct DetailView: View {
 
                 Divider()
                 Text(L.t("sources")).font(.title2.bold())
-                if loadingSources { ProgressView(L.t("searchingSources")) }
-                if !status.isEmpty { Text(status).foregroundColor(.secondary) }
-                if resolving { ProgressView(L.t("resolving")) }
-
-                if let source = selectedSource {
-                    VStack(alignment: .leading, spacing: 16) {
-                        HStack(spacing: 24) {
-                            Button { selectedSource = nil } label: {
-                                Label(L.t("backRoads"), systemImage: "chevron.left")
-                            }
-                            Text("\(source.rule) · \(source.title) · \(source.road)（\(source.episodes.count) \(L.t("episodes"))）")
-                                .font(.title3.bold())
-                        }
-                        Text(L.t("pickEpisode")).foregroundColor(.secondary)
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 16)],
-                                  alignment: .leading, spacing: 16) {
-                            ForEach(source.episodes) { ep in
-                                Button(ep.name) { Task { await play(ep, rule: source.rule, referer: source.referer) } }
-                                    .disabled(resolving)
-                            }
-                        }
-                    }
-                } else if let rule = selectedRule {
-                    VStack(alignment: .leading, spacing: 16) {
-                        HStack(spacing: 24) {
-                            Button { selectedRule = nil } label: {
-                                Label(L.t("backSources"), systemImage: "chevron.left")
-                            }
-                            Text(rule).font(.title3.bold())
-                        }
-                        Text(L.t("pickRoad")).foregroundColor(.secondary)
-                        ForEach(sources.filter { $0.rule == rule }) { source in
-                            Button { selectedSource = source; status = "" } label: {
-                                HStack(spacing: 24) {
-                                    Image(systemName: "list.bullet.rectangle")
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(source.title).font(.headline)
-                                        Text("\(source.road) · \(source.episodes.count) \(L.t("episodes"))")
-                                            .font(.subheadline).foregroundColor(.secondary)
-                                    }
-                                    Spacer()
-                                    Image(systemName: "chevron.right")
-                                }.padding(.vertical, 8)
-                            }.buttonStyle(.card)
-                        }
-                    }
+                if loadingSources {
+                    ProgressView(L.t("searchingSources"))
+                } else if sources.isEmpty {
+                    Text(status.isEmpty ? L.t("noSource") : status)
+                        .foregroundColor(.secondary)
                 } else {
-                    VStack(alignment: .leading, spacing: 16) {
-                        ForEach(groupedRules, id: \.self) { rule in
-                            let group = sources.filter { $0.rule == rule }
-                            Button { selectedRule = rule; status = "" } label: {
-                                HStack(spacing: 24) {
-                                    Image(systemName: "play.rectangle.on.rectangle")
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(rule).font(.headline)
-                                        Text("\(group.count) \(L.t("roads")) · \(group.first?.title ?? "")")
-                                            .font(.subheadline).foregroundColor(.secondary)
-                                    }
-                                    Spacer()
-                                    Image(systemName: "chevron.right")
-                                }.padding(.vertical, 8)
-                            }.buttonStyle(.card)
-                        }
-                    }
+                    Text("\(Set(sources.map(\.rule)).count) \(L.t("sources"))")
+                        .foregroundColor(.secondary)
                 }
 
                 Divider()
@@ -1070,40 +920,20 @@ struct DetailView: View {
             await loadDetail()
             await loadSources(keyword: nil)
         }
-        .onExitCommand {
-            if selectedSource != nil { selectedSource = nil }
-            else if selectedRule != nil { selectedRule = nil }
-            else { dismissDetail() }
-        }
-        .fullScreenCover(item: $playing) { req in
-            PlayerView(request: req).environmentObject(store).environmentObject(uploads)
-        }
-        .confirmationDialog(L.t("choosePlayer"), isPresented: Binding(
-            get: { picker != nil },
-            set: { if !$0 { picker = nil } })) {
-            Button(L.t("internalDanmaku")) {
-                if let picker { startInternal(picker) }
-            }
-            ForEach(ExternalPlayer.all.filter(\.installed)) { player in
-                Button(player.name) {
-                    if let picker, let u = player.url(picker.stream) {
-                        UIApplication.shared.open(u)
-                    }
+        .navigationDestination(for: DetailRoute.self) { route in
+            switch route {
+            case .sources:
+                SourceListView(item: shown, sources: $sources,
+                               loading: $loadingSources)
+            case .roads(let rule):
+                RoadListView(rule: rule, sources: $sources)
+            case .episodes(let sourceId):
+                if let source = sources.first(where: { $0.id == sourceId }) {
+                    EpisodeListView(item: shown, source: source)
+                } else {
+                    Text(L.t("noSource"))
                 }
             }
-            Button(L.t("uploadToStorage")) {
-                if let picker {
-                    Task {
-                        await uploads.downloadAndUpload(
-                            stream: picker.stream,
-                            title: "\(shown.title) \(picker.episode.name)",
-                            referer: picker.referer)
-                    }
-                }
-            }
-            Button(L.t("cancel"), role: .cancel) {}
-        } message: {
-            Text(picker?.stream ?? "")
         }
     }
 
@@ -1153,8 +983,6 @@ struct DetailView: View {
     }
 
     func loadSources(keyword: String?) async {
-        selectedSource = nil
-        selectedRule = nil
         let cacheKey = "\(item.id)|\(keyword ?? item.title)|\(store.enabledRules.sorted().joined(separator: ","))"
         if let cached = SourceCache.shared.get(cacheKey) {
             sources = cached
@@ -1205,16 +1033,190 @@ struct DetailView: View {
         if sources.isEmpty { status = L.t("noSource") }
     }
 
-    func play(_ ep: Episode, rule: String, referer: String = "") async {
+}
+
+
+// MARK: - Source / road / episode pages (separate pushed pages so
+// focus and scroll position never jump back to the top)
+
+struct SourceListView: View {
+    let item: BangumiItem
+    @Binding var sources: [SourceResult]
+    @Binding var loading: Bool
+    @FocusState private var focusedRule: String?
+
+    var groupedRules: [String] {
+        var seen: [String] = []
+        for src in sources where !seen.contains(src.rule) { seen.append(src.rule) }
+        return seen
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Text(L.t("sourceList")).font(.largeTitle.bold())
+                Text(item.title).font(.title3).foregroundColor(.secondary)
+                if loading { ProgressView(L.t("searchingSources")) }
+                if !loading && sources.isEmpty {
+                    Text(L.t("noSource")).foregroundColor(.secondary)
+                }
+                ForEach(groupedRules, id: \.self) { rule in
+                    let group = sources.filter { $0.rule == rule }
+                    NavigationLink(value: DetailRoute.roads(rule)) {
+                        HStack(spacing: 24) {
+                            Image(systemName: "play.rectangle.on.rectangle")
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(rule).font(.headline)
+                                Text("\(group.count) \(L.t("roads")) · \(group.first?.title ?? "")")
+                                    .font(.subheadline).foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                        }.padding(.vertical, 8)
+                    }
+                    .buttonStyle(.card)
+                    .focused($focusedRule, equals: rule)
+                }
+            }
+            .padding(48)
+        }
+        .onAppear {
+            if focusedRule == nil { focusedRule = groupedRules.first }
+        }
+        .onChange(of: groupedRules) { rules in
+            if focusedRule == nil { focusedRule = rules.first }
+        }
+    }
+}
+
+struct RoadListView: View {
+    let rule: String
+    @Binding var sources: [SourceResult]
+    @FocusState private var focusedId: String?
+
+    var roads: [SourceResult] { sources.filter { $0.rule == rule } }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Text(rule).font(.largeTitle.bold())
+                Text(L.t("pickRoad")).foregroundColor(.secondary)
+                ForEach(roads) { source in
+                    NavigationLink(value: DetailRoute.episodes(source.id)) {
+                        HStack(spacing: 24) {
+                            Image(systemName: "list.bullet.rectangle")
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(source.title).font(.headline)
+                                Text("\(source.road) · \(source.episodes.count) \(L.t("episodes"))")
+                                    .font(.subheadline).foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                        }.padding(.vertical, 8)
+                    }
+                    .buttonStyle(.card)
+                    .focused($focusedId, equals: source.id)
+                }
+            }
+            .padding(48)
+        }
+        .onAppear {
+            if focusedId == nil { focusedId = roads.first?.id }
+        }
+    }
+}
+
+struct EpisodeListView: View {
+    let item: BangumiItem
+    let source: SourceResult
+    @EnvironmentObject var store: AppStore
+    @EnvironmentObject var uploads: UploadStore
+    @State private var picker: (episode: Episode, rule: String, stream: String, referer: String)?
+    @State private var playing: PlayRequest?
+    @State private var resolving = false
+    @State private var status = ""
+    @FocusState private var focusedEpisode: String?
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("\(source.rule) · \(source.road)").font(.largeTitle.bold())
+                Text(source.title).font(.title3).foregroundColor(.secondary)
+                Text(L.t("pickEpisode")).foregroundColor(.secondary)
+                if resolving { ProgressView(L.t("resolving")) }
+                if !status.isEmpty { Text(status).foregroundColor(.secondary) }
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 16)],
+                          alignment: .leading, spacing: 16) {
+                    ForEach(source.episodes) { ep in
+                        let pos = store.resumePosition(bgmId: item.id, episodeName: ep.name)
+                        Button {
+                            Task { await play(ep) }
+                        } label: {
+                            VStack(spacing: 4) {
+                                Text(ep.name)
+                                if pos > 0 {
+                                    Text("\(L.t("watchedTo")) \(Self.mmss(pos))")
+                                        .font(.caption).foregroundColor(.secondary)
+                                }
+                            }
+                        }
+                        .disabled(resolving)
+                        .focused($focusedEpisode, equals: ep.id)
+                    }
+                }
+            }
+            .padding(48)
+        }
+        .onAppear {
+            if focusedEpisode == nil { focusedEpisode = source.episodes.first?.id }
+        }
+        .fullScreenCover(item: $playing) { req in
+            PlayerView(request: req).environmentObject(store).environmentObject(uploads)
+        }
+        .confirmationDialog(L.t("choosePlayer"), isPresented: Binding(
+            get: { picker != nil },
+            set: { if !$0 { picker = nil } })) {
+            Button(L.t("internalDanmaku")) {
+                if let picker { startInternal(picker) }
+            }
+            ForEach(ExternalPlayer.all.filter(\.installed)) { player in
+                Button(player.name) {
+                    if let picker, let u = player.url(picker.stream) {
+                        UIApplication.shared.open(u)
+                    }
+                }
+            }
+            Button(L.t("uploadToStorage")) {
+                if let picker {
+                    Task {
+                        await uploads.downloadAndUpload(
+                            stream: picker.stream,
+                            title: "\(item.title) \(picker.episode.name)",
+                            referer: picker.referer)
+                    }
+                }
+            }
+            Button(L.t("cancel"), role: .cancel) {}
+        } message: {
+            Text(picker?.stream ?? "")
+        }
+    }
+
+    static func mmss(_ seconds: Double) -> String {
+        let total = Int(seconds)
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
+
+    func play(_ ep: Episode) async {
         resolving = true
         status = ""
         defer { resolving = false }
-        guard let stream = await Resolver.resolve(ep.url, referer: referer) else {
+        guard let stream = await Resolver.resolve(ep.url, referer: source.referer) else {
             status = L.t("resolveFail")
             return
         }
-        store.recordHistory(item: shown, episode: ep, rule: rule)
-        let choice = (episode: ep, rule: rule, stream: stream, referer: referer)
+        store.recordHistory(item: item, episode: ep, rule: source.rule)
+        let choice = (episode: ep, rule: source.rule, stream: stream, referer: source.referer)
         switch store.defaultPlayer {
         case "internal":
             startInternal(choice)
@@ -1233,11 +1235,14 @@ struct DetailView: View {
     func startInternal(_ choice: (episode: Episode, rule: String, stream: String, referer: String)) {
         guard let url = URL(string: choice.stream) else { return }
         playing = PlayRequest(url: url,
-                              title: "\(shown.title) \(choice.episode.name)",
+                              title: "\(item.title) \(choice.episode.name)",
                               bgmId: item.id,
                               episode: choice.episode.number,
-                              showTitle: shown.title,
-                              stream: choice.stream, referer: choice.referer)
+                              showTitle: item.title,
+                              stream: choice.stream, referer: choice.referer,
+                              episodeName: choice.episode.name,
+                              resumeTime: store.resumePosition(
+                                bgmId: item.id, episodeName: choice.episode.name))
     }
 }
 
@@ -1372,8 +1377,13 @@ struct CollectView: View {
                                     Text(entry.item.title).font(.headline)
                                     Text("\(entry.sourceRule) · \(entry.episodeName)")
                                         .font(.subheadline).foregroundColor(.secondary)
-                                    Text(entry.date, style: .date)
-                                        .font(.subheadline).foregroundColor(.secondary)
+                                    HStack(spacing: 16) {
+                                        Text(entry.date, style: .date)
+                                        if let pos = entry.position, pos > 0 {
+                                            Text("\(L.t("watchedTo")) \(EpisodeListView.mmss(pos))")
+                                        }
+                                    }
+                                    .font(.subheadline).foregroundColor(.secondary)
                                 }
                                 Spacer()
                             }
@@ -1409,8 +1419,10 @@ struct MyView: View {
                     }
 
                     Text(L.t("playback")).font(.title2.bold()).padding(.top, 12)
-                    Toggle(L.t("danmaku"), isOn: $store.danmakuOn)
-                        .frame(maxWidth: 700)
+                    NavigationLink(value: "danmaku") {
+                        Label(L.t("danmakuSettings"), systemImage: "text.bubble")
+                    }
+                    .buttonStyle(.card)
                     VStack(alignment: .leading, spacing: 12) {
                         Text(L.t("defaultPlayer")).font(.headline)
                         HStack(spacing: 16) {
@@ -1449,7 +1461,11 @@ struct MyView: View {
             }
             .navigationDestination(for: BangumiItem.self) { DetailView(item: $0) }
             .navigationDestination(for: String.self) { route in
-                if route == "uploads" { UploadsView() } else { RulesView() }
+                switch route {
+                case "uploads": UploadsView()
+                case "danmaku": DanmakuSettingsView()
+                default: RulesView()
+                }
             }
         }
     }
