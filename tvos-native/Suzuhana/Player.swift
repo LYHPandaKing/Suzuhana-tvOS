@@ -103,9 +103,9 @@ struct DanmakuSettingsView: View {
                     Toggle(L.t("danmakuBottom"), isOn: binding(\.showBottom))
                 }
                 Section {
-                // Segmented Pickers and native Steppers: one
-                // focusable control per List row (multiple Buttons
-                // in one row would merge into a single focus).
+                // One focusable control per List row (multiple
+                // Buttons in one row merge into a single focus;
+                // Stepper is unavailable on tvOS).
                 Picker(L.t("danmakuArea"), selection: binding(\.area)) {
                     Text(L.t("fullScreen")).tag(1.0)
                     Text("3/4").tag(0.75)
@@ -121,16 +121,32 @@ struct DanmakuSettingsView: View {
                     Text(L.t("fast")).tag(1.4)
                 }
                 .pickerStyle(.segmented)
-                Stepper(value: binding(\.fontSize), in: 20...56, step: 2) {
-                    LabeledContent(L.t("danmakuSize")) {
-                        Text("\(Int(store.danmakuSettings.fontSize))")
-                    }
+                LabeledContent(L.t("danmakuSize")) {
+                    Text("\(Int(store.danmakuSettings.fontSize))")
                 }
-                Stepper(value: binding(\.opacity), in: 0.1...1.0, step: 0.1) {
-                    LabeledContent(L.t("danmakuOpacity")) {
-                        Text("\(Int(store.danmakuSettings.opacity * 100))%")
-                    }
+                Button("\(L.t("danmakuSize")) \(L.t("decrease"))") {
+                    store.danmakuSettings.fontSize =
+                        max(20, store.danmakuSettings.fontSize - 2)
                 }
+                .disabled(store.danmakuSettings.fontSize <= 20)
+                Button("\(L.t("danmakuSize")) \(L.t("increase"))") {
+                    store.danmakuSettings.fontSize =
+                        min(56, store.danmakuSettings.fontSize + 2)
+                }
+                .disabled(store.danmakuSettings.fontSize >= 56)
+                LabeledContent(L.t("danmakuOpacity")) {
+                    Text("\(Int(store.danmakuSettings.opacity * 100))%")
+                }
+                Button("\(L.t("danmakuOpacity")) \(L.t("decrease"))") {
+                    store.danmakuSettings.opacity =
+                        max(0.1, store.danmakuSettings.opacity - 0.1)
+                }
+                .disabled(store.danmakuSettings.opacity <= 0.1)
+                Button("\(L.t("danmakuOpacity")) \(L.t("increase"))") {
+                    store.danmakuSettings.opacity =
+                        min(1.0, store.danmakuSettings.opacity + 0.1)
+                }
+                .disabled(store.danmakuSettings.opacity >= 1.0)
                 }
                 Section(L.t("blockedKeywords")) {
                 TextField(L.t("addKeyword"), text: $newKeyword)

@@ -107,6 +107,8 @@ enum L {
         "danmakuSpeed": [.zhHant: "速度", .zhHans: "速度", .en: "Speed", .ja: "速度"],
         "danmakuSize": [.zhHant: "大小", .zhHans: "大小", .en: "Size", .ja: "サイズ"],
         "danmakuOpacity": [.zhHant: "透明度", .zhHans: "透明度", .en: "Opacity", .ja: "不透明度"],
+        "decrease": [.zhHant: "減少", .zhHans: "减少", .en: "Decrease", .ja: "減らす"],
+        "increase": [.zhHant: "增加", .zhHans: "增加", .en: "Increase", .ja: "増やす"],
         "blockedKeywords": [.zhHant: "關鍵字封鎖", .zhHans: "关键字封锁", .en: "Blocked keywords", .ja: "キーワードブロック"],
         "addKeyword": [.zhHant: "加入封鎖關鍵字", .zhHans: "加入封锁关键字", .en: "Add blocked keyword", .ja: "ブロックキーワードを追加"],
         "add": [.zhHant: "加入", .zhHans: "加入", .en: "Add", .ja: "追加"],
