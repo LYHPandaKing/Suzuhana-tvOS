@@ -1,4 +1,7 @@
 #import "KazumiTvosWebviewPlugin.h"
+#import <AVFoundation/AVFoundation.h>
+#import <AVKit/AVKit.h>
+#import <UIKit/UIKit.h>
 
 #import <dlfcn.h>
 #import <objc/message.h>
@@ -210,37 +213,29 @@ static NSString *const kKazumiIframeScript =
     // tvOS build, so the Flutter player can never load anything.
     NSString *urlString = call.arguments[@"url"];
     NSURL *url = urlString ? [NSURL URLWithString:urlString] : nil;
-    dlopen("/System/Library/Frameworks/AVFoundation.framework/AVFoundation",
-           RTLD_NOW | RTLD_GLOBAL);
-    dlopen("/System/Library/Frameworks/AVKit.framework/AVKit",
-           RTLD_NOW | RTLD_GLOBAL);
-    Class playerClass = NSClassFromString(@"AVPlayer");
-    Class vcClass = NSClassFromString(@"AVPlayerViewController");
-    if (url == nil || playerClass == Nil || vcClass == Nil) {
-      result(@NO);
-      return;
+    if (url == nil) { result(@NO); return; }
+    static AVPlayer *retainedPlayer;
+    static AVPlayerViewController *retainedVC;
+    retainedPlayer = [AVPlayer playerWithURL:url];
+    retainedVC = [[AVPlayerViewController alloc] init];
+    retainedVC.player = retainedPlayer;
+    UIWindow *window = nil;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+      if ([scene isKindOfClass:[UIWindowScene class]]) {
+        for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+          if (w.isKeyWindow) window = w;
+        }
+        if (window == nil)
+          window = ((UIWindowScene *)scene).windows.firstObject;
+      }
     }
-    id player = ((id (*)(id, SEL, id))objc_msgSend)(
-        playerClass, NSSelectorFromString(@"playerWithURL:"), url);
-    id vc = ((id (*)(id, SEL))objc_msgSend)(
-        ((id (*)(id, SEL))objc_msgSend)(vcClass,
-            NSSelectorFromString(@"alloc")),
-        NSSelectorFromString(@"init"));
-    KazumiSendObject(vc, @"setPlayer:", player);
-    id app = ((id (*)(id, SEL))objc_msgSend)(
-        NSClassFromString(@"UIApplication"),
-        NSSelectorFromString(@"sharedApplication"));
-    id window = KazumiSend(app, @"keyWindow");
-    id root = KazumiSend(window, @"rootViewController");
-    while (KazumiSend(root, @"presentedViewController") != nil) {
-      root = KazumiSend(root, @"presentedViewController");
-    }
+    UIViewController *root = window.rootViewController;
+    while (root.presentedViewController != nil)
+      root = root.presentedViewController;
     if (root == nil) { result(@NO); return; }
-    SEL present = NSSelectorFromString(
-        @"presentViewController:animated:completion:");
-    ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(
-        root, present, vc, YES, nil);
-    KazumiSend(player, @"play");
+    [root presentViewController:retainedVC animated:YES completion:^{
+      [retainedPlayer play];
+    }];
     result(@YES);
   } else if ([call.method isEqualToString:@"resolve"]) {
     [self resolveWithArguments:call.arguments result:result];

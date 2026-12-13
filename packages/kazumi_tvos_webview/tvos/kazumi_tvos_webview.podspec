@@ -12,6 +12,7 @@ m3u8/mp4 URLs from playback pages. Sideload-only.
   s.source           = { :path => '.' }
   s.source_files     = 'Classes/**/*'
   s.platform         = :tvos, '15.0'
+  s.frameworks       = 'AVFoundation', 'AVKit', 'UIKit'
   s.pod_target_xcconfig = {
     'DEFINES_MODULE' => 'YES',
     # Do not depend on the Flutter pod: it does not declare tvOS.
