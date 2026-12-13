@@ -662,6 +662,7 @@ struct DetailView: View {
     @State private var picker: (episode: Episode, rule: String, stream: String)?
     @State private var playing: PlayRequest?
     @State private var resolving = false
+    @State private var selectedSource: SourceResult?
 
     var shown: BangumiItem { detail ?? item }
 
@@ -690,9 +691,9 @@ struct DetailView: View {
                         }
                         HStack(spacing: 24) {
                             Button {
-                                if let first = sources.first, let ep = first.episodes.first {
-                                    Task { await play(ep, rule: first.rule) }
-                                }
+                                // Go to source selection; never auto-play.
+                                selectedSource = nil
+                                status = sources.isEmpty ? status : "請喺下面揀一個播放來源"
                             } label: {
                                 Label("開始觀看", systemImage: "play.fill")
                             }
@@ -713,15 +714,50 @@ struct DetailView: View {
                 if !status.isEmpty { Text(status).foregroundColor(.secondary) }
                 if resolving { ProgressView("解析串流中…") }
 
-                ForEach(sources) { source in
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("\(source.rule) · \(source.title) · \(source.road)（\(source.episodes.count) 集）")
-                            .font(.title3.bold())
+                if let source = selectedSource {
+                    // Step 2: episode list of the chosen source.
+                    VStack(alignment: .leading, spacing: 16) {
+                        HStack(spacing: 24) {
+                            Button {
+                                selectedSource = nil
+                            } label: {
+                                Label("返回來源清單", systemImage: "chevron.left")
+                            }
+                            Text("\(source.rule) · \(source.title) · \(source.road)（\(source.episodes.count) 集）")
+                                .font(.title3.bold())
+                        }
+                        Text("揀一集開始播放").foregroundColor(.secondary)
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 16)],
                                   alignment: .leading, spacing: 16) {
                             ForEach(source.episodes) { ep in
                                 Button(ep.name) { Task { await play(ep, rule: source.rule) } }
+                                    .disabled(resolving)
                             }
+                        }
+                    }
+                } else {
+                    // Step 1: source list. Choosing a source only
+                    // shows its episodes; nothing plays yet.
+                    VStack(alignment: .leading, spacing: 16) {
+                        ForEach(sources) { source in
+                            Button {
+                                selectedSource = source
+                                status = ""
+                            } label: {
+                                HStack(spacing: 24) {
+                                    Image(systemName: "play.rectangle.on.rectangle")
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text("\(source.rule) · \(source.title)")
+                                            .font(.headline)
+                                        Text("\(source.road) · \(source.episodes.count) 集")
+                                            .font(.subheadline).foregroundColor(.secondary)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                }
+                                .padding(.vertical, 8)
+                            }
+                            .buttonStyle(.card)
                         }
                     }
                 }
@@ -799,6 +835,7 @@ struct DetailView: View {
     }
 
     func loadSources(keyword: String?) async {
+        selectedSource = nil
         loadingSources = true
         status = ""
         defer { loadingSources = false }
