@@ -341,7 +341,6 @@ struct PlayerView: View {
     /// Mirrors the system transport-bar visibility: title, resume
     /// position and download progress appear/disappear with it.
     @State private var controlsVisible = true
-    @State private var showExitWarning = false
     @State private var sheet: PlayerSheet?
     @State private var playerRef: AVPlayer?
 
@@ -365,13 +364,11 @@ struct PlayerView: View {
                 },
                 onUpload: { sheet = .downloads },
                 onMenuExit: {
-                    // Controls already hidden: this Menu press exits.
-                    // Warn first while downloads are running.
-                    if uploads.activeCount > 0 {
-                        showExitWarning = true
-                    } else {
-                        dismiss()
-                    }
+                    // Controls already hidden: this Menu press exits
+                    // playback only (back to the episode list), so no
+                    // download warning here. The warning belongs to
+                    // leaving the app from a tab root (RootExitWarning).
+                    dismiss()
                 },
                 onControlsVisibility: { controlsVisible = $0 },
                 onPlayerReady: { playerRef = $0 },
@@ -422,14 +419,6 @@ struct PlayerView: View {
             .padding(.leading, 60).padding(.top, 40)
             .allowsHitTesting(false)
             }
-        }
-        .confirmationDialog(L.t("exitInterruptTitle"),
-                            isPresented: $showExitWarning,
-                            titleVisibility: .visible) {
-            Button(L.t("exitAnyway"), role: .destructive) { dismiss() }
-            Button(L.t("stayHere"), role: .cancel) {}
-        } message: {
-            Text(L.t("exitInterruptMessage"))
         }
         .sheet(item: $sheet) { which in
             switch which {
