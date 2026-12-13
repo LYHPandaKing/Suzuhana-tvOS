@@ -351,7 +351,7 @@ struct ContentView: View {
                 }
                 .searchable(text: $query, prompt: "搜索番剧名称")
                 .onSubmit(of: .search) { Task { await store.search(query) } }
-                .onChange(of: query) { _, newValue in
+                .onChange(of: query) { newValue in
                     // Live search: tvOS keyboard submit is unreliable
                     // and Cangjie composition eats characters, so
                     // search as text settles instead of on submit.
