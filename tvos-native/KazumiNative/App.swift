@@ -240,7 +240,12 @@ struct DetailView: View {
             .padding(48)
         }
         .task {
-            sources = await Resolver.giriSearch(item.title)
+            var found: [SourceResult] = []
+            for candidate in titleCandidates {
+                found = await Resolver.giriSearch(candidate)
+                if !found.isEmpty { break }
+            }
+            sources = found
             loading = false
             if sources.isEmpty { status = "暫時搵唔到播放來源" }
         }
@@ -266,6 +271,19 @@ struct DetailView: View {
         } message: {
             Text(resolved ?? "")
         }
+    }
+
+    var titleCandidates: [String] {
+        var list = [item.title]
+        // Strip season suffixes the source site may not use.
+        let stripped = item.title
+            .replacingOccurrences(of: " 第三季", with: "")
+            .replacingOccurrences(of: " 第二季", with: "")
+            .replacingOccurrences(of: " 第四季", with: "")
+            .replacingOccurrences(of: " 第五季", with: "")
+        if stripped != item.title { list.append(stripped) }
+        if item.name != item.title { list.append(item.name) }
+        return list
     }
 
     func play(_ ep: Episode) async {
@@ -309,7 +327,6 @@ struct ContentView: View {
                     if store.loading { ProgressView() }
                     if !store.message.isEmpty { Text(store.message) }
                 }
-                .navigationTitle("推薦")
                 .navigationDestination(for: Int.self) { id in
                     if let item = store.trending.first(where: { $0.id == id })
                         ?? store.results.first(where: { $0.id == id }) {
@@ -332,9 +349,19 @@ struct ContentView: View {
                     .padding(48)
                     if store.loading { ProgressView() }
                 }
-                .navigationTitle("搜尋")
                 .searchable(text: $query, prompt: "搜索番剧名称")
                 .onSubmit(of: .search) { Task { await store.search(query) } }
+                .onChange(of: query) { _, newValue in
+                    // Live search: tvOS keyboard submit is unreliable
+                    // and Cangjie composition eats characters, so
+                    // search as text settles instead of on submit.
+                    Task {
+                        try? await Task.sleep(nanoseconds: 800_000_000)
+                        if query == newValue && !newValue.isEmpty {
+                            await store.search(newValue)
+                        }
+                    }
+                }
                 .navigationDestination(for: Int.self) { id in
                     if let item = store.results.first(where: { $0.id == id }) {
                         DetailView(item: item)
