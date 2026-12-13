@@ -44,6 +44,18 @@
   self.items = parsed;
   self.nextIndex = 0;
   self.lastTime = -1;
+  UILabel *banner = [[UILabel alloc] init];
+  banner.text = [NSString stringWithFormat:@"彈幕已載入 %lu 條",
+                   (unsigned long)self.items.count];
+  banner.font = [UIFont boldSystemFontOfSize:36];
+  banner.textColor = UIColor.whiteColor;
+  banner.shadowColor = UIColor.blackColor;
+  banner.shadowOffset = CGSizeMake(1, 1);
+  [banner sizeToFit];
+  banner.frame = CGRectMake(80, 60, banner.bounds.size.width, 48);
+  [self addSubview:banner];
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)),
+                 dispatch_get_main_queue(), ^{ [banner removeFromSuperview]; });
   self.timer = [NSTimer scheduledTimerWithTimeInterval:0.25
                                                  target:self
                                                selector:@selector(tick)
@@ -347,11 +359,13 @@ static NSString *const kKazumiIframeScript =
     [root presentViewController:retainedVC animated:YES completion:^{
       if ([danmakuJson isKindOfClass:[NSString class]] &&
           danmakuJson.length > 2) {
+        UIView *host = retainedVC.contentOverlayView ?: retainedVC.view;
         KazumiDanmakuOverlay *overlay = [[KazumiDanmakuOverlay alloc]
-            initWithFrame:retainedVC.view.bounds];
+            initWithFrame:host.bounds];
         overlay.autoresizingMask =
             UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        [retainedVC.view addSubview:overlay];
+        [host addSubview:overlay];
+        [host bringSubviewToFront:overlay];
         [overlay startWithPlayer:retainedPlayer json:danmakuJson];
       }
       [retainedPlayer play];

@@ -126,12 +126,21 @@ Future<bool> offerTvosExternalPlayback(String mediaUrl,
   // picker always shows; internal AVPlayer is the autofocus default
   // and one press plays.
   final installed = await installedTvosExternalPlayers();
+  String? danmaku;
+  if (danmakuJson != null) {
+    try {
+      danmaku = await danmakuJson.timeout(const Duration(seconds: 8));
+    } catch (_) {}
+  }
+  final danmakuCount = danmaku == null
+      ? 0
+      : '"m":'.allMatches(danmaku).length;
 
   final choice = await KazumiDialog.show<String>(
     builder: (context) => AlertDialog(
       title: const Text('選擇播放器'),
       content: Text(
-        'Kazumi 內置播放器支援彈幕；'
+        'Kazumi 內置播放器支援彈幕（本集已載入 $danmakuCount 條）；'
         '跳去外部播放器就冇彈幕，部分需要 Referer 嘅來源亦可能播唔到。\n\n'
         '串流地址：$mediaUrl',
       ),
@@ -151,12 +160,6 @@ Future<bool> offerTvosExternalPlayback(String mediaUrl,
   );
   if (choice == null) return true;
   if (choice == 'internal') {
-    String? danmaku;
-    if (danmakuJson != null) {
-      try {
-        danmaku = await danmakuJson.timeout(const Duration(seconds: 10));
-      } catch (_) {}
-    }
     return KazumiTvosWebView.playNative(mediaUrl,
         title: title, danmakuJson: danmaku);
   }
