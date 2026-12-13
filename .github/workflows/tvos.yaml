@@ -24,21 +24,27 @@ jobs:
       - name: Clone repository
         uses: actions/checkout@v4
       - name: Set up Flutter
+        if: false  # Flutter 版暫停，只出原生版（用戶 2026-12-13）
         uses: subosito/flutter-action@v2.16.0
         with:
           channel: stable
       - name: Install flutter-tvos
+        if: false  # Flutter 版暫停，只出原生版（用戶 2026-12-13）
         run: |
           git clone --depth 1 --branch "$FLUTTER_TVOS_TAG" \
             https://github.com/fluttertv/flutter-tvos.git "$HOME/flutter-tvos"
           echo "$HOME/flutter-tvos/bin" >> "$GITHUB_PATH"
       - name: Precache tvOS engine
+        if: false  # Flutter 版暫停，只出原生版（用戶 2026-12-13）
         run: flutter-tvos precache
       - name: Doctor
+        if: false  # Flutter 版暫停，只出原生版（用戶 2026-12-13）
         run: flutter-tvos doctor -v
       - name: Add tvOS platform
+        if: false  # Flutter 版暫停，只出原生版（用戶 2026-12-13）
         run: flutter-tvos create . --platforms=tvos
       - name: Declare external-player URL schemes
+        if: false  # Flutter 版暫停，只出原生版（用戶 2026-12-13）
         run: |
           PLIST=tvos/Runner/Info.plist
           /usr/libexec/PlistBuddy -c 'Add :LSApplicationQueriesSchemes array' "$PLIST" || true
@@ -48,10 +54,13 @@ jobs:
           /usr/libexec/PlistBuddy -c 'Print :LSApplicationQueriesSchemes' "$PLIST"
 
       - name: Get dependencies
+        if: false  # Flutter 版暫停，只出原生版（用戶 2026-12-13）
         run: flutter pub get
       - name: Install native build tools
+        if: false  # Flutter 版暫停，只出原生版（用戶 2026-12-13）
         run: brew install cmake ninja
       - name: Build tvOS app (unsigned)
+        if: false  # Flutter 版暫停，只出原生版（用戶 2026-12-13）
         run: >-
           flutter-tvos build tvos --release --no-codesign
           --dart-define=DANDANAPI_APPID=$DANDANAPI_APPID
@@ -59,6 +68,7 @@ jobs:
           --dart-define=KAZUMI_APPID=$KAZUMI_APPID
           --dart-define=KAZUMI_KEY=$KAZUMI_KEY
       - name: Create IPA
+        if: false  # Flutter 版暫停，只出原生版（用戶 2026-12-13）
         run: |
           mkdir Payload
           cp -R build/tvos/Release-appletvos/Runner.app Payload/Runner.app
@@ -67,6 +77,7 @@ jobs:
             --preserve-metadata=identifier,entitlements {} \;
           zip -q -r Kazumi_tvos_no_sign.ipa Payload
       - name: Upload tvOS build
+        if: false  # Flutter 版暫停，只出原生版（用戶 2026-12-13）
         uses: actions/upload-artifact@v4
         with:
           name: tvos_outputs

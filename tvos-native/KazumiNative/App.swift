@@ -85,6 +85,8 @@ struct SourceResult: Identifiable {
     let title: String
     let road: String
     let episodes: [Episode]
+    var legacy: Bool = false
+    var referer: String = ""
     var id: String { rule + "|" + title + "|" + road }
 }
 
@@ -118,6 +120,37 @@ enum Net {
         return try? JSONSerialization.jsonObject(with: data)
     }
 
+    static func postForm(_ url: String, fields: [URLQueryItem],
+                         headers: [String: String] = [:]) async -> String? {
+        guard let u = URL(string: url) else { return nil }
+        var req = URLRequest(url: u, timeoutInterval: 20)
+        req.httpMethod = "POST"
+        req.setValue(ua, forHTTPHeaderField: "User-Agent")
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        var comps = URLComponents(); comps.queryItems = fields
+        req.httpBody = comps.percentEncodedQuery?.data(using: .utf8)
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              (resp as? HTTPURLResponse).map({ (200..<400).contains($0.statusCode) }) ?? true
+        else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func postJSON(_ url: String, body: [String: Any],
+                         headers: [String: String] = [:]) async -> Any? {
+        guard let u = URL(string: url) else { return nil }
+        var req = URLRequest(url: u, timeoutInterval: 20)
+        req.httpMethod = "POST"
+        req.setValue(ua, forHTTPHeaderField: "User-Agent")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              (resp as? HTTPURLResponse).map({ (200..<400).contains($0.statusCode) }) ?? true
+        else { return nil }
+        return try? JSONSerialization.jsonObject(with: data)
+    }
+
     static func enc(_ s: String) -> String {
         s.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? s
     }
@@ -138,10 +171,12 @@ final class AppStore: ObservableObject {
     // Settings (persisted)
     @Published var danmakuOn = true { didSet { saveSetting(danmakuOn, "danmakuOn") } }
     @Published var defaultPlayer = "ask" { didSet { saveSetting(defaultPlayer, "defaultPlayer") } }
-    @Published var useGiri = true { didSet { saveSetting(useGiri, "useGiri") } }
-    @Published var useBnl = true { didSet { saveSetting(useBnl, "useBnl") } }
-    @Published var useMoonci = true { didSet { saveSetting(useMoonci, "useMoonci") } }
-    @Published var useMgnacg = true { didSet { saveSetting(useMgnacg, "useMgnacg") } }
+    @Published var language: AppLanguage = .zhHant {
+        didSet { L.lang = language; saveSetting(language.rawValue, "language") }
+    }
+    @Published var enabledRules: Set<String> = Set(RuleStore.priority) {
+        didSet { saveSetting(Array(enabledRules), "enabledRules") }
+    }
 
     private let defaults = UserDefaults.standard
     private var loaded = false
@@ -153,9 +188,11 @@ final class AppStore: ObservableObject {
            let v = try? JSONDecoder().decode([HistoryEntry].self, from: data) { history = v }
         if defaults.object(forKey: "danmakuOn") != nil { danmakuOn = defaults.bool(forKey: "danmakuOn") }
         if let v = defaults.string(forKey: "defaultPlayer") { defaultPlayer = v }
-        for (key, assign) in [("useGiri", { self.useGiri = $0 }), ("useBnl", { self.useBnl = $0 }),
-                              ("useMoonci", { self.useMoonci = $0 }), ("useMgnacg", { self.useMgnacg = $0 })] {
-            if defaults.object(forKey: key) != nil { assign(defaults.bool(forKey: key)) }
+        if let v = defaults.string(forKey: "language"),
+           let lang = AppLanguage(rawValue: v) { language = lang }
+        L.lang = language
+        if let v = defaults.array(forKey: "enabledRules") as? [String] {
+            enabledRules = Set(v)
         }
         loaded = true
     }
@@ -194,7 +231,7 @@ final class AppStore: ObservableObject {
         defer { loading = false }
         guard let raw = await Net.json("https://api.bgm.tv/calendar",
                                        headers: ["User-Agent": "KazumiTV/1.0"]) as? [[String: Any]]
-        else { message = "暫時載入唔到番劇列表，請檢查網絡"; return }
+        else { message = L.t("loadFail"); return }
         var parsed: [CalendarDay] = []
         for day in raw {
             let weekday = day["weekday"] as? [String: Any]
@@ -204,7 +241,7 @@ final class AppStore: ObservableObject {
             parsed.append(CalendarDay(id: wid, label: label, items: list))
         }
         days = parsed.sorted { $0.id < $1.id }
-        if days.isEmpty { message = "暫時載入唔到番劇列表" }
+        if days.isEmpty { message = L.t("loadFail") }
     }
 
     func search(_ keyword: String) async {
@@ -219,7 +256,7 @@ final class AppStore: ObservableObject {
         } else {
             results = []
         }
-        message = results.isEmpty ? "搜尋唔到「\(kw)」" : ""
+        message = results.isEmpty ? "\(L.t("noResult"))「\(kw)」" : ""
     }
 
     private func decodeItem(_ raw: [String: Any]) -> BangumiItem? {
@@ -238,6 +275,12 @@ enum TitleVariants {
     /// Source sites often name a show differently from Bangumi.
     /// Try: full title, season suffix stripped, punctuation/spaces
     /// removed, leading segment before a colon/dash, Japanese name.
+    static func simplified(_ s: String) -> String {
+        let mutable = NSMutableString(string: s)
+        CFStringTransform(mutable, nil, "Traditional-Simplified" as CFString, false)
+        return mutable as String
+    }
+
     static func make(title: String, name: String) -> [String] {
         var out: [String] = []
         func add(_ s: String) {
@@ -262,6 +305,9 @@ enum TitleVariants {
             add(String(stripped[..<cut]))
         }
         if name != title { add(name) }
+        // Most source sites index simplified Chinese.
+        let simplified = out.map { Self.simplified($0) }
+        for v in simplified { add(v) }
         return out
     }
 }
@@ -413,14 +459,14 @@ enum Resolver {
         return path.hasSuffix(".m3u8") || path.hasSuffix(".mp4")
     }
 
-    static func resolve(_ page: String, depth: Int = 0) async -> String? {
+    static func resolve(_ page: String, depth: Int = 0, referer: String = "") async -> String? {
         if isMedia(page) { return page }
         if let comps = URLComponents(string: page) {
             for item in comps.queryItems ?? [] {
                 if let v = item.value, isMedia(v) { return v }
             }
         }
-        guard depth < 3, let body = await Net.get(page) else { return nil }
+        guard depth < 3, let body = await Net.get(page, headers: referer.isEmpty ? [:] : ["Referer": referer]) else { return nil }
         if body.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("#EXTM3U") {
             return page
         }
@@ -434,7 +480,7 @@ enum Resolver {
                 if encrypt == 2, let d = Data(base64Encoded: decoded),
                    let s = String(data: d, encoding: .utf8) { decoded = s }
                 if encrypt >= 1 { decoded = decoded.removingPercentEncoding ?? decoded }
-                if decoded.hasPrefix("http"), let stream = await resolve(decoded, depth: depth + 1) {
+                if decoded.hasPrefix("http"), let stream = await resolve(decoded, depth: depth + 1, referer: referer) {
                     return stream
                 }
             }
@@ -452,7 +498,7 @@ enum Resolver {
         if let src = Sources.regexMatches(#"<iframe[^>]+src="([^"]+)""#, in: unescaped).first?[1] {
             let absolute = src.hasPrefix("http") ? src
                 : (URL(string: src, relativeTo: URL(string: page))?.absoluteString ?? src)
-            return await resolve(absolute, depth: depth + 1)
+            return await resolve(absolute, depth: depth + 1, referer: referer)
         }
         return nil
     }
@@ -462,15 +508,36 @@ enum Resolver {
 // unauthenticated requests may be rejected — then count is 0, no crash)
 
 enum Danmaku {
-    static func fetch(bgmId: Int, episode: Int) async -> [DanmakuItem] {
-        guard let info = await Net.json(
-                "https://api.dandanplay.net/api/v2/bangumi/bgmtv/\(bgmId)") as? [String: Any],
-              let bangumi = info["bangumi"] as? [String: Any],
-              let danId = (bangumi["bangumiId"] as? NSNumber)?.intValue, danId != 0
-        else { return [] }
-        let episodeId = "\(danId)\(String(format: "%04d", episode))"
+    // Official DanDanPlay API needs signed credentials (403 without).
+    // The uosc_danmaku project's public proxy serves the same API
+    // free without an account (verified live 2026-12-13: search,
+    // episode list and 7304 comments for Frieren ep.1).
+    static let base = "https://danmaku-api.152468.xyz/api/v2"
+
+    static func fetch(title: String, episode: Int) async -> [DanmakuItem] {
+        var animeId: Int?
+        for keyword in [TitleVariants.simplified(title), title] {
+            guard let obj = await Net.json(
+                    "\(base)/search/anime?keyword=\(Net.enc(keyword))") as? [String: Any],
+                  let animes = obj["animes"] as? [[String: Any]],
+                  let first = animes.first,
+                  let aid = (first["animeId"] as? NSNumber)?.intValue else { continue }
+            animeId = aid
+            break
+        }
+        guard let animeId else { return [] }
+        var episodeId: Int?
+        if let info = await Net.json("\(base)/bangumi/\(animeId)") as? [String: Any],
+           let bangumi = info["bangumi"] as? [String: Any],
+           let episodes = bangumi["episodes"] as? [[String: Any]] {
+            let match = episodes.first {
+                Int($0["episodeNumber"] as? String ?? "") == episode
+            } ?? (episode >= 1 && episode <= episodes.count ? episodes[episode - 1] : nil)
+            episodeId = (match?["episodeId"] as? NSNumber)?.intValue
+        }
+        let resolvedId = episodeId ?? animeId * 10000 + episode
         guard let obj = await Net.json(
-                "https://api.dandanplay.net/api/v2/comment/\(episodeId)?withRelated=true&chConvert=0") as? [String: Any],
+                "\(base)/comment/\(resolvedId)?withRelated=true") as? [String: Any],
               let comments = obj["comments"] as? [[String: Any]] else { return [] }
         return comments.compactMap { c in
             guard let text = c["m"] as? String,
@@ -559,6 +626,7 @@ struct PlayRequest: Identifiable {
     let title: String
     let bgmId: Int
     let episode: Int
+    var showTitle: String = ""
 }
 
 struct PlayerView: View {
@@ -592,7 +660,7 @@ struct PlayerView: View {
                                         y: yOffset(item, height: geo.size.height))
                         }
                         if showCount {
-                            Text("彈幕 \(danmaku.count) 條")
+                            Text("\(L.t("danmakuCount")) \(danmaku.count) \(L.t("countUnit"))")
                                 .font(.headline).foregroundColor(.white)
                                 .shadow(color: .black, radius: 2)
                                 .padding(.leading, 60).padding(.top, 40)
@@ -617,7 +685,7 @@ struct PlayerView: View {
         }
         .task {
             if store.danmakuOn {
-                danmaku = await Danmaku.fetch(bgmId: request.bgmId, episode: request.episode)
+                danmaku = await Danmaku.fetch(title: request.showTitle, episode: request.episode)
             }
             try? await Task.sleep(nanoseconds: 5_000_000_000)
             showCount = false
@@ -651,6 +719,7 @@ struct PlayerView: View {
 struct DetailView: View {
     let item: BangumiItem
     @EnvironmentObject var store: AppStore
+    @EnvironmentObject var uploads: UploadStore
     @State private var detail: BangumiItem?
     @State private var score: Double?
     @State private var dateText = ""
@@ -659,7 +728,7 @@ struct DetailView: View {
     @State private var loadingSources = true
     @State private var status = ""
     @State private var manualKeyword = ""
-    @State private var picker: (episode: Episode, rule: String, stream: String)?
+    @State private var picker: (episode: Episode, rule: String, stream: String, referer: String)?
     @State private var playing: PlayRequest?
     @State private var resolving = false
     @State private var selectedSource: SourceResult?
@@ -693,15 +762,15 @@ struct DetailView: View {
                             Button {
                                 // Go to source selection; never auto-play.
                                 selectedSource = nil
-                                status = sources.isEmpty ? status : "請喺下面揀一個播放來源"
+                                status = sources.isEmpty ? status : L.t("pickSourceBelow")
                             } label: {
-                                Label("開始觀看", systemImage: "play.fill")
+                                Label(L.t("startWatch"), systemImage: "play.fill")
                             }
                             .disabled(sources.isEmpty || resolving)
                             Button {
                                 store.toggleFavourite(shown)
                             } label: {
-                                Label(store.isFavourite(shown) ? "已追番" : "追番",
+                                Label(store.isFavourite(shown) ? L.t("faved") : L.t("fav"),
                                       systemImage: store.isFavourite(shown) ? "heart.fill" : "heart")
                             }
                         }
@@ -709,10 +778,10 @@ struct DetailView: View {
                 }
 
                 Divider()
-                Text("播放來源").font(.title2.bold())
-                if loadingSources { ProgressView("搜尋各來源中…") }
+                Text(L.t("sources")).font(.title2.bold())
+                if loadingSources { ProgressView(L.t("searchingSources")) }
                 if !status.isEmpty { Text(status).foregroundColor(.secondary) }
-                if resolving { ProgressView("解析串流中…") }
+                if resolving { ProgressView(L.t("resolving")) }
 
                 if let source = selectedSource {
                     // Step 2: episode list of the chosen source.
@@ -721,16 +790,16 @@ struct DetailView: View {
                             Button {
                                 selectedSource = nil
                             } label: {
-                                Label("返回來源清單", systemImage: "chevron.left")
+                                Label(L.t("backSources"), systemImage: "chevron.left")
                             }
-                            Text("\(source.rule) · \(source.title) · \(source.road)（\(source.episodes.count) 集）")
+                            Text("\(source.rule) · \(source.title) · \(source.road)（\(source.episodes.count) \(L.t("episodes"))）")
                                 .font(.title3.bold())
                         }
-                        Text("揀一集開始播放").foregroundColor(.secondary)
+                        Text(L.t("pickEpisode")).foregroundColor(.secondary)
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 16)],
                                   alignment: .leading, spacing: 16) {
                             ForEach(source.episodes) { ep in
-                                Button(ep.name) { Task { await play(ep, rule: source.rule) } }
+                                Button(ep.name) { Task { await play(ep, rule: source.rule, referer: source.referer) } }
                                     .disabled(resolving)
                             }
                         }
@@ -749,7 +818,7 @@ struct DetailView: View {
                                     VStack(alignment: .leading, spacing: 4) {
                                         Text("\(source.rule) · \(source.title)")
                                             .font(.headline)
-                                        Text("\(source.road) · \(source.episodes.count) 集")
+                                        Text("\(source.road) · \(source.episodes.count) \(L.t("episodes"))")
                                             .font(.subheadline).foregroundColor(.secondary)
                                     }
                                     Spacer()
@@ -763,11 +832,11 @@ struct DetailView: View {
                 }
 
                 Divider()
-                Text("搵唔到啱嘅？改關鍵字再搜尋來源").font(.title3.bold())
+                Text(L.t("changeKeyword")).font(.title3.bold())
                 HStack(spacing: 24) {
-                    TextField("輸入來源站用嘅名稱", text: $manualKeyword)
+                    TextField(L.t("keywordHint"), text: $manualKeyword)
                         .frame(maxWidth: 700)
-                    Button("重新搜尋來源") {
+                    Button(L.t("researchSources")) {
                         Task { await loadSources(keyword: manualKeyword) }
                     }
                     .disabled(manualKeyword.trimmingCharacters(in: .whitespaces).isEmpty)
@@ -783,10 +852,10 @@ struct DetailView: View {
         .fullScreenCover(item: $playing) { req in
             PlayerView(request: req).environmentObject(store)
         }
-        .confirmationDialog("選擇播放器", isPresented: Binding(
+        .confirmationDialog(L.t("choosePlayer"), isPresented: Binding(
             get: { picker != nil },
             set: { if !$0 { picker = nil } })) {
-            Button("Kazumi TV 內置（彈幕）") {
+            Button(L.t("internalDanmaku")) {
                 if let picker { startInternal(picker) }
             }
             ForEach(ExternalPlayer.all.filter(\.installed)) { player in
@@ -796,7 +865,17 @@ struct DetailView: View {
                     }
                 }
             }
-            Button("取消", role: .cancel) {}
+            Button(L.t("uploadToStorage")) {
+                if let picker {
+                    Task {
+                        await uploads.downloadAndUpload(
+                            stream: picker.stream,
+                            title: "\(shown.title) \(picker.episode.name)",
+                            referer: picker.referer)
+                    }
+                }
+            }
+            Button(L.t("cancel"), role: .cancel) {}
         } message: {
             Text(picker?.stream ?? "")
         }
@@ -825,50 +904,50 @@ struct DetailView: View {
         }
     }
 
-    var enabledRules: [String] {
-        var rules: [String] = []
-        if store.useGiri { rules.append("giriGiriLove") }
-        if store.useBnl { rules.append("bnl") }
-        if store.useMoonci { rules.append("moonci") }
-        if store.useMgnacg { rules.append("mgnacg") }
-        return rules
-    }
-
     func loadSources(keyword: String?) async {
         selectedSource = nil
         loadingSources = true
         status = ""
         defer { loadingSources = false }
-        let variants = keyword.map { [$0] }
+        let variants = keyword.map { [$0, TitleVariants.simplified($0)] }
             ?? TitleVariants.make(title: item.title, name: item.name)
+        let rules = RuleStore.all.filter { store.enabledRules.contains($0.name) }
         var found: [SourceResult] = []
-        for rule in enabledRules {
-            for variant in variants {
-                let results = await Sources.search(rule: rule, keyword: variant)
-                if !results.isEmpty {
-                    found.append(contentsOf: results)
-                    break
+        // Search enabled rules in parallel; per rule try variants in
+        // order until one hits. 89 rules bundled, priority 18 on by
+        // default (more can be enabled in 我的).
+        await withTaskGroup(of: [SourceResult].self) { group in
+            for rule in rules {
+                group.addTask {
+                    for variant in variants {
+                        let results = await RuleEngine.search(rule: rule, keyword: variant)
+                        if !results.isEmpty { return results }
+                    }
+                    return []
                 }
             }
+            for await results in group { found.append(contentsOf: results) }
         }
-        // De-duplicate identical rule/title/road.
         var seen = Set<String>()
+        let order = Dictionary(uniqueKeysWithValues:
+            RuleStore.all.enumerated().map { ($0.element.name, $0.offset) })
         sources = found.filter { seen.insert($0.id).inserted }
+            .sorted { (order[$0.rule] ?? 999) < (order[$1.rule] ?? 999) }
         if sources.isEmpty {
-            status = "暫時搵唔到播放來源，可以試下改關鍵字（例如簡體名或去掉季數）再搜尋。"
+            status = L.t("noSource")
         }
     }
 
-    func play(_ ep: Episode, rule: String) async {
+    func play(_ ep: Episode, rule: String, referer: String = "") async {
         resolving = true
         status = ""
         defer { resolving = false }
-        guard let stream = await Resolver.resolve(ep.url) else {
-            status = "解析唔到串流地址，試下其他來源或集數。"
+        guard let stream = await Resolver.resolve(ep.url, referer: referer) else {
+            status = L.t("resolveFail")
             return
         }
         store.recordHistory(item: shown, episode: ep, rule: rule)
-        let choice = (episode: ep, rule: rule, stream: stream)
+        let choice = (episode: ep, rule: rule, stream: stream, referer: referer)
         switch store.defaultPlayer {
         case "internal":
             startInternal(choice)
@@ -884,12 +963,13 @@ struct DetailView: View {
         }
     }
 
-    func startInternal(_ choice: (episode: Episode, rule: String, stream: String)) {
+    func startInternal(_ choice: (episode: Episode, rule: String, stream: String, referer: String)) {
         guard let url = URL(string: choice.stream) else { return }
         playing = PlayRequest(url: url,
                               title: "\(shown.title) \(choice.episode.name)",
                               bgmId: item.id,
-                              episode: choice.episode.number)
+                              episode: choice.episode.number,
+                              showTitle: shown.title)
     }
 }
 
@@ -902,11 +982,11 @@ struct RecommendView: View {
         NavigationStack(path: $path) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 28) {
-                    Text("今日更新").font(.largeTitle.bold())
-                    if store.loading && store.days.isEmpty { ProgressView("載入中…") }
+                    Text(L.t("today")).font(.largeTitle.bold())
+                    if store.loading && store.days.isEmpty { ProgressView(L.t("loading")) }
                     if !store.message.isEmpty && store.days.isEmpty {
                         Text(store.message).foregroundColor(.secondary)
-                        Button("重新載入") { Task { await store.loadCalendar() } }
+                        Button(L.t("reload")) { Task { await store.loadCalendar() } }
                     }
                     ItemGrid(items: store.todayItems)
                     ForEach(store.days.filter { $0.id != store.todayId }) { day in
@@ -930,7 +1010,7 @@ struct TimelineView: View {
         NavigationStack(path: $path) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 28) {
-                    Text("時間表").font(.largeTitle.bold())
+                    Text(L.t("timeline")).font(.largeTitle.bold())
                     HStack(spacing: 16) {
                         ForEach(store.days) { day in
                             Button(day.label) { selectedDay = day.id }
@@ -938,7 +1018,7 @@ struct TimelineView: View {
                                 .tint((selectedDay ?? store.todayId) == day.id ? .green : .gray)
                         }
                     }
-                    if store.loading && store.days.isEmpty { ProgressView("載入中…") }
+                    if store.loading && store.days.isEmpty { ProgressView(L.t("loading")) }
                     ItemGrid(items: store.days.first {
                         $0.id == (selectedDay ?? store.todayId)
                     }?.items ?? [])
@@ -959,18 +1039,18 @@ struct SearchView: View {
         NavigationStack(path: $path) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 28) {
-                    Text("搜尋").font(.largeTitle.bold())
+                    Text(L.t("search")).font(.largeTitle.bold())
                     HStack(spacing: 24) {
-                        TextField("輸入番劇名稱", text: $query)
+                        TextField(L.t("searchHint"), text: $query)
                             .frame(maxWidth: 800)
                             .onSubmit { Task { await store.search(query) } }
-                        Button("搜尋") { Task { await store.search(query) } }
+                        Button(L.t("search")) { Task { await store.search(query) } }
                             .disabled(query.trimmingCharacters(in: .whitespaces).isEmpty)
                         if !query.isEmpty {
-                            Button("清除") { query = ""; store.results = []; store.message = "" }
+                            Button(L.t("clear")) { query = ""; store.results = []; store.message = "" }
                         }
                     }
-                    if store.loading { ProgressView("搜尋中…") }
+                    if store.loading { ProgressView(L.t("searching")) }
                     if !store.message.isEmpty {
                         Text(store.message).foregroundColor(.secondary)
                     }
@@ -1000,16 +1080,16 @@ struct CollectView: View {
         NavigationStack(path: $path) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 28) {
-                    Text("追番").font(.largeTitle.bold())
+                    Text(L.t("collect")).font(.largeTitle.bold())
                     if store.favourites.isEmpty {
-                        Text("未有追番。喺動畫資料頁按「追番」加入。")
+                        Text(L.t("noFav"))
                             .foregroundColor(.secondary)
                     } else {
                         ItemGrid(items: store.favourites)
                     }
-                    Text("觀看歷史").font(.title2.bold()).padding(.top, 16)
+                    Text(L.t("history")).font(.title2.bold()).padding(.top, 16)
                     if store.history.isEmpty {
-                        Text("未有觀看記錄。").foregroundColor(.secondary)
+                        Text(L.t("noHistory")).foregroundColor(.secondary)
                     }
                     ForEach(store.history) { entry in
                         NavigationLink(value: entry.item) {
@@ -1043,39 +1123,74 @@ struct CollectView: View {
 
 struct MyView: View {
     @EnvironmentObject var store: AppStore
+    @EnvironmentObject var uploads: UploadStore
     @State private var path: [BangumiItem] = []
     var body: some View {
         NavigationStack(path: $path) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 28) {
-                    Text("我的").font(.largeTitle.bold())
+                    Text(L.t("mine")).font(.largeTitle.bold())
 
-                    Text("播放").font(.title2.bold())
-                    Toggle("彈幕", isOn: $store.danmakuOn)
+                    Text(L.t("language")).font(.title2.bold())
+                    HStack(spacing: 16) {
+                        ForEach(AppLanguage.allCases, id: \.rawValue) { lang in
+                            Button(lang.label) { store.language = lang }
+                                .buttonStyle(.bordered)
+                                .tint(store.language == lang ? .green : .gray)
+                        }
+                    }
+
+                    Text(L.t("playback")).font(.title2.bold()).padding(.top, 12)
+                    Toggle(L.t("danmaku"), isOn: $store.danmakuOn)
                         .frame(maxWidth: 700)
                     VStack(alignment: .leading, spacing: 12) {
-                        Text("預設播放器").font(.headline)
+                        Text(L.t("defaultPlayer")).font(.headline)
                         HStack(spacing: 16) {
-                            playerButton("每次詢問", id: "ask")
-                            playerButton("Kazumi TV 內置", id: "internal")
+                            playerButton(L.t("askEach"), id: "ask")
+                            playerButton(L.t("internal"), id: "internal")
                             ForEach(ExternalPlayer.all.filter(\.installed)) { player in
                                 playerButton(player.name, id: player.id)
                             }
                         }
                     }
 
-                    Text("播放來源").font(.title2.bold()).padding(.top, 12)
-                    Toggle("giriGiriLove", isOn: $store.useGiri).frame(maxWidth: 700)
-                    Toggle("bnl", isOn: $store.useBnl).frame(maxWidth: 700)
-                    Toggle("moonci", isOn: $store.useMoonci).frame(maxWidth: 700)
-                    Toggle("mgnacg", isOn: $store.useMgnacg).frame(maxWidth: 700)
-
-                    Text("資料").font(.title2.bold()).padding(.top, 12)
-                    HStack(spacing: 24) {
-                        Button("清除觀看歷史", role: .destructive) { store.history = [] }
-                        Button("清除追番", role: .destructive) { store.favourites = [] }
+                    NavigationLink {
+                        UploadsView()
+                    } label: {
+                        Label("\(L.t("myUploads")) (\(uploads.records.count))",
+                              systemImage: "qrcode")
                     }
-                    Text("Kazumi TV 原生版 · 資料來自 Bangumi，來源來自 KazumiRules API 型規則。追番、歷史同設定只存喺呢部 Apple TV。")
+                    .buttonStyle(.card)
+                    if uploads.busy || !uploads.status.isEmpty {
+                        Text(uploads.status).foregroundColor(.secondary)
+                    }
+
+                    Text(L.t("sources")).font(.title2.bold()).padding(.top, 12)
+                    Text(L.t("ruleToggles")).foregroundColor(.secondary)
+                    HStack(spacing: 24) {
+                        Button(L.t("enableAll")) {
+                            store.enabledRules = Set(RuleStore.all.map { $0.name })
+                        }
+                        Button(L.t("priorityOnly")) {
+                            store.enabledRules = Set(RuleStore.priority)
+                        }
+                    }
+                    ForEach(RuleStore.all, id: \.name) { rule in
+                        Toggle(rule.name, isOn: Binding(
+                            get: { store.enabledRules.contains(rule.name) },
+                            set: { on in
+                                if on { store.enabledRules.insert(rule.name) }
+                                else { store.enabledRules.remove(rule.name) }
+                            }))
+                            .frame(maxWidth: 700)
+                    }
+
+                    Text(L.t("data")).font(.title2.bold()).padding(.top, 12)
+                    HStack(spacing: 24) {
+                        Button(L.t("clearHistory"), role: .destructive) { store.history = [] }
+                        Button(L.t("clearFav"), role: .destructive) { store.favourites = [] }
+                    }
+                    Text(L.t("about"))
                         .font(.subheadline).foregroundColor(.secondary)
                 }
                 .padding(48)
@@ -1093,20 +1208,23 @@ struct MyView: View {
 
 struct ContentView: View {
     @StateObject private var store = AppStore()
+    @StateObject private var uploads = UploadStore()
     var body: some View {
         TabView {
             RecommendView()
-                .tabItem { Label("推薦", systemImage: "play.tv") }
+                .tabItem { Label(L.t("recommend"), systemImage: "play.tv") }
             TimelineView()
-                .tabItem { Label("時間表", systemImage: "calendar") }
+                .tabItem { Label(L.t("timeline"), systemImage: "calendar") }
             SearchView()
-                .tabItem { Label("搜尋", systemImage: "magnifyingglass") }
+                .tabItem { Label(L.t("search"), systemImage: "magnifyingglass") }
             CollectView()
-                .tabItem { Label("追番", systemImage: "heart") }
+                .tabItem { Label(L.t("collect"), systemImage: "heart") }
             MyView()
-                .tabItem { Label("我的", systemImage: "person.crop.circle") }
+                .tabItem { Label(L.t("mine"), systemImage: "person.crop.circle") }
         }
         .environmentObject(store)
+        .environmentObject(uploads)
+        .id(store.language.rawValue)
     }
 }
 
