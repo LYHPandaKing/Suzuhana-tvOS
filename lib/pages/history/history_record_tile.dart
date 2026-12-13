@@ -4,6 +4,7 @@ import 'package:kazumi/bean/widget/kazumi_menu.dart';
 import 'package:kazumi/bean/widget/loading_indicator.dart';
 import 'package:kazumi/modules/collect/collect_type.dart';
 import 'package:kazumi/modules/history/history_module.dart';
+import 'package:kazumi/utils/device.dart';
 
 class HistoryRecordTile extends StatelessWidget {
   const HistoryRecordTile({
@@ -62,7 +63,7 @@ class HistoryRecordTile extends StatelessWidget {
     return Dismissible(
       key: ValueKey(history.key),
       direction:
-          busy || editing ? DismissDirection.none : DismissDirection.endToStart,
+          busy || editing || isTvOS ? DismissDirection.none : DismissDirection.endToStart,
       // The parent removes saved deletions; failed writes keep the row usable.
       confirmDismiss: (_) async {
         await onDelete();
