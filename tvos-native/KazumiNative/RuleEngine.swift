@@ -576,25 +576,34 @@ enum RuleEngine {
             guard !title.isEmpty, !href.isEmpty else { continue }
             let detailURL = absolute(href, base: rule.baseURL)
             let roads = await chapters(rule: rule, source: detailURL)
-            for (i, eps) in roads.enumerated() where !eps.isEmpty {
+            for (i, road) in roads.enumerated() where !road.episodes.isEmpty {
                 out.append(SourceResult(
                     rule: rule.name, title: title,
-                    road: roads.count > 1 ? "\(L.t("road"))\(i + 1)" : L.t("mainRoad"),
-                    episodes: eps, legacy: rule.useLegacyParser == true,
+                    road: roadName(road.name, index: i, count: roads.count),
+                    episodes: road.episodes, legacy: rule.useLegacyParser == true,
                     referer: rule.referer ?? ""))
             }
         }
         return out
     }
 
-    static func chapters(rule: KazumiRule, source: String) async -> [[Episode]] {
+    /// Source-given road name if there is one; only fall back to
+    /// a numbered label when the source names nothing.
+    static func roadName(_ name: String, index: Int, count: Int) -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        return count > 1 ? "\(L.t("road"))\(index + 1)" : L.t("mainRoad")
+    }
+
+    static func chapters(rule: KazumiRule, source: String) async
+        -> [(name: String, episodes: [Episode])] {
         if rule.chapterMode == "api", let config = rule.chapterApiConfig {
             return await apiChapters(rule: rule, config: config, source: source)
         }
         guard let html = await Net.get(source, headers: headers(rule)) else { return [] }
         let doc = HTMLParser.parse(html)
         let roadNodes = XPath.eval(rule.chapterRoads ?? "", context: doc)
-        var roads: [[Episode]] = []
+        var roads: [(name: String, episodes: [Episode])] = []
         for road in roadNodes {
             var eps: [Episode] = []
             var seen = Set<String>()
@@ -606,9 +615,54 @@ enum RuleEngine {
                 eps.append(Episode(name: name,
                                    url: absolute(href, base: rule.baseURL)))
             }
-            if !eps.isEmpty { roads.append(eps) }
+            if !eps.isEmpty { roads.append(("", eps)) }
+        }
+        // Attach the source site's own road/tab names.
+        let names = roadTabNames(doc: doc, count: roads.count)
+        if names.count == roads.count {
+            roads = zip(names, roads).map { ($0, $1.episodes) }
         }
         return roads
+    }
+
+    /// Find road tab labels in a detail page: anchor tabs
+    /// (href="#..."), elements classed as tab/source/line, in
+    /// document order. Only trusted when the count matches the
+    /// number of roads exactly.
+    static func roadTabNames(doc: HNode, count: Int) -> [String] {
+        guard count > 0 else { return [] }
+        let all = doc.descendants()
+        func shortText(_ node: HNode) -> String? {
+            let text = node.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty, text.count <= 24,
+                  node.children.count <= 2 else { return nil }
+            return text
+        }
+        func collect(_ nodes: [HNode]) -> [String] {
+            var out: [String] = []
+            for node in nodes {
+                if let text = shortText(node), out.last != text {
+                    out.append(text)
+                }
+            }
+            return out
+        }
+        let anchors = collect(all.filter {
+            $0.tag == "a" && ($0.attrs["href"] ?? "").hasPrefix("#")
+        })
+        if anchors.count == count { return anchors }
+        let markers = ["tab", "source", "line", "road", "playfrom",
+                       "anthology", "playlist"]
+        let classed = collect(all.filter { node in
+            guard ["a", "li", "span", "div", "button"].contains(node.tag)
+            else { return false }
+            let cls = ((node.attrs["class"] ?? "") + " "
+                       + (node.attrs["id"] ?? "")).lowercased()
+            return markers.contains { cls.contains($0) }
+                && !cls.contains("list") && !cls.contains("item")
+        })
+        if classed.count == count { return classed }
+        return []
     }
 
     // MARK: API mode
@@ -656,11 +710,11 @@ enum RuleEngine {
             if rule.chapterMode == "api", let chapterConfig = rule.chapterApiConfig {
                 let roads = await apiChapters(rule: rule, config: chapterConfig,
                                               source: source)
-                for (i, eps) in roads.enumerated() where !eps.isEmpty {
+                for (i, road) in roads.enumerated() where !road.episodes.isEmpty {
                     out.append(SourceResult(
                         rule: rule.name, title: title,
-                        road: roads.count > 1 ? "\(L.t("road"))\(i + 1)" : L.t("mainRoad"),
-                        episodes: eps, legacy: rule.useLegacyParser == true,
+                        road: roadName(road.name, index: i, count: roads.count),
+                        episodes: road.episodes, legacy: rule.useLegacyParser == true,
                         referer: rule.referer ?? ""))
                 }
             } else {
@@ -669,11 +723,11 @@ enum RuleEngine {
                 let detail = template.isEmpty ? source
                     : fill(template, ["source": source])
                 let roads = await chapters(rule: rule, source: absolute(detail, base: rule.baseURL))
-                for (i, eps) in roads.enumerated() where !eps.isEmpty {
+                for (i, road) in roads.enumerated() where !road.episodes.isEmpty {
                     out.append(SourceResult(
                         rule: rule.name, title: title,
-                        road: roads.count > 1 ? "\(L.t("road"))\(i + 1)" : L.t("mainRoad"),
-                        episodes: eps, legacy: rule.useLegacyParser == true,
+                        road: roadName(road.name, index: i, count: roads.count),
+                        episodes: road.episodes, legacy: rule.useLegacyParser == true,
                         referer: rule.referer ?? ""))
                 }
             }
@@ -682,7 +736,8 @@ enum RuleEngine {
     }
 
     static func apiChapters(rule: KazumiRule, config: KazumiRule.ApiConfig,
-                            source: String) async -> [[Episode]] {
+                            source: String) async
+        -> [(name: String, episodes: [Episode])] {
         guard let root = await apiRequest(rule: rule, config: config,
                                           values: ["source": source])
         else { return [] }
@@ -691,9 +746,10 @@ enum RuleEngine {
                 .components(separatedBy: config.roadSeparator ?? "$$$")
             let roadTexts = JSONPath.text(JSONPath.eval(config.roadEpisodesPath ?? "", root: root).first)
                 .components(separatedBy: config.roadSeparator ?? "$$$")
-            _ = names
-            return roadTexts.map { road in
-                road.components(separatedBy: config.episodeSeparator ?? "#")
+            // Road names come from the source itself
+            // (e.g. giriGiriLove vod_play_from), never invented.
+            return roadTexts.enumerated().map { index, road in
+                let eps = road.components(separatedBy: config.episodeSeparator ?? "#")
                     .compactMap { part -> Episode? in
                         let kv = part.components(separatedBy: config.fieldSeparator ?? "$")
                         guard kv.count >= 2, kv[1].hasPrefix("http") else { return nil }
@@ -704,12 +760,14 @@ enum RuleEngine {
                         }
                         return Episode(name: kv[0], url: url)
                     }
-            }.filter { !$0.isEmpty }
+                return (name: index < names.count ? names[index] : "",
+                        episodes: eps)
+            }.filter { !$0.episodes.isEmpty }
         }
         // Nested format.
         var roadItems = JSONPath.eval(config.roadsPath ?? "", root: root)
         if roadItems.isEmpty { roadItems = [root] }
-        var roads: [[Episode]] = []
+        var roads: [(name: String, episodes: [Episode])] = []
         for (roadIndex, roadItem) in roadItems.enumerated() {
             var epItems = JSONPath.eval(config.episodesPath ?? "", root: roadItem)
             if epItems.isEmpty, config.episodesPath?.isEmpty ?? true {
@@ -745,7 +803,11 @@ enum RuleEngine {
                     name: name.isEmpty ? "\(epIndex + 1)" : name,
                     url: absolute(url, base: rule.baseURL)))
             }
-            if !eps.isEmpty { roads.append(eps) }
+            if !eps.isEmpty {
+                let roadName = JSONPath.text(
+                    JSONPath.eval(config.roadNamePath ?? "", root: roadItem).first)
+                roads.append((roadName, eps))
+            }
         }
         return roads
     }

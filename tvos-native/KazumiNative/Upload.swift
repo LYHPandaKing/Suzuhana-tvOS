@@ -17,57 +17,201 @@ struct UploadRecord: Identifiable, Codable {
     let date: Date
 }
 
+/// One download-then-upload job. Persisted so failed/interrupted
+/// jobs survive relaunch and can be retried by long-press.
+struct DownloadTask: Identifiable, Codable {
+    enum State: String, Codable {
+        case queued, downloading, uploading, done, failed, cancelled
+    }
+    var id: String = UUID().uuidString
+    var title: String
+    var stream: String
+    var referer: String = ""
+    var state: State = .queued
+    /// 0...1 across download (first half) + upload (second half).
+    var progress: Double = 0
+    var message: String = ""
+    var url: String? = nil
+    var expiresAt: String? = nil
+    var date: Date = Date()
+    var isActive: Bool { state == .queued || state == .downloading || state == .uploading }
+    var percent: Int { Int((min(max(progress, 0), 1) * 100).rounded()) }
+}
+
 @MainActor
 final class UploadStore: ObservableObject {
-    @Published var records: [UploadRecord] = [] { didSet { save() } }
-    @Published var busy = false
+    @Published var records: [UploadRecord] = [] { didSet { saveRecords() } }
+    @Published var tasks: [DownloadTask] = [] { didSet { saveTasks() } }
     @Published var status = ""
-    @Published var progressPercent: Int? = nil
     private var loaded = false
+    private var running: [String: Task<Void, Never>] = [:]
+
+    var busy: Bool { activeCount > 0 }
+    var activeCount: Int { tasks.filter(\.isActive).count }
+    var totalCount: Int { tasks.count }
+    /// Overall progress across all active tasks (queued count as 0).
+    var overallPercent: Int? {
+        let active = tasks.filter(\.isActive)
+        guard !active.isEmpty else { return nil }
+        let avg = active.reduce(0.0) { $0 + $1.progress } / Double(active.count)
+        return Int((avg * 100).rounded())
+    }
+    var progressPercent: Int? { overallPercent }
 
     init() {
         if let data = UserDefaults.standard.data(forKey: "uploads"),
            let v = try? JSONDecoder().decode([UploadRecord].self, from: data) {
             records = v
         }
+        if let data = UserDefaults.standard.data(forKey: "downloadTasks"),
+           let v = try? JSONDecoder().decode([DownloadTask].self, from: data) {
+            // Anything mid-flight when the app exited was interrupted.
+            tasks = v.map { task in
+                var t = task
+                if t.isActive {
+                    t.state = .failed
+                    t.message = L.t("taskFailed")
+                }
+                return t
+            }
+        }
         loaded = true
     }
-    private func save() {
+    private func saveRecords() {
         guard loaded, let data = try? JSONEncoder().encode(records) else { return }
         UserDefaults.standard.set(data, forKey: "uploads")
     }
+    private func saveTasks() {
+        guard loaded, let data = try? JSONEncoder().encode(tasks) else { return }
+        UserDefaults.standard.set(data, forKey: "downloadTasks")
+    }
 
+    @discardableResult
+    func enqueue(stream: String, title: String, referer: String) -> DownloadTask {
+        let task = DownloadTask(title: title, stream: stream, referer: referer)
+        tasks.insert(task, at: 0)
+        status = "\(L.t("downloadQueued"))：\(title)"
+        pump()
+        return task
+    }
+
+    /// Legacy entry point: now just enqueues a task.
     func downloadAndUpload(stream: String, title: String, referer: String) async {
-        guard !busy else { return }
-        busy = true
-        defer { busy = false; progressPercent = nil }
+        enqueue(stream: stream, title: title, referer: referer)
+    }
+
+    func cancel(_ id: String) {
+        running[id]?.cancel()
+        running[id] = nil
+        update(id) { t in
+            if t.isActive {
+                t.state = .cancelled
+                t.message = L.t("taskCancelled")
+            }
+        }
+        pump()
+    }
+
+    func retry(_ id: String) {
+        update(id) { t in
+            t.state = .queued
+            t.progress = 0
+            t.message = ""
+            t.url = nil
+            t.expiresAt = nil
+        }
+        pump()
+    }
+
+    private func update(_ id: String, _ change: (inout DownloadTask) -> Void) {
+        guard let idx = tasks.firstIndex(where: { $0.id == id }) else { return }
+        var copy = tasks
+        change(&copy[idx])
+        tasks = copy
+    }
+
+    /// Run one task at a time so several downloads do not fight
+    /// over bandwidth; the rest stay queued with their own rows.
+    private func pump() {
+        guard running.isEmpty,
+              let next = tasks.last(where: { $0.state == .queued }) else { return }
+        let id = next.id
+        running[id] = Task { [weak self] in
+            await self?.run(id)
+            await MainActor.run { [weak self] in
+                self?.running[id] = nil
+                self?.pump()
+            }
+        }
+    }
+
+    private func run(_ id: String) async {
+        guard let task = tasks.first(where: { $0.id == id }) else { return }
         do {
-            progressPercent = 0
-            status = "\(L.t("downloading")) 0%"
+            update(id) { t in
+                t.state = .downloading
+                t.progress = 0
+                t.message = "\(L.t("downloading")) 0%"
+            }
             let (file, filename, contentType) = try await Self.download(
-                stream: stream, title: title, referer: referer) { [weak self] fraction in
+                stream: task.stream, title: task.title, referer: task.referer
+            ) { [weak self] fraction in
                 Task { @MainActor in
-                    let pct = Int((fraction * 100).rounded())
-                    self?.progressPercent = pct
-                    self?.status = "\(L.t("downloading")) \(pct)%"
+                    self?.update(id) { t in
+                        guard t.state == .downloading else { return }
+                        t.progress = fraction * 0.5
+                        t.message = "\(L.t("downloading")) \(Int((fraction * 100).rounded()))%"
+                    }
                 }
             }
             defer { try? FileManager.default.removeItem(at: file) }
-            progressPercent = 0
-            status = "\(L.t("uploading")) 0%"
+            if Task.isCancelled { throw CancellationError() }
+            update(id) { t in
+                t.state = .uploading
+                t.progress = 0.5
+                t.message = "\(L.t("uploading")) 0%"
+            }
             let record = try await Self.upload(
                 file: file, filename: filename,
-                contentType: contentType, title: title) { [weak self] fraction in
+                contentType: contentType, title: task.title) { [weak self] fraction in
                 Task { @MainActor in
-                    let pct = Int((fraction * 100).rounded())
-                    self?.progressPercent = pct
-                    self?.status = "\(L.t("uploading")) \(pct)%"
+                    self?.update(id) { t in
+                        guard t.state == .uploading else { return }
+                        t.progress = 0.5 + fraction * 0.5
+                        t.message = "\(L.t("uploading")) \(Int((fraction * 100).rounded()))%"
+                    }
                 }
             }
+            if Task.isCancelled { throw CancellationError() }
             records.insert(record, at: 0)
+            update(id) { t in
+                t.state = .done
+                t.progress = 1
+                t.url = record.url
+                t.expiresAt = record.expiresAt
+                t.message = L.t("taskDone")
+            }
             status = L.t("uploadDone")
+        } catch is CancellationError {
+            update(id) { t in
+                if t.state != .cancelled {
+                    t.state = .cancelled
+                    t.message = L.t("taskCancelled")
+                }
+            }
         } catch {
-            status = "\(L.t("uploadFail"))：\(error.localizedDescription)"
+            if Task.isCancelled {
+                update(id) { t in
+                    t.state = .cancelled
+                    t.message = L.t("taskCancelled")
+                }
+            } else {
+                update(id) { t in
+                    t.state = .failed
+                    t.message = "\(L.t("uploadFail"))：\(error.localizedDescription)"
+                }
+                status = "\(L.t("uploadFail"))：\(error.localizedDescription)"
+            }
         }
     }
 
@@ -115,6 +259,7 @@ final class UploadStore: ObservableObject {
             let handle = try FileHandle(forWritingTo: out)
             defer { try? handle.close() }
             for (i, segment) in segments.enumerated() {
+                if Task.isCancelled { throw CancellationError() }
                 let url = absolute(segment, base: playlistURL)
                 let data = try await fetchData(url, headers: headers) { fraction in
                     progress((Double(i) + fraction) / Double(segments.count))
@@ -261,6 +406,7 @@ final class UploadStore: ObservableObject {
         defer { try? handle.close() }
         var parts: [[String: Any]] = []
         for part in 1...totalParts {
+            if Task.isCancelled { throw CancellationError() }
             guard let urlString = urls[part], let url = URL(string: urlString) else {
                 throw UploadError.message("沒有第 \(part) 部分上傳連結")
             }
@@ -339,44 +485,120 @@ struct QRCodeView: View {
     }
 }
 
+/// Download task list shared by the player sheet and
+/// Mine -> My uploads. Completed task: select to show QR code.
+/// Failed/cancelled: long-press to retry. Running: long-press
+/// to cancel.
+struct DownloadTasksView: View {
+    @EnvironmentObject var uploads: UploadStore
+    @State private var qrTask: DownloadTask?
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
+                Text(L.t("downloadTasks")).font(.largeTitle.bold())
+                Text("\(L.t("downloadTaskCount"))：\(uploads.totalCount) · \(L.t("downloadingCount"))：\(uploads.activeCount)"
+                     + (uploads.overallPercent.map { " · \(L.t("overallProgress")) \($0)%" } ?? ""))
+                    .font(.headline).foregroundColor(.secondary)
+                if let pct = uploads.overallPercent {
+                    ProgressView(value: Double(pct), total: 100)
+                        .frame(maxWidth: 700)
+                }
+                if uploads.tasks.isEmpty {
+                    Text(L.t("noDownloadTasks")).foregroundColor(.secondary)
+                }
+                ForEach(uploads.tasks) { task in
+                    Button {
+                        if task.state == .done, task.url != nil {
+                            qrTask = task
+                        }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 16) {
+                                Image(systemName: icon(task.state))
+                                Text(task.title).font(.headline)
+                                    .multilineTextAlignment(.leading)
+                                Spacer()
+                                Text("\(task.percent)%").font(.headline)
+                            }
+                            ProgressView(value: task.progress, total: 1)
+                            Text(task.message.isEmpty ? stateLabel(task.state) : task.message)
+                                .font(.subheadline).foregroundColor(.secondary)
+                            if let expires = task.expiresAt, !expires.isEmpty {
+                                Text("\(L.t("expires"))：\(expires)")
+                                    .font(.subheadline).foregroundColor(.secondary)
+                            }
+                        }
+                        .padding(.vertical, 8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(.card)
+                    .contextMenu {
+                        if task.isActive {
+                            Button(L.t("cancelDownload"), role: .destructive) {
+                                uploads.cancel(task.id)
+                            }
+                        }
+                        if task.state == .failed || task.state == .cancelled {
+                            Button(L.t("retry")) {
+                                uploads.retry(task.id)
+                            }
+                        }
+                        if task.state == .done, task.url != nil {
+                            Button("QR code") { qrTask = task }
+                        }
+                    }
+                }
+            }
+            .padding(48)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .sheet(item: $qrTask) { task in
+            VStack(spacing: 24) {
+                Text(task.title).font(.title3.bold())
+                    .multilineTextAlignment(.center)
+                if let url = task.url {
+                    QRCodeView(text: url)
+                    Text(url).font(.headline).foregroundColor(.green)
+                }
+                if let expires = task.expiresAt, !expires.isEmpty {
+                    Text("\(L.t("expires"))：\(expires)")
+                        .foregroundColor(.secondary)
+                }
+            }
+            .padding(48)
+            .onExitCommand { qrTask = nil }
+        }
+    }
+
+    private func icon(_ state: DownloadTask.State) -> String {
+        switch state {
+        case .queued: return "clock"
+        case .downloading: return "arrow.down.circle"
+        case .uploading: return "icloud.and.arrow.up"
+        case .done: return "checkmark.circle.fill"
+        case .failed: return "exclamationmark.triangle.fill"
+        case .cancelled: return "xmark.circle"
+        }
+    }
+    private func stateLabel(_ state: DownloadTask.State) -> String {
+        switch state {
+        case .queued: return L.t("taskQueued")
+        case .downloading: return L.t("downloading")
+        case .uploading: return L.t("uploading")
+        case .done: return L.t("taskDone")
+        case .failed: return L.t("taskFailed")
+        case .cancelled: return L.t("taskCancelled")
+        }
+    }
+}
+
 struct UploadsView: View {
     @EnvironmentObject var uploads: UploadStore
     @Environment(\.dismiss) var dismiss
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 28) {
-                Text(L.t("myUploads")).font(.largeTitle.bold())
-                if uploads.busy || !uploads.status.isEmpty {
-                    HStack(spacing: 16) {
-                        if uploads.busy { ProgressView() }
-                        Text(uploads.status).foregroundColor(.secondary)
-                    }
-                    if let pct = uploads.progressPercent {
-                        ProgressView(value: Double(pct), total: 100)
-                            .frame(maxWidth: 700)
-                    }
-                }
-                if uploads.records.isEmpty {
-                    Text(L.t("noUploads")).foregroundColor(.secondary)
-                }
-                ForEach(uploads.records) { record in
-                    HStack(alignment: .top, spacing: 36) {
-                        QRCodeView(text: record.url)
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text(record.title).font(.title3.bold())
-                            Text(record.url).font(.headline).foregroundColor(.green)
-                            Text("\(L.t("expires"))：\(record.expiresAt.isEmpty ? L.t("unknown") : record.expiresAt)")
-                                .foregroundColor(.secondary)
-                            Text(record.date, style: .date)
-                                .foregroundColor(.secondary)
-                        }
-                        Spacer()
-                    }
-                    .padding(.vertical, 12)
-                }
-            }
-            .padding(48)
-        }
-        .onExitCommand { dismiss() }
+        DownloadTasksView()
+            .environmentObject(uploads)
+            .onExitCommand { dismiss() }
     }
 }

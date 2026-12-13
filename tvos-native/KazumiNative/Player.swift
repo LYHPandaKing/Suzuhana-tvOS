@@ -11,6 +11,7 @@ struct DanmakuSettingsView: View {
     var danmakuCount = 0
     var initialKeyword = ""
     var initialEpisode = 0
+    var animeId = 0
     var onRematch: (([DanmakuItem]) -> Void)? = nil
 
     @State private var newKeyword = ""
@@ -64,18 +65,39 @@ struct DanmakuSettingsView: View {
                         }
                     }
                     if !episodeMatches.isEmpty {
-                        Text(L.t("pickDanmakuEpisode")).foregroundColor(.secondary)
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 16)],
-                                  alignment: .leading, spacing: 16) {
-                            ForEach(episodeMatches) { ep in
+                        HStack(spacing: 24) {
+                            Text(L.t("pickDanmakuEpisode")).foregroundColor(.secondary)
+                            Button(store.newestFirst(bgmId: animeId)
+                                   ? L.t("sortNewestFirst") : L.t("sortOldestFirst")) {
+                                store.setNewestFirst(
+                                    !store.newestFirst(bgmId: animeId), bgmId: animeId)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                        // Vertical list, long titles marquee-scroll.
+                        LazyVStack(alignment: .leading, spacing: 12) {
+                            ForEach(sortedEpisodeMatches) { ep in
                                 Button {
                                     Task { await pickEpisode(ep) }
                                 } label: {
-                                    Text(ep.title.isEmpty ? "\(ep.number)" : ep.title)
-                                        .fontWeight(ep.number == initialEpisode ? .bold : .regular)
+                                    HStack(spacing: 16) {
+                                        MarqueeText(
+                                            text: ep.title.isEmpty
+                                                ? "\(ep.number)" : ep.title,
+                                            fontSize: 28,
+                                            weight: ep.number == initialEpisode
+                                                ? .bold : .regular,
+                                            height: 42)
+                                            .frame(maxWidth: .infinity,
+                                                   alignment: .leading)
+                                        if ep.number == initialEpisode {
+                                            Image(systemName: "checkmark")
+                                                .foregroundColor(.green)
+                                        }
+                                    }
+                                    .padding(.vertical, 4)
                                 }
-                                .buttonStyle(.bordered)
-                                .tint(ep.number == initialEpisode ? .green : .gray)
+                                .buttonStyle(.card)
                                 .disabled(busy)
                             }
                         }
@@ -156,6 +178,13 @@ struct DanmakuSettingsView: View {
                 rematchKeyword = initialKeyword
                 Task { await searchRematch() }
             }
+        }
+    }
+
+    private var sortedEpisodeMatches: [Danmaku.EpisodeMatch] {
+        episodeMatches.sorted {
+            store.newestFirst(bgmId: animeId)
+                ? $0.number > $1.number : $0.number < $1.number
         }
     }
 
@@ -344,12 +373,15 @@ struct PlayerView: View {
     @EnvironmentObject var uploads: UploadStore
     @Environment(\.dismiss) var dismiss
     @State private var danmaku: [DanmakuItem] = []
-    @State private var showCount = true
+    /// Mirrors the system transport-bar visibility: title, resume
+    /// position and download progress appear/disappear with it.
+    @State private var controlsVisible = true
+    @State private var showExitWarning = false
     @State private var sheet: PlayerSheet?
     @State private var playerRef: AVPlayer?
 
     enum PlayerSheet: Int, Identifiable {
-        case info, danmaku
+        case info, danmaku, downloads
         var id: Int { rawValue }
     }
 
@@ -361,14 +393,17 @@ struct PlayerView: View {
                 settings: store.danmakuSettings,
                 onInfo: { sheet = .info },
                 onDanmakuSettings: { sheet = .danmaku },
-                onUpload: {
-                    Task {
-                        await uploads.downloadAndUpload(
-                            stream: request.stream.isEmpty
-                                ? request.url.absoluteString : request.stream,
-                            title: request.title, referer: request.referer)
+                onUpload: { sheet = .downloads },
+                onMenuExit: {
+                    // Controls already hidden: this Menu press exits.
+                    // Warn first while downloads are running.
+                    if uploads.activeCount > 0 {
+                        showExitWarning = true
+                    } else {
+                        dismiss()
                     }
                 },
+                onControlsVisibility: { controlsVisible = $0 },
                 onPlayerReady: { playerRef = $0 },
                 onProgress: { seconds, duration in
                     store.saveProgress(bgmId: request.bgmId,
@@ -377,8 +412,8 @@ struct PlayerView: View {
                 })
             .ignoresSafeArea()
 
+            if controlsVisible {
             VStack(alignment: .leading, spacing: 10) {
-                if showCount {
                     Text(L.t("nowPlaying"))
                         .font(.subheadline).foregroundColor(.white.opacity(0.8))
                         .shadow(color: .black, radius: 2)
@@ -391,8 +426,7 @@ struct PlayerView: View {
                          : "\(request.episodeName) · \(request.episodeTitle)")
                         .font(.headline).foregroundColor(.white)
                         .shadow(color: .black, radius: 2)
-                }
-                if showCount && store.danmakuOn {
+                if store.danmakuOn {
                     Text("\(L.t("danmakuCount")) \(danmaku.count) \(L.t("countUnit"))")
                         .font(.headline).foregroundColor(.white)
                         .shadow(color: .black, radius: 2)
@@ -402,10 +436,14 @@ struct PlayerView: View {
                         .font(.headline).foregroundColor(.white)
                         .shadow(color: .black, radius: 2)
                 }
-                if uploads.busy || !uploads.status.isEmpty {
-                    Text(uploads.status).foregroundColor(.white)
+                if uploads.totalCount > 0 {
+                    Text("\(L.t("downloadTaskCount"))：\(uploads.totalCount) · \(L.t("downloadingCount"))：\(uploads.activeCount)"
+                         + (uploads.overallPercent.map {
+                             " · \(L.t("overallProgress")) \($0)%"
+                           } ?? ""))
+                        .font(.headline).foregroundColor(.white)
                         .shadow(color: .black, radius: 2)
-                    if let pct = uploads.progressPercent {
+                    if let pct = uploads.overallPercent {
                         ProgressView(value: Double(pct), total: 100)
                             .frame(width: 520)
                     }
@@ -413,8 +451,16 @@ struct PlayerView: View {
             }
             .padding(.leading, 60).padding(.top, 40)
             .allowsHitTesting(false)
+            }
         }
-        .onExitCommand { dismiss() }
+        .confirmationDialog(L.t("exitInterruptTitle"),
+                            isPresented: $showExitWarning,
+                            titleVisibility: .visible) {
+            Button(L.t("exitAnyway"), role: .destructive) { dismiss() }
+            Button(L.t("stayHere"), role: .cancel) {}
+        } message: {
+            Text(L.t("exitInterruptMessage"))
+        }
         .sheet(item: $sheet) { which in
             switch which {
             case .info:
@@ -422,10 +468,13 @@ struct PlayerView: View {
             case .danmaku:
                 DanmakuSettingsView(inPlayer: true, danmakuCount: danmaku.count,
                                     initialKeyword: request.showTitle,
-                                    initialEpisode: request.episode) { items in
+                                    initialEpisode: request.episode,
+                                    animeId: request.bgmId) { items in
                     danmaku = items
                 }
                 .environmentObject(store)
+            case .downloads:
+                DownloadTasksView().environmentObject(uploads)
             }
         }
         .task {
@@ -433,8 +482,6 @@ struct PlayerView: View {
                 danmaku = await Danmaku.fetch(title: request.showTitle,
                                               episode: request.episode)
             }
-            try? await Task.sleep(nanoseconds: 8_000_000_000)
-            showCount = false
         }
     }
 }
@@ -509,6 +556,8 @@ struct PlayerControllerView: UIViewControllerRepresentable {
     let onInfo: () -> Void
     let onDanmakuSettings: () -> Void
     let onUpload: () -> Void
+    let onMenuExit: () -> Void
+    let onControlsVisibility: (Bool) -> Void
     let onPlayerReady: (AVPlayer) -> Void
     let onProgress: (Double, Double) -> Void
 
@@ -532,7 +581,9 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         item.externalMetadata = [titleMeta, subtitleMeta]
         let player = AVPlayer(playerItem: item)
         context.coordinator.player = player
-        let vc = AVPlayerViewController()
+        let vc = SuzuhanaPlayerViewController()
+        vc.onMenuExit = onMenuExit
+        vc.onControlsVisibility = onControlsVisibility
         vc.player = player
         vc.showsPlaybackControls = true
 
@@ -544,8 +595,8 @@ struct PlayerControllerView: UIViewControllerRepresentable {
                                      image: UIImage(systemName: "text.bubble")) { _ in
             onDanmakuSettings()
         }
-        let upload = UIAction(title: L.t("uploadToStorage"),
-                              image: UIImage(systemName: "icloud.and.arrow.up")) { _ in
+        let upload = UIAction(title: L.t("downloadTasks"),
+                              image: UIImage(systemName: "arrow.down.circle")) { _ in
             onUpload()
         }
         vc.transportBarCustomMenuItems = [info, danmakuAction, upload]
@@ -591,6 +642,10 @@ struct PlayerControllerView: UIViewControllerRepresentable {
     func updateUIViewController(_ vc: AVPlayerViewController, context: Context) {
         context.coordinator.overlay?.settings = settings
         context.coordinator.overlay?.items = danmaku
+        if let vc = vc as? SuzuhanaPlayerViewController {
+            vc.onMenuExit = onMenuExit
+            vc.onControlsVisibility = onControlsVisibility
+        }
     }
 
     static func dismantleUIViewController(_ vc: AVPlayerViewController,
@@ -599,5 +654,68 @@ struct PlayerControllerView: UIViewControllerRepresentable {
             coordinator.player?.removeTimeObserver(observer)
         }
         coordinator.player?.pause()
+    }
+}
+
+
+/// AVPlayerViewController with correct Menu (back) behaviour:
+/// while the transport bar is floating, Menu only hides it;
+/// Menu again (controls hidden) exits playback. Visibility is
+/// reported so title / resume / download overlays follow the
+/// same floating UI. There is no public API for transport-bar
+/// visibility, so it is tracked from remote presses plus an
+/// auto-hide timer matching the system behaviour.
+final class SuzuhanaPlayerViewController: AVPlayerViewController {
+    var onMenuExit: (() -> Void)?
+    var onControlsVisibility: ((Bool) -> Void)?
+    private(set) var controlsVisible = true {
+        didSet {
+            if oldValue != controlsVisible {
+                onControlsVisibility?(controlsVisible)
+            }
+        }
+    }
+    private var hideTimer: Timer?
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        noteInteraction()
+    }
+
+    private func noteInteraction() {
+        controlsVisible = true
+        hideTimer?.invalidate()
+        hideTimer = Timer.scheduledTimer(withTimeInterval: 6, repeats: false) {
+            [weak self] _ in
+            guard let self else { return }
+            if self.player?.rate == 0 {
+                // Paused: system keeps controls up; check again later.
+                self.noteInteraction()
+            } else {
+                self.controlsVisible = false
+            }
+        }
+    }
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        for press in presses where press.type == .menu {
+            if controlsVisible {
+                // First Menu press: only collapse the floating UI.
+                controlsVisible = false
+                hideTimer?.invalidate()
+                super.pressesBegan(presses, with: event)
+            } else {
+                // Controls already hidden: exit playback.
+                onMenuExit?()
+            }
+            return
+        }
+        noteInteraction()
+        super.pressesBegan(presses, with: event)
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        noteInteraction()
+        super.touchesBegan(touches, with: event)
     }
 }

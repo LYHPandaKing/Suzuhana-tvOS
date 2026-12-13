@@ -228,6 +228,18 @@ final class AppStore: ObservableObject {
     @Published var enabledRules: Set<String> = Set(RuleStore.priority) {
         didSet { saveSetting(Array(enabledRules), "enabledRules") }
     }
+    /// Per-anime episode order: true = newest first (default),
+    /// false = oldest first. Keyed by Bangumi id so it applies to
+    /// every source of that anime, not just one road.
+    @Published var episodeNewestFirst: [String: Bool] = [:] {
+        didSet { save(episodeNewestFirst, "episodeNewestFirst") }
+    }
+    func newestFirst(bgmId: Int) -> Bool {
+        episodeNewestFirst["\(bgmId)"] ?? true
+    }
+    func setNewestFirst(_ value: Bool, bgmId: Int) {
+        episodeNewestFirst["\(bgmId)"] = value
+    }
 
     private let defaults = UserDefaults.standard
     private var loaded = false
@@ -251,6 +263,10 @@ final class AppStore: ObservableObject {
         L.lang = language
         if let v = defaults.array(forKey: "enabledRules") as? [String] {
             enabledRules = Set(v)
+        }
+        if let data = defaults.data(forKey: "episodeNewestFirst"),
+           let v = try? JSONDecoder().decode([String: Bool].self, from: data) {
+            episodeNewestFirst = v
         }
         loaded = true
     }
@@ -878,18 +894,23 @@ struct ExternalPlayer: Identifiable {
 
 struct MarqueeText: View {
     let text: String
+    var fontSize: CGFloat = 25
+    var weight: Font.Weight = .semibold
+    var height: CGFloat = 40
     @State private var offset: CGFloat = 0
     var body: some View {
         GeometryReader { geo in
             Text(text)
-                .font(.system(size: 25, weight: .semibold))
+                .font(.system(size: fontSize, weight: weight))
                 .lineLimit(1).fixedSize()
                 .frame(height: geo.size.height, alignment: .center)
                 .offset(x: offset)
                 .onAppear {
-                    // Scroll only when the title is wider than the card.
+                    // Scroll only when the text is wider than its row.
+                    let uiWeight: UIFont.Weight = weight == .bold ? .bold
+                        : weight == .semibold ? .semibold : .regular
                     let width = (text as NSString).size(
-                        withAttributes: [.font: UIFont.systemFont(ofSize: 25, weight: .semibold)]).width
+                        withAttributes: [.font: UIFont.systemFont(ofSize: fontSize, weight: uiWeight)]).width
                     let overflow = width - geo.size.width
                     guard overflow > 0 else { return }
                     withAnimation(.linear(duration: Double(overflow) / 30)
@@ -898,7 +919,7 @@ struct MarqueeText: View {
                     }
                 }
         }
-        .frame(height: 40)
+        .frame(height: height)
         .clipped()
     }
 }
@@ -980,6 +1001,7 @@ struct DetailView: View {
     @State private var loadingSources = true
     @State private var status = ""
     @State private var manualKeyword = ""
+    @State private var showFullSummary = false
 
     var shown: BangumiItem { detail ?? item }
     var groupedRules: [String] {
@@ -1009,7 +1031,20 @@ struct DetailView: View {
                                 .font(.subheadline).foregroundColor(.secondary)
                         }
                         if let summary = shown.localizedSummary, !summary.isEmpty {
-                            Text(summary).font(.body).lineLimit(10)
+                            // Focusable introduction: select to expand
+                            // the full text in a scrollable sheet.
+                            Button {
+                                showFullSummary = true
+                            } label: {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Text(summary).font(.body).lineLimit(6)
+                                        .multilineTextAlignment(.leading)
+                                    Text(L.t("expandSummary"))
+                                        .font(.subheadline).foregroundColor(.secondary)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .buttonStyle(.card)
                         }
                         HStack(spacing: 24) {
                             NavigationLink(value: DetailRoute.sources) {
@@ -1077,6 +1112,20 @@ struct DetailView: View {
             manualKeyword = item.title
             await loadDetail()
             await loadSources(keyword: nil)
+        }
+        .sheet(isPresented: $showFullSummary) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 24) {
+                    Text(shown.title).font(.largeTitle.bold())
+                    Text(L.t("fullSummary")).font(.title3.bold())
+                    Text(shown.localizedSummary ?? "")
+                        .font(.body)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(48)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .onExitCommand { showFullSummary = false }
         }
         .navigationDestination(for: DetailRoute.self) { route in
             switch route {
@@ -1295,19 +1344,37 @@ struct EpisodeListView: View {
     @State private var status = ""
     @State private var resumeAsk: Episode?
     @State private var pendingResume: Double = 0
+    @State private var downloadAsk: Episode?
     @FocusState private var focusedEpisode: String?
+
+    /// Source order is oldest -> newest; newest-first reverses it.
+    /// The preference is per anime (all its sources), default
+    /// newest at the top.
+    var sortedEpisodes: [Episode] {
+        store.newestFirst(bgmId: item.id)
+            ? Array(source.episodes.reversed()) : source.episodes
+    }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 Text("\(source.rule) · \(source.road)").font(.largeTitle.bold())
                 Text(source.title).font(.title3).foregroundColor(.secondary)
-                Text(L.t("pickEpisode")).foregroundColor(.secondary)
+                HStack(spacing: 24) {
+                    Text(L.t("pickEpisode")).foregroundColor(.secondary)
+                    Button(store.newestFirst(bgmId: item.id)
+                           ? L.t("sortNewestFirst") : L.t("sortOldestFirst")) {
+                        store.setNewestFirst(!store.newestFirst(bgmId: item.id),
+                                             bgmId: item.id)
+                    }
+                    .buttonStyle(.bordered)
+                }
                 if resolving { ProgressView(L.t("resolving")) }
                 if !status.isEmpty { Text(status).foregroundColor(.secondary) }
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 16)],
-                          alignment: .leading, spacing: 16) {
-                    ForEach(source.episodes) { ep in
+                // Vertical list: long episode titles marquee-scroll
+                // instead of stretching grid cells.
+                LazyVStack(alignment: .leading, spacing: 14) {
+                    ForEach(sortedEpisodes) { ep in
                         let pos = store.resumePosition(bgmId: item.id, episodeName: ep.name)
                         Button {
                             if pos > 5 {
@@ -1316,23 +1383,50 @@ struct EpisodeListView: View {
                                 Task { await play(ep, resume: 0) }
                             }
                         } label: {
-                            VStack(spacing: 4) {
-                                Text(ep.name)
+                            HStack(spacing: 20) {
+                                MarqueeText(text: ep.name, fontSize: 30,
+                                            weight: .regular, height: 44)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                                 if pos > 0 {
                                     Text("\(L.t("watchedTo")) \(Self.mmss(pos))")
-                                        .font(.caption).foregroundColor(.secondary)
+                                        .font(.subheadline).foregroundColor(.secondary)
                                 }
+                                Image(systemName: "play.fill")
+                                    .foregroundColor(.secondary)
                             }
+                            .padding(.vertical, 6)
                         }
+                        .buttonStyle(.card)
                         .disabled(resolving)
                         .focused($focusedEpisode, equals: ep.id)
+                        .contextMenu {
+                            Button(L.t("downloadEpisode")) {
+                                downloadAsk = ep
+                            }
+                        }
                     }
                 }
             }
             .padding(48)
         }
         .onAppear {
-            if focusedEpisode == nil { focusedEpisode = source.episodes.first?.id }
+            if focusedEpisode == nil { focusedEpisode = sortedEpisodes.first?.id }
+        }
+        .confirmationDialog(
+            downloadAsk.map {
+                "\(L.t("downloadConfirmPrefix"))「\(item.title) \($0.name)」？"
+            } ?? "",
+            isPresented: Binding(
+                get: { downloadAsk != nil },
+                set: { if !$0 { downloadAsk = nil } }),
+            titleVisibility: .visible) {
+            if let ep = downloadAsk {
+                Button(L.t("yes")) {
+                    downloadAsk = nil
+                    Task { await download(ep) }
+                }
+                Button(L.t("no"), role: .cancel) { downloadAsk = nil }
+            }
         }
         .confirmationDialog(L.t("resumePrompt"), isPresented: Binding(
             get: { resumeAsk != nil },
@@ -1366,16 +1460,6 @@ struct EpisodeListView: View {
                     }
                 }
             }
-            Button(L.t("uploadToStorage")) {
-                if let picker {
-                    Task {
-                        await uploads.downloadAndUpload(
-                            stream: picker.stream,
-                            title: "\(item.title) \(picker.episode.name)",
-                            referer: picker.referer)
-                    }
-                }
-            }
             Button(L.t("cancel"), role: .cancel) {}
         } message: {
             Text(picker?.stream ?? "")
@@ -1385,6 +1469,20 @@ struct EpisodeListView: View {
     static func mmss(_ seconds: Double) -> String {
         let total = Int(seconds)
         return String(format: "%d:%02d", total / 60, total % 60)
+    }
+
+    func download(_ ep: Episode) async {
+        resolving = true
+        status = ""
+        defer { resolving = false }
+        guard let stream = await Resolver.resolve(ep.url, referer: source.referer) else {
+            status = L.t("resolveFail")
+            return
+        }
+        uploads.enqueue(stream: stream,
+                        title: "\(item.title) \(ep.name)",
+                        referer: source.referer)
+        status = "\(L.t("downloadQueued"))：\(item.title) \(ep.name)"
     }
 
     func play(_ ep: Episode, resume: Double) async {
@@ -1696,7 +1794,7 @@ struct MyView: View {
                     }
 
                     NavigationLink(value: "uploads") {
-                        Label("\(L.t("myUploads")) (\(uploads.records.count))",
+                        Label("\(L.t("myUploads")) (\(uploads.totalCount))",
                               systemImage: "qrcode")
                     }
                     .buttonStyle(.card)
@@ -1799,6 +1897,7 @@ struct RulesView: View {
 struct ContentView: View {
     @StateObject private var store = AppStore()
     @StateObject private var uploads = UploadStore()
+    @State private var showExitWarning = false
     var body: some View {
         TabView {
             RecommendView()
@@ -1815,6 +1914,33 @@ struct ContentView: View {
         .environmentObject(store)
         .environmentObject(uploads)
         .id(store.language.rawValue)
+        // Menu at the root would exit to the Home screen. While
+        // downloads run, warn that exiting interrupts them and
+        // ask yes/no. (The Home button itself is handled by
+        // tvOS and cannot be intercepted by any app.)
+        .onExitCommand {
+            if uploads.activeCount > 0 {
+                showExitWarning = true
+            } else {
+                Self.suspendApp()
+            }
+        }
+        .confirmationDialog(L.t("exitInterruptTitle"),
+                            isPresented: $showExitWarning,
+                            titleVisibility: .visible) {
+            Button(L.t("exitAnyway"), role: .destructive) {
+                Self.suspendApp()
+            }
+            Button(L.t("stayHere"), role: .cancel) {}
+        } message: {
+            Text(L.t("exitInterruptMessage"))
+        }
+    }
+
+    /// Return to the Home screen, as the system Menu press at
+    /// the root normally does.
+    static func suspendApp() {
+        _ = UIApplication.shared.perform(Selector(("suspend")))
     }
 }
 
