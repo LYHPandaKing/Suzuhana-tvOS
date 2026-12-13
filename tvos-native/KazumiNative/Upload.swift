@@ -96,7 +96,7 @@ final class UploadStore: ObservableObject {
                 .map { $0.trimmingCharacters(in: .whitespaces) }
                 .filter { !$0.isEmpty && !$0.hasPrefix("#") }
             guard !segments.isEmpty else {
-                throw UploadError.message("m3u8 入面冇分片")
+                throw UploadError.message("m3u8 內沒有分片")
             }
             let out = tmp.appendingPathComponent("\(safeTitle).ts")
             FileManager.default.createFile(atPath: out.path, contents: nil)
@@ -127,7 +127,7 @@ final class UploadStore: ObservableObject {
     static func fetchText(_ url: String, headers: [String: String]) async throws -> String {
         let data = try await fetchData(url, headers: headers)
         guard let text = String(data: data, encoding: .utf8) else {
-            throw UploadError.message("playlist 唔係文字")
+            throw UploadError.message("播放清單不是文字")
         }
         return text
     }
@@ -173,12 +173,12 @@ final class UploadStore: ObservableObject {
                        title: String) async throws -> UploadRecord {
         let size = (try FileManager.default.attributesOfItem(atPath: file.path)[.size]
             as? NSNumber)?.intValue ?? 0
-        guard size > 0 else { throw UploadError.message("檔案係空嘅") }
+        guard size > 0 else { throw UploadError.message("檔案是空的") }
         let initResp = try await apiJSON("/upload/init", body: [
             "filename": filename, "content_type": contentType, "size": size,
         ])
         guard let r2Key = initResp["r2_key"] as? String else {
-            throw UploadError.message("storage.to init 冇 r2_key")
+            throw UploadError.message("storage.to init 沒有 r2_key")
         }
         if (initResp["type"] as? String) == "multipart" {
             try await uploadMultipart(file: file, initResp: initResp)
@@ -192,7 +192,7 @@ final class UploadStore: ObservableObject {
                 throw UploadError.message("PUT HTTP \(http.statusCode)")
             }
         } else {
-            throw UploadError.message("storage.to init 回應唔完整")
+            throw UploadError.message("storage.to init 回應不完整")
         }
         let confirm = try await apiJSON("/upload/confirm", body: [
             "filename": filename, "size": size,
@@ -200,7 +200,7 @@ final class UploadStore: ObservableObject {
         ])
         guard let fileObj = confirm["file"] as? [String: Any],
               let url = fileObj["url"] as? String else {
-            throw UploadError.message("storage.to confirm 冇連結")
+            throw UploadError.message("storage.to confirm 沒有連結")
         }
         return UploadRecord(title: title, url: url,
                             expiresAt: fileObj["expires_at"] as? String ?? "",
@@ -211,7 +211,7 @@ final class UploadStore: ObservableObject {
         guard let uploadId = initResp["upload_id"] as? String,
               let partSize = (initResp["part_size"] as? NSNumber)?.intValue,
               let totalParts = (initResp["total_parts"] as? NSNumber)?.intValue
-        else { throw UploadError.message("multipart 資料唔完整") }
+        else { throw UploadError.message("multipart 資料不完整") }
         var urls: [Int: String] = [:]
         if let initial = initResp["initial_urls"] as? [String: Any] {
             for (k, v) in initial { if let n = Int(k), let s = v as? String { urls[n] = s } }
@@ -231,7 +231,7 @@ final class UploadStore: ObservableObject {
         var parts: [[String: Any]] = []
         for part in 1...totalParts {
             guard let urlString = urls[part], let url = URL(string: urlString) else {
-                throw UploadError.message("冇第 \(part) 部分上傳連結")
+                throw UploadError.message("沒有第 \(part) 部分上傳連結")
             }
             let chunk = try handle.read(upToCount: partSize) ?? Data()
             var req = URLRequest(url: url, timeoutInterval: 3600)

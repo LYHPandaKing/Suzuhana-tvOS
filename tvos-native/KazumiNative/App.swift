@@ -204,6 +204,8 @@ struct DanmakuSettings: Codable, Equatable {
 @MainActor
 final class AppStore: ObservableObject {
     @Published var days: [CalendarDay] = []
+    @Published var seasonItems: [BangumiItem] = []
+    @Published var prevSeasonItems: [BangumiItem] = []
     @Published var results: [BangumiItem] = []
     @Published var loading = false
     @Published var message = ""
@@ -319,6 +321,86 @@ final class AppStore: ObservableObject {
         }
         days = parsed.sorted { $0.id < $1.id }
         if days.isEmpty { message = L.t("loadFail") }
+    }
+
+    /// Most recently broadcast first: calendar shows are weekly,
+    /// so order by how many days ago their broadcast weekday was.
+    var recentItems: [BangumiItem] {
+        var seen = Set<Int>()
+        return (0...6).flatMap { ago -> [BangumiItem] in
+            let dayId = ((todayId - 1 - ago) % 7 + 7) % 7 + 1
+            return days.first { $0.id == dayId }?.items ?? []
+        }.filter { seen.insert($0.id).inserted }
+    }
+
+    static func seasonRange(offset: Int) -> (String, String) {
+        // Japanese anime seasons: Jan-Mar, Apr-Jun, Jul-Sep, Oct-Dec.
+        let cal = Calendar.current
+        let now = Date()
+        let month = cal.component(.month, from: now)
+        let year = cal.component(.year, from: now)
+        var startMonth = ((month - 1) / 3) * 3 + 1 + offset * 3
+        var startYear = year
+        while startMonth < 1 { startMonth += 12; startYear -= 1 }
+        while startMonth > 12 { startMonth -= 12; startYear += 1 }
+        var endMonth = startMonth + 3
+        var endYear = startYear
+        if endMonth > 12 { endMonth -= 12; endYear += 1 }
+        return (String(format: "%04d-%02d-01", startYear, startMonth),
+                String(format: "%04d-%02d-01", endYear, endMonth))
+    }
+
+    func loadSeason() async {
+        guard seasonItems.isEmpty else { return }
+        let cur = Self.seasonRange(offset: 0)
+        let prev = Self.seasonRange(offset: -1)
+        async let a = Self.bangumiBrowse(keyword: "", from: cur.0, to: cur.1, tags: [])
+        async let b = Self.bangumiBrowse(keyword: "", from: prev.0, to: prev.1, tags: [])
+        seasonItems = await a
+        let currentIds = Set(seasonItems.map(\.id))
+        prevSeasonItems = await b.filter { !currentIds.contains($0.id) }
+    }
+
+    /// Bangumi v0 subject search with air-date range + meta tags
+    /// (country / category). Verified live: 2025 + 日本 returns
+    /// 451 titles. TMDB was not used: it requires an API key.
+    static func bangumiBrowse(keyword: String, from: String?, to: String?,
+                              tags: [String]) async -> [BangumiItem] {
+        var filter: [String: Any] = ["type": [2]]
+        if let from, let to { filter["air_date"] = [">=" + from, "<" + to] }
+        if !tags.isEmpty { filter["meta_tags"] = tags }
+        let body: [String: Any] = ["keyword": keyword, "sort": "heat", "filter": filter]
+        guard let obj = await Net.postJSON(
+                "https://api.bgm.tv/v0/search/subjects?limit=48", body: body,
+                headers: ["User-Agent": "KazumiTV/1.0"]) as? [String: Any],
+              let list = obj["data"] as? [[String: Any]] else { return [] }
+        return list.compactMap { raw in
+            var dict = raw
+            if let date = raw["date"] { dict["air_date"] = date }
+            guard let d = try? JSONSerialization.data(withJSONObject: dict),
+                  var item = try? JSONDecoder().decode(BangumiItem.self, from: d)
+            else { return nil }
+            if let rating = raw["rating"] as? [String: Any] {
+                item.ratingScore = (rating["score"] as? NSNumber)?.doubleValue
+            }
+            item.altTitles = [item.title, item.name].filter { !$0.isEmpty }
+            return item
+        }
+    }
+
+    func filterSearch(keyword: String, year: Int?, country: String?,
+                      category: String?) async {
+        loading = true
+        defer { loading = false }
+        var tags: [String] = []
+        if let country { tags.append(country) }
+        if let category { tags.append(category) }
+        results = await Self.bangumiBrowse(
+            keyword: TitleVariants.simplified(keyword),
+            from: year.map { "\($0)-01-01" },
+            to: year.map { "\($0 + 1)-01-01" },
+            tags: tags)
+        message = results.isEmpty ? L.t("noResult") : ""
     }
 
     /// Multi-language search: Bangumi (Chinese titles; query tried
@@ -762,10 +844,34 @@ struct ExternalPlayer: Identifiable {
 
 // MARK: - Shared views
 
+struct MarqueeText: View {
+    let text: String
+    @State private var offset: CGFloat = 0
+    var body: some View {
+        GeometryReader { geo in
+            Text(text).font(.headline).lineLimit(1).fixedSize()
+                .offset(x: offset)
+                .onAppear {
+                    // Scroll only when the title is wider than the card.
+                    let width = (text as NSString).size(
+                        withAttributes: [.font: UIFont.preferredFont(forTextStyle: .headline)]).width
+                    let overflow = width - geo.size.width
+                    guard overflow > 0 else { return }
+                    withAnimation(.linear(duration: Double(overflow) / 30)
+                        .delay(1).repeatForever(autoreverses: true)) {
+                        offset = -overflow
+                    }
+                }
+        }
+        .frame(height: 26)
+        .clipped()
+    }
+}
+
 struct CoverCard: View {
     let item: BangumiItem
     var body: some View {
-        ZStack(alignment: .bottomLeading) {
+        VStack(alignment: .leading, spacing: 8) {
             AsyncImage(url: item.cover) { image in
                 image.resizable().aspectRatio(3 / 4, contentMode: .fill)
             } placeholder: {
@@ -774,32 +880,27 @@ struct CoverCard: View {
                     Image(systemName: "play.tv").font(.largeTitle)
                 }.aspectRatio(3 / 4, contentMode: .fill)
             }
-            .frame(width: 240, height: 320)
+            .frame(width: 220, height: 293)
             .clipped()
-            LinearGradient(colors: [.clear, .black.opacity(0.85)],
-                           startPoint: .center, endPoint: .bottom)
-                .frame(width: 240, height: 320)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(item.title).font(.headline).foregroundColor(.white)
-                    .lineLimit(2)
-                if let score = item.ratingScore, score > 0 {
-                    Text(String(format: "★ %.1f", score))
-                        .font(.subheadline.bold()).foregroundColor(.orange)
-                }
+            .cornerRadius(14)
+            .shadow(color: .black.opacity(0.5), radius: 10, y: 5)
+            MarqueeText(text: item.title)
+                .frame(width: 220, alignment: .leading)
+            if let score = item.ratingScore, score > 0 {
+                Text(String(format: "★ %.1f", score))
+                    .font(.subheadline.bold()).foregroundColor(.orange)
+            } else {
+                Text(" ").font(.subheadline)
             }
-            .padding(14)
-            .frame(width: 240, alignment: .leading)
         }
-        .frame(width: 240, height: 320)
-        .cornerRadius(16)
-        .shadow(color: .black.opacity(0.5), radius: 12, y: 6)
+        .frame(width: 220, alignment: .leading)
     }
 }
 
 struct ItemGrid: View {
     let items: [BangumiItem]
     var body: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), spacing: 36)], spacing: 32) {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 232), spacing: 28)], spacing: 28) {
             ForEach(items) { item in
                 NavigationLink(value: item) { CoverCard(item: item) }
                     .buttonStyle(.card)
@@ -845,6 +946,11 @@ struct DetailView: View {
     @State private var manualKeyword = ""
 
     var shown: BangumiItem { detail ?? item }
+    var groupedRules: [String] {
+        var seen: [String] = []
+        for src in sources where !seen.contains(src.rule) { seen.append(src.rule) }
+        return seen
+    }
 
     var body: some View {
         ScrollView {
@@ -890,9 +996,25 @@ struct DetailView: View {
                 } else if sources.isEmpty {
                     Text(status.isEmpty ? L.t("noSource") : status)
                         .foregroundColor(.secondary)
-                } else {
-                    Text("\(Set(sources.map(\.rule)).count) \(L.t("sources"))")
-                        .foregroundColor(.secondary)
+                }
+                // Sources appear here as each rule returns — visible
+                // and focusable directly, same card style as the
+                // rest of the app.
+                ForEach(groupedRules, id: \.self) { rule in
+                    let group = sources.filter { $0.rule == rule }
+                    NavigationLink(value: DetailRoute.roads(rule)) {
+                        HStack(spacing: 24) {
+                            Image(systemName: "play.rectangle.on.rectangle")
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(rule).font(.headline)
+                                Text("\(group.count) \(L.t("roads")) · \(group.first?.title ?? "")")
+                                    .font(.subheadline).foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                        }.padding(.vertical, 8)
+                    }
+                    .buttonStyle(.card)
                 }
 
                 Divider()
@@ -906,7 +1028,7 @@ struct DetailView: View {
                     .disabled(manualKeyword.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             }
-            .padding(48)
+            .padding(40)
         }
         .background(
             AsyncImage(url: shown.cover) { image in
@@ -1251,27 +1373,42 @@ struct EpisodeListView: View {
 struct RecommendView: View {
     @EnvironmentObject var store: AppStore
     @State private var path = NavigationPath()
+    @State private var tab = 0
     var body: some View {
         NavigationStack(path: $path) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 28) {
-                    Text(L.t("today")).font(.largeTitle.bold())
+                    Picker("", selection: $tab) {
+                        Text(L.t("thisSeason")).tag(0)
+                        Text(L.t("recentUpdates")).tag(1)
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 720)
                     if store.loading && store.days.isEmpty { ProgressView(L.t("loading")) }
-                    if !store.message.isEmpty && store.days.isEmpty {
+                    if !store.message.isEmpty && store.days.isEmpty && tab == 1 {
                         Text(store.message).foregroundColor(.secondary)
                         Button(L.t("reload")) { Task { await store.loadCalendar() } }
                     }
-                    ItemGrid(items: store.todayItems)
-                    ForEach(store.days.filter { $0.id != store.todayId }) { day in
-                        Text(day.label).font(.title2.bold()).padding(.top, 16)
-                        ItemGrid(items: Array(day.items.prefix(12)))
+                    if tab == 0 {
+                        Text(L.t("thisSeason")).font(.largeTitle.bold())
+                        ItemGrid(items: store.seasonItems)
+                        Text(L.t("prevSeason")).font(.title2.bold()).padding(.top, 16)
+                        ItemGrid(items: store.prevSeasonItems)
+                    } else {
+                        Text(L.t("recentUpdates")).font(.largeTitle.bold())
+                        Text(L.t("recentNote"))
+                            .font(.subheadline).foregroundColor(.secondary)
+                        ItemGrid(items: store.recentItems)
                     }
                 }
-                .padding(48)
+                .padding(40)
             }
             .navigationDestination(for: BangumiItem.self) { DetailView(item: $0) }
         }
-        .task { await store.loadCalendar() }
+        .task {
+            await store.loadCalendar()
+            await store.loadSeason()
+        }
     }
 }
 
@@ -1308,41 +1445,110 @@ struct SearchView: View {
     @EnvironmentObject var store: AppStore
     @State private var path = NavigationPath()
     @State private var query = ""
+    @State private var year: Int?
+    @State private var country: String?
+    @State private var category: String?
+
+    let countries = ["日本", "中国", "欧美", "韩国"]
+    let categories = ["科幻", "喜剧", "恋爱", "动作", "奇幻", "日常",
+                      "悬疑", "校园", "冒险", "战斗", "治愈", "机战"]
+    var years: [Int] {
+        let current = Calendar.current.component(.year, from: Date())
+        return Array(stride(from: current, through: 2000, by: -1))
+    }
+    var hasFilter: Bool { year != nil || country != nil || category != nil }
+
     var body: some View {
         NavigationStack(path: $path) {
             ScrollView {
-                VStack(alignment: .leading, spacing: 28) {
+                VStack(alignment: .leading, spacing: 24) {
                     Text(L.t("search")).font(.largeTitle.bold())
                     HStack(spacing: 24) {
                         TextField(L.t("searchHint"), text: $query)
                             .frame(maxWidth: 800)
-                            .onSubmit { Task { await store.search(query) } }
-                        Button(L.t("search")) { Task { await store.search(query) } }
-                            .disabled(query.trimmingCharacters(in: .whitespaces).isEmpty)
-                        if !query.isEmpty {
-                            Button(L.t("clear")) { query = ""; store.results = []; store.message = "" }
+                            .onSubmit { Task { await runSearch() } }
+                        Button(L.t("search")) { Task { await runSearch() } }
+                            .disabled(query.trimmingCharacters(in: .whitespaces).isEmpty && !hasFilter)
+                        if !query.isEmpty || hasFilter {
+                            Button(L.t("clear")) {
+                                query = ""; year = nil; country = nil; category = nil
+                                store.results = []; store.message = ""
+                            }
                         }
                     }
+
+                    Text(L.t("filter")).font(.title3.bold())
+                    filterRow(title: L.t("year")) {
+                        chip(L.t("all"), selected: year == nil) { year = nil }
+                        ForEach(years, id: \.self) { y in
+                            chip("\(y)", selected: year == y) { year = y }
+                        }
+                    }
+                    filterRow(title: L.t("country")) {
+                        chip(L.t("all"), selected: country == nil) { country = nil }
+                        ForEach(countries, id: \.self) { c in
+                            chip(c, selected: country == c) { country = c }
+                        }
+                    }
+                    filterRow(title: L.t("category")) {
+                        chip(L.t("all"), selected: category == nil) { category = nil }
+                        ForEach(categories, id: \.self) { c in
+                            chip(c, selected: category == c) { category = c }
+                        }
+                    }
+                    HStack(spacing: 24) {
+                        Button(L.t("applyFilter")) { Task { await runSearch() } }
+                            .disabled(!hasFilter)
+                        Text(L.t("filterNote"))
+                            .font(.subheadline).foregroundColor(.secondary)
+                    }
+
                     if store.loading { ProgressView(L.t("searching")) }
                     if !store.message.isEmpty {
                         Text(store.message).foregroundColor(.secondary)
                     }
                     ItemGrid(items: store.results)
                 }
-                .padding(48)
+                .padding(40)
             }
             .navigationDestination(for: BangumiItem.self) { DetailView(item: $0) }
         }
-        // Debounced live results without .searchable (which ate
-        // Cangjie composition characters on tvOS).
         .onChange(of: query) { newValue in
             Task {
                 try? await Task.sleep(nanoseconds: 900_000_000)
-                if query == newValue && !newValue.trimmingCharacters(in: .whitespaces).isEmpty {
+                if query == newValue && !newValue.trimmingCharacters(in: .whitespaces).isEmpty
+                    && !hasFilter {
                     await store.search(newValue)
                 }
             }
         }
+    }
+
+    func runSearch() async {
+        if hasFilter {
+            await store.filterSearch(keyword: query, year: year,
+                                     country: country, category: category)
+        } else {
+            await store.search(query)
+        }
+    }
+
+    @ViewBuilder
+    func filterRow<Content: View>(title: String,
+                                  @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title).font(.headline)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 14) { content() }.padding(.vertical, 6)
+            }
+        }
+    }
+
+    func chip(_ label: String, selected: Bool,
+              action: @escaping () -> Void) -> some View {
+        Button(label, action: action)
+            .buttonStyle(.bordered)
+            .tint(selected ? .green : .gray)
     }
 }
 
