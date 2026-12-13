@@ -1,20 +1,20 @@
-name: KazumiNative
+name: Suzuhana
 options:
-  bundleIdPrefix: com.example
+  bundleIdPrefix: com.suzuhana
 targets:
-  KazumiNative:
+  Suzuhana:
     type: application
     platform: tvOS
     deploymentTarget: "16.0"
     sources:
-      - path: KazumiNative
+      - path: Suzuhana
         excludes:
           - Info.plist
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.example.kazumi.tvnative
-        PRODUCT_NAME: KazumiNative
-        INFOPLIST_FILE: KazumiNative/Info.plist
+        PRODUCT_BUNDLE_IDENTIFIER: com.suzuhana.tv
+        PRODUCT_NAME: Suzuhana
+        INFOPLIST_FILE: Suzuhana/Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "3"
         SWIFT_VERSION: "5.0"

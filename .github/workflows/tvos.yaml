@@ -88,21 +88,21 @@ jobs:
           brew install xcodegen
           cd tvos-native
           xcodegen generate
-          xcodebuild -project KazumiNative.xcodeproj -scheme KazumiNative \
+          xcodebuild -project Suzuhana.xcodeproj -scheme Suzuhana \
             -sdk appletvos -configuration Release \
             CODE_SIGNING_ALLOWED=NO \
             -derivedDataPath build build
-          APP=$(find build -name 'KazumiNative.app' | head -1)
+          APP=$(find build -name 'Suzuhana.app' | head -1)
           echo "native app: $APP"
           mkdir -p PayloadNative
-          cp -R "$APP" PayloadNative/KazumiNative.app
+          cp -R "$APP" PayloadNative/Suzuhana.app
           mv PayloadNative Payload
-          zip -q -r ../KazumiTV_native_no_sign.ipa Payload
+          zip -q -r ../Suzuhana_no_sign.ipa Payload
           rm -rf Payload
       - name: Upload native tvOS build
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: tvos_native_outputs
-          path: KazumiTV_native_*.ipa
+          path: Suzuhana_*.ipa
           if-no-files-found: ignore
