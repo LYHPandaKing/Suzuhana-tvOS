@@ -8,6 +8,12 @@
     },
     {
       "idiom": "tv",
+      "size": "1280x768",
+      "role": "primary-app-icon",
+      "filename": "App Icon - App Store.imagestack"
+    },
+    {
+      "idiom": "tv",
       "size": "1920x720",
       "role": "top-shelf-image",
       "filename": "Top Shelf Image.imagestack"

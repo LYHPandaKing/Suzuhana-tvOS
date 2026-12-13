@@ -877,7 +877,7 @@ struct DetailView: View {
         default:
             if let player = ExternalPlayer.all.first(where: { $0.id == store.defaultPlayer }),
                player.installed, let u = player.url(stream) {
-                UIApplication.shared.open(u)
+                _ = await UIApplication.shared.open(u)
             } else {
                 picker = choice
             }
