@@ -85,6 +85,9 @@ class _VideoPageState extends State<VideoPage>
   void initState() {
     super.initState();
     videoPageController.applyPlaybackArgs(widget.args);
+    videoPageController.onTvosPlaybackHandedOff = () {
+      if (mounted) unawaited(Navigator.of(context).maybePop());
+    };
     windowManager.addListener(this);
 
     tabController = TabController(length: 2, vsync: this);

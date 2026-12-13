@@ -41,10 +41,10 @@ class KazumiTvosWebView {
     }
   }
 
-  static Future<bool> playNative(String url, {String? title}) async {
+  static Future<bool> playNative(String url, {String? title, String? danmakuJson}) async {
     try {
       final ok = await _channel.invokeMethod<bool>(
-          'playNative', {'url': url, 'title': title});
+          'playNative', {'url': url, 'title': title, 'danmaku': danmakuJson});
       return ok ?? false;
     } on MissingPluginException {
       return false;

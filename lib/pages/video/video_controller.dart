@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'package:flutter_modular/flutter_modular.dart';
 import 'package:kazumi/modules/roads/road_module.dart';
 import 'package:kazumi/pages/video/video_playback_args.dart';
@@ -58,6 +59,8 @@ class VideoEpisodeSelection {
 }
 
 abstract class _VideoPageController with Store implements Disposable {
+  void Function()? onTvosPlaybackHandedOff;
+
   _VideoPageController(
     this.historyController,
     this.downloadRepository,
@@ -618,12 +621,24 @@ abstract class _VideoPageController with Store implements Disposable {
       KazumiLogger()
           .i('VideoPageController: resolved video URL: ${source.url}');
 
-      if (isTvOS &&
-          await offerTvosExternalPlayback(
-            source.url,
-            title: resolvedEpisode.displayTitle,
-          )) {
-        return;
+      if (isTvOS) {
+        final danmakuJson = playerController.danmaku
+            .fetchDanmaku(bangumiItem.id, currentPlugin.name,
+                resolvedEpisode.danmakuEpisodeNumber)
+            .then((r) => r.hasDanmakus
+                ? jsonEncode(r.danmakus.map((d) => d.toJson()).toList())
+                : null)
+            .catchError((_) => null);
+        if (await offerTvosExternalPlayback(
+          source.url,
+          title: resolvedEpisode.displayTitle,
+          danmakuJson: danmakuJson,
+        )) {
+          // Playback handed to AVPlayer/external app: leave the
+          // loading page so returning lands on the detail page.
+          onTvosPlaybackHandedOff?.call();
+          return;
+        }
       }
       if (session.isStale) {
         return;

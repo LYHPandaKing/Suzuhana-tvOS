@@ -7,6 +7,116 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 
+
+// Danmaku overlay for the AVPlayer view controller: scrolling
+// comments synced to playback time, parsed from Kazumi's danmaku
+// JSON ([{m, p:"time,type,color,source"}]).
+@interface KazumiDanmakuOverlay : UIView
+@property(nonatomic, strong) NSArray<NSDictionary *> *items;
+@property(nonatomic, weak) AVPlayer *player;
+@property(nonatomic, strong) NSTimer *timer;
+@property(nonatomic, assign) NSInteger nextIndex;
+@property(nonatomic, assign) double lastTime;
+- (void)startWithPlayer:(AVPlayer *)player json:(NSString *)json;
+@end
+
+@implementation KazumiDanmakuOverlay
+- (void)startWithPlayer:(AVPlayer *)player json:(NSString *)json {
+  self.player = player;
+  self.userInteractionEnabled = NO;
+  self.backgroundColor = UIColor.clearColor;
+  NSData *data = [json dataUsingEncoding:NSUTF8StringEncoding];
+  NSArray *raw = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+  NSMutableArray *parsed = [NSMutableArray array];
+  for (NSDictionary *entry in raw) {
+    NSArray *parts = [entry[@"p"] componentsSeparatedByString:@","];
+    if (parts.count < 3 || entry[@"m"] == nil) continue;
+    [parsed addObject:@{
+      @"t": @([parts[0] doubleValue]),
+      @"type": @([parts[1] integerValue]),
+      @"color": @([parts[2] integerValue]),
+      @"m": entry[@"m"],
+    }];
+  }
+  [parsed sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+    return [a[@"t"] compare:b[@"t"]];
+  }];
+  self.items = parsed;
+  self.nextIndex = 0;
+  self.lastTime = -1;
+  self.timer = [NSTimer scheduledTimerWithTimeInterval:0.25
+                                                 target:self
+                                               selector:@selector(tick)
+                                               userInfo:nil
+                                                repeats:YES];
+}
+- (void)tick {
+  if (self.window == nil || self.player == nil) return;
+  double now = CMTimeGetSeconds(self.player.currentTime);
+  if (now < 0 || isnan(now)) return;
+  if (self.lastTime >= 0 && fabs(now - self.lastTime) > 2.0) {
+    // Seek: resync index, clear on-screen comments.
+    for (UIView *v in [self.subviews copy]) [v removeFromSuperview];
+    self.nextIndex = 0;
+    while (self.nextIndex < (NSInteger)self.items.count &&
+           [self.items[self.nextIndex][@"t"] doubleValue] < now)
+      self.nextIndex++;
+  }
+  self.lastTime = now;
+  NSInteger spawned = 0;
+  while (self.nextIndex < (NSInteger)self.items.count &&
+         [self.items[self.nextIndex][@"t"] doubleValue] <= now &&
+         spawned < 12) {
+    [self spawn:self.items[self.nextIndex] lane:(self.nextIndex % 10)];
+    self.nextIndex++;
+    spawned++;
+  }
+  while (self.nextIndex < (NSInteger)self.items.count &&
+         [self.items[self.nextIndex][@"t"] doubleValue] <= now)
+    self.nextIndex++;
+}
+- (void)spawn:(NSDictionary *)item lane:(NSInteger)lane {
+  UILabel *label = [[UILabel alloc] init];
+  label.text = item[@"m"];
+  label.font = [UIFont boldSystemFontOfSize:34];
+  NSInteger rgb = [item[@"color"] integerValue];
+  label.textColor = rgb == 0 ? UIColor.whiteColor
+      : [UIColor colorWithRed:((rgb >> 16) & 0xFF) / 255.0
+                        green:((rgb >> 8) & 0xFF) / 255.0
+                         blue:(rgb & 0xFF) / 255.0
+                        alpha:1];
+  label.shadowColor = UIColor.blackColor;
+  label.shadowOffset = CGSizeMake(1, 1);
+  [label sizeToFit];
+  CGFloat w = self.bounds.size.width;
+  CGFloat y = 60 + lane * 46;
+  NSInteger type = [item[@"type"] integerValue];
+  if (type == 5 || type == 4) {
+    if (type == 4) y = self.bounds.size.height - 120 - lane * 46;
+    label.frame = CGRectMake((w - label.bounds.size.width) / 2, y,
+                             label.bounds.size.width, 44);
+    [self addSubview:label];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ [label removeFromSuperview]; });
+    return;
+  }
+  label.frame = CGRectMake(w, y, label.bounds.size.width, 44);
+  [self addSubview:label];
+  [UIView animateWithDuration:9
+                        delay:0
+                      options:UIViewAnimationOptionCurveLinear
+                   animations:^{
+                     label.frame = CGRectMake(-label.bounds.size.width, y,
+                                              label.bounds.size.width, 44);
+                   }
+                   completion:^(BOOL done) { [label removeFromSuperview]; }];
+}
+- (void)removeFromSuperview {
+  [self.timer invalidate];
+  [super removeFromSuperview];
+}
+@end
+
 // tvOS ships WebKit but does not expose it in the public SDK. Like
 // other sideloaded tvOS browsers, load it at runtime and talk to
 // WKWebView through the Objective-C runtime. If loading fails the
@@ -233,7 +343,17 @@ static NSString *const kKazumiIframeScript =
     while (root.presentedViewController != nil)
       root = root.presentedViewController;
     if (root == nil) { result(@NO); return; }
+    NSString *danmakuJson = call.arguments[@"danmaku"];
     [root presentViewController:retainedVC animated:YES completion:^{
+      if ([danmakuJson isKindOfClass:[NSString class]] &&
+          danmakuJson.length > 2) {
+        KazumiDanmakuOverlay *overlay = [[KazumiDanmakuOverlay alloc]
+            initWithFrame:retainedVC.view.bounds];
+        overlay.autoresizingMask =
+            UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [retainedVC.view addSubview:overlay];
+        [overlay startWithPlayer:retainedPlayer json:danmakuJson];
+      }
       [retainedPlayer play];
     }];
     result(@YES);

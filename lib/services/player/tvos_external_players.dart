@@ -118,7 +118,8 @@ Future<List<TvosExternalPlayer>> installedTvosExternalPlayers() async {
 /// player was launched (the caller should skip internal playback).
 /// When no external player is installed, returns false immediately
 /// without showing anything.
-Future<bool> offerTvosExternalPlayback(String mediaUrl, {String? title}) async {
+Future<bool> offerTvosExternalPlayback(String mediaUrl,
+    {String? title, Future<String?>? danmakuJson}) async {
   if (!mediaUrl.startsWith('http')) return false;
   tvPreferPlayerPicker = false;
   // Siri Remote long-press does not reach InkWell reliably, so the
@@ -130,7 +131,7 @@ Future<bool> offerTvosExternalPlayback(String mediaUrl, {String? title}) async {
     builder: (context) => AlertDialog(
       title: const Text('選擇播放器'),
       content: Text(
-        '用 Kazumi 內置播放器可以睇彈幕；'
+        'Kazumi 內置播放器支援彈幕；'
         '跳去外部播放器就冇彈幕，部分需要 Referer 嘅來源亦可能播唔到。\n\n'
         '串流地址：$mediaUrl',
       ),
@@ -150,7 +151,14 @@ Future<bool> offerTvosExternalPlayback(String mediaUrl, {String? title}) async {
   );
   if (choice == null) return true;
   if (choice == 'internal') {
-    return KazumiTvosWebView.playNative(mediaUrl, title: title);
+    String? danmaku;
+    if (danmakuJson != null) {
+      try {
+        danmaku = await danmakuJson.timeout(const Duration(seconds: 10));
+      } catch (_) {}
+    }
+    return KazumiTvosWebView.playNative(mediaUrl,
+        title: title, danmakuJson: danmaku);
   }
 
   final player = installed.firstWhere((p) => p.id == choice);
