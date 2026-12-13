@@ -626,11 +626,11 @@ enum RuleEngine {
                         "episodeNumber": String(epIndex + 1),
                     ])
                     if let query = page.query, !query.isEmpty {
+                        let values = ["source": source, "episodeUrl": epURL,
+                                      "roadIndex": String(roadIndex),
+                                      "episodeNumber": String(epIndex + 1)]
                         let pairs = query.map { k, v in
-                            "\(Net.enc(k))=\(Net.enc(fill(v.text, [
-                                "source": source, "episodeUrl": epURL,
-                                "roadIndex": String(roadIndex),
-                                "episodeNumber": String(epIndex + 1)])))"
+                            Net.enc(k) + "=" + Net.enc(fill(v.text, values))
                         }.joined(separator: "&")
                         url += (url.contains("?") ? "&" : "?") + pairs
                     }

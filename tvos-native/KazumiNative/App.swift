@@ -23,6 +23,7 @@ struct BangumiItem: Identifiable, Codable, Hashable {
     var images: Images?
     var airDate: String?
     var ratingScore: Double?
+    var altTitles: [String] = []
 
     struct Images: Codable, Hashable {
         var large: String?
@@ -244,19 +245,81 @@ final class AppStore: ObservableObject {
         if days.isEmpty { message = L.t("loadFail") }
     }
 
+    /// Multi-language search: Bangumi (Chinese titles; query tried
+    /// as typed, simplified and traditional) + Kitsu (free, no key;
+    /// English/romaji/Japanese/Chinese titles). Merged + de-duped,
+    /// so 繁體 / 简体 / English / 日本語 all find the same show.
     func search(_ keyword: String) async {
         let kw = keyword.trimmingCharacters(in: .whitespaces)
         guard !kw.isEmpty else { results = []; return }
         loading = true
         defer { loading = false }
-        let url = "https://api.bgm.tv/search/subject/\(Net.enc(kw))?type=2&responseGroup=large"
-        if let obj = await Net.json(url, headers: ["User-Agent": "KazumiTV/1.0"]) as? [String: Any],
-           let list = obj["list"] as? [[String: Any]] {
-            results = list.compactMap { decodeItem($0) }
-        } else {
-            results = []
+        var queries = [kw]
+        for variant in [TitleVariants.simplified(kw), TitleVariants.traditional(kw)] {
+            if !queries.contains(variant) { queries.append(variant) }
         }
+        var merged: [BangumiItem] = []
+        var seenTitles = Set<String>()
+        func add(_ item: BangumiItem) {
+            let key = TitleVariants.simplified(item.title).lowercased()
+            if seenTitles.insert(key).inserted { merged.append(item) }
+        }
+        await withTaskGroup(of: [BangumiItem].self) { group in
+            for query in queries {
+                group.addTask { await Self.bangumiSearch(query) }
+            }
+            group.addTask { await Self.kitsuSearch(kw) }
+            for await list in group { list.forEach(add) }
+        }
+        results = merged
         message = results.isEmpty ? "\(L.t("noResult"))「\(kw)」" : ""
+    }
+
+    static func bangumiSearch(_ kw: String) async -> [BangumiItem] {
+        let url = "https://api.bgm.tv/search/subject/\(Net.enc(kw))?type=2&responseGroup=large"
+        guard let obj = await Net.json(url, headers: ["User-Agent": "KazumiTV/1.0"]) as? [String: Any],
+              let list = obj["list"] as? [[String: Any]] else { return [] }
+        return list.compactMap { raw in
+            guard let d = try? JSONSerialization.data(withJSONObject: raw),
+                  var item = try? JSONDecoder().decode(BangumiItem.self, from: d)
+            else { return nil }
+            if let rating = raw["rating"] as? [String: Any] {
+                item.ratingScore = (rating["score"] as? NSNumber)?.doubleValue
+            }
+            item.altTitles = [item.title, item.name].filter { !$0.isEmpty }
+            return item
+        }
+    }
+
+    static func kitsuSearch(_ kw: String) async -> [BangumiItem] {
+        let url = "https://kitsu.io/api/edge/anime?filter%5Btext%5D=\(Net.enc(kw))&page%5Blimit%5D=10"
+        guard let obj = await Net.json(url, headers: ["Accept": "application/vnd.api+json"]) as? [String: Any],
+              let data = obj["data"] as? [[String: Any]] else { return [] }
+        return data.compactMap { entry in
+            guard let attrs = entry["attributes"] as? [String: Any],
+                  let titles = attrs["titles"] as? [String: Any] else { return nil }
+            let zh = titles["zh_cn"] as? String
+            let en = titles["en"] as? String
+            let romaji = titles["en_jp"] as? String
+            let ja = titles["ja_jp"] as? String
+            let primary = zh ?? en ?? romaji ?? ja ?? ""
+            guard !primary.isEmpty else { return nil }
+            let poster = (attrs["posterImage"] as? [String: Any])?["large"] as? String
+            var item = BangumiItem(
+                id: -((entry["id"] as? String).flatMap(Int.init) ?? 0),
+                name: ja ?? romaji ?? primary,
+                nameCn: zh,
+                summary: attrs["synopsis"] as? String,
+                images: BangumiItem.Images(large: poster, common: poster, medium: poster),
+                airDate: attrs["startDate"] as? String)
+            if let rating = (attrs["averageRating"] as? String).flatMap(Double.init) {
+                item.ratingScore = rating / 10
+            }
+            var alts = [zh, en, romaji, ja].compactMap { $0 }
+            alts.append(contentsOf: attrs["abbreviatedTitles"] as? [String] ?? [])
+            item.altTitles = alts
+            return item
+        }
     }
 
     private func decodeItem(_ raw: [String: Any]) -> BangumiItem? {
@@ -275,6 +338,12 @@ enum TitleVariants {
     /// Source sites often name a show differently from Bangumi.
     /// Try: full title, season suffix stripped, punctuation/spaces
     /// removed, leading segment before a colon/dash, Japanese name.
+    static func traditional(_ s: String) -> String {
+        let mutable = NSMutableString(string: s)
+        CFStringTransform(mutable, nil, "Simplified-Traditional" as CFString, false)
+        return mutable as String
+    }
+
     static func simplified(_ s: String) -> String {
         let mutable = NSMutableString(string: s)
         CFStringTransform(mutable, nil, "Traditional-Simplified" as CFString, false)
@@ -882,7 +951,7 @@ struct DetailView: View {
     }
 
     func loadDetail() async {
-        guard let obj = await Net.json("https://api.bgm.tv/v0/subjects/\(item.id)",
+        guard item.id > 0, let obj = await Net.json("https://api.bgm.tv/v0/subjects/\(item.id)",
                                        headers: ["User-Agent": "KazumiTV/1.0"]) as? [String: Any]
         else { return }
         var merged = item
@@ -909,8 +978,15 @@ struct DetailView: View {
         loadingSources = true
         status = ""
         defer { loadingSources = false }
-        let variants = keyword.map { [$0, TitleVariants.simplified($0)] }
+        var variants = keyword.map { [$0, TitleVariants.simplified($0)] }
             ?? TitleVariants.make(title: item.title, name: item.name)
+        if keyword == nil {
+            for alt in item.altTitles where !variants.contains(alt) {
+                variants.append(alt)
+                let simp = TitleVariants.simplified(alt)
+                if !variants.contains(simp) { variants.append(simp) }
+            }
+        }
         let rules = RuleStore.all.filter { store.enabledRules.contains($0.name) }
         var found: [SourceResult] = []
         // Search enabled rules in parallel; per rule try variants in
