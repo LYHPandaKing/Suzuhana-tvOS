@@ -88,10 +88,16 @@ jobs:
           brew install xcodegen
           cd tvos-native
           xcodegen generate
+          set +e
           xcodebuild -project Suzuhana.xcodeproj -scheme Suzuhana \
             -sdk appletvos -configuration Release \
             CODE_SIGNING_ALLOWED=NO \
-            -derivedDataPath build build
+            -derivedDataPath build build > /tmp/xcodebuild.log 2>&1
+          CODE=$?
+          tail -50 /tmp/xcodebuild.log
+          grep -E "error:" /tmp/xcodebuild.log | head -30 | while IFS= read -r line; do echo "::error::$line"; done
+          if [ $CODE -ne 0 ]; then exit $CODE; fi
+          set -e
           APP=$(find build -name 'Suzuhana.app' | head -1)
           echo "native app: $APP"
           mkdir -p PayloadNative
