@@ -146,29 +146,55 @@ final class RuleLoginStore: ObservableObject {
         }
 
         _ = await fetch(base + "/")
-        // MacCMS convention first, then common variants.
-        let attempts: [(String, [URLQueryItem])] = [
+        // The guessed MacCMS endpoints returned HTTP 405 on
+        // cycani.org (POST to a pseudo-static .html route).
+        // Discover the real form instead: fetch the login page,
+        // parse its <form> action and input names, then submit
+        // exactly what the site's own form submits. Fall back
+        // to the common MacCMS variants afterwards.
+        var attempts: [(String, [URLQueryItem])] = []
+        for pagePath in ["/user/login.html", "/index.php/user/login.html",
+                         "/index.php/user/login", "/user/login"] {
+            let (code, html) = await fetch(base + pagePath)
+            guard code == 200, html.contains("user_pwd")
+                || html.contains("password") else { continue }
+            if let form = Self.parseLoginForm(html: html, base: base,
+                                              pagePath: pagePath,
+                                              username: user,
+                                              password: password) {
+                attempts.append(form)
+                break
+            }
+        }
+        attempts += [
             ("/index.php/user/login.html",
              [URLQueryItem(name: "user_name", value: user),
               URLQueryItem(name: "user_pwd", value: password)]),
             ("/user/login.html",
              [URLQueryItem(name: "user_name", value: user),
               URLQueryItem(name: "user_pwd", value: password)]),
-            ("/index.php/user/login.html",
-             [URLQueryItem(name: "username", value: user),
-              URLQueryItem(name: "password", value: password)]),
             ("/index.php/user/login",
              [URLQueryItem(name: "user_name", value: user),
               URLQueryItem(name: "user_pwd", value: password),
               URLQueryItem(name: "verify", value: "")]),
+            ("/api.php/user/login",
+             [URLQueryItem(name: "user_name", value: user),
+              URLQueryItem(name: "user_pwd", value: password)]),
         ]
         var lastReason = ""
-        for (path, fields) in attempts {
-            let (code, body) = await fetch(base + path, fields: fields)
+        var seenPaths = Set<String>()
+        for (path, fields) in attempts where !seenPaths.contains(path) {
+            seenPaths.insert(path)
+            let urlString = path.hasPrefix("http") ? path : base + path
+            let (code, body) = await fetch(urlString, fields: fields)
             var ok = loggedIn(body)
-            if !ok && code > 0 {
+            if !ok && code > 0 && code != 405 {
                 let (_, probe) = await fetch(base + "/index.php/user/index.html")
                 ok = loggedIn(probe)
+                if !ok {
+                    let (_, probe2) = await fetch(base + "/user/index.html")
+                    ok = loggedIn(probe2)
+                }
             }
             if ok {
                 let cookies = config.httpCookieStorage?.cookies ?? []
@@ -184,12 +210,83 @@ final class RuleLoginStore: ObservableObject {
                 SourceCache.shared.clear()
                 return true
             }
-            lastReason = failureReason(body, code: code)
+            let reason = failureReason(body, code: code)
+            // Keep the most informative reason, not a later 405.
+            if lastReason.isEmpty || !reason.hasPrefix("HTTP") {
+                lastReason = reason
+            }
             if code == 0 { break }
         }
         RuleLogin.setCookie(nil, rule: rule)
         status = "\(L.t("ruleLoginFail"))：\(lastReason)"
         return false
+    }
+
+    /// Parse a login page's form: action URL plus every input,
+    /// filling account/password fields by name. Returns the
+    /// submission path/URL and fields, or nil if no password
+    /// form is present.
+    static func parseLoginForm(html: String, base: String,
+                               pagePath: String, username: String,
+                               password: String)
+        -> (String, [URLQueryItem])? {
+        let ns = html as NSString
+        func matches(_ pattern: String, in text: String) -> [[String]] {
+            Sources.regexMatches(pattern, in: text)
+        }
+        // Find the form that contains a password input.
+        let forms = matches(#"(?is)<form[^>]*>(.*?)</form>"#, in: html)
+        var formHTML: String?
+        var formTag = ""
+        for form in forms where form.count > 1
+            && (form[1].contains("user_pwd") || form[1].contains("password")) {
+            formHTML = form[1]
+            if let tag = matches(#"(?is)<form[^>]*>"#, in: form[0]).first?.first {
+                formTag = tag
+            }
+            break
+        }
+        guard let body = formHTML else { return nil }
+        var action = ""
+        if let m = matches(#"(?i)action\s*=\s*["']([^"']*)["']"#,
+                           in: formTag).first, m.count > 1 {
+            action = m[1]
+        }
+        let target: String
+        if action.isEmpty {
+            target = pagePath
+        } else if action.hasPrefix("http") {
+            target = action
+        } else if action.hasPrefix("/") {
+            target = action
+        } else {
+            target = "/" + action
+        }
+        var fields: [URLQueryItem] = []
+        var filledUser = false, filledPass = false
+        for input in matches(#"(?is)<input[^>]*>"#, in: body) {
+            guard let tag = input.first,
+                  let nameMatch = matches(
+                    #"(?i)name\s*=\s*["']([^"']+)["']"#, in: tag).first,
+                  nameMatch.count > 1 else { continue }
+            let name = nameMatch[1]
+            let lower = name.lowercased()
+            var value = ""
+            if let v = matches(#"(?i)value\s*=\s*["']([^"']*)["']"#,
+                               in: tag).first, v.count > 1 {
+                value = v[1]
+            }
+            if lower.contains("pwd") || lower.contains("password") {
+                value = password; filledPass = true
+            } else if lower.contains("user") || lower.contains("account")
+                        || lower.contains("email") || lower.contains("name") {
+                value = username; filledUser = true
+            }
+            fields.append(URLQueryItem(name: name, value: value))
+        }
+        _ = ns
+        guard filledUser, filledPass else { return nil }
+        return (target, fields)
     }
 }
 

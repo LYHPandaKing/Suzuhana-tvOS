@@ -42,12 +42,22 @@ struct DownloadTask: Identifiable, Codable {
     var episodeNumber: Int? = nil
     var roadName: String? = nil
     var romajiTitle: String? = nil
+    var englishTitle: String? = nil
+    var japaneseTitle: String? = nil
     var fileName: String? = nil
 
     /// "[Source] Romaji Title - 01 [road]" file naming.
     var fileBaseName: String {
         let source = Self.sanitized(sourceName ?? "")
+        // Romaji first, then English, then the Japanese title.
+        // Never transliterate a Chinese title into pinyin.
         var romaji = (romajiTitle ?? "").trimmingCharacters(in: .whitespaces)
+        if romaji.isEmpty {
+            romaji = (englishTitle ?? "").trimmingCharacters(in: .whitespaces)
+        }
+        if romaji.isEmpty {
+            romaji = (japaneseTitle ?? "").trimmingCharacters(in: .whitespaces)
+        }
         if romaji.isEmpty {
             romaji = Self.romanized(showTitle ?? title)
         }
@@ -78,12 +88,33 @@ struct DownloadTask: Identifiable, Codable {
             .filter { !$0.isEmpty }
             .joined(separator: " ")
     }
-    /// Kana/kanji -> Latin fallback when no romaji title known.
+    /// Kana -> Latin fallback, only for Japanese text. A
+    /// Chinese title is kept as-is instead of becoming pinyin.
     static func romanized(_ text: String) -> String {
+        let hasKana = text.unicodeScalars.contains {
+            (0x3040...0x30FF).contains(Int($0.value))
+        }
+        guard hasKana else { return text }
         let mutable = NSMutableString(string: text)
         CFStringTransform(mutable, nil,
                           "Any-Latin; Latin-ASCII" as CFString, false)
         return mutable as String
+    }
+    /// "2026-12-17 20:00" in local time, from the raw ISO
+    /// timestamp Storage.to returns.
+    static func formattedExpiry(_ raw: String?) -> String? {
+        guard let raw, !raw.isEmpty else { return nil }
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        var date = iso.date(from: raw)
+        if date == nil {
+            iso.formatOptions = [.withInternetDateTime]
+            date = iso.date(from: raw)
+        }
+        guard let date else { return raw }
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+        return f.string(from: date)
     }
     var isActive: Bool { state == .queued || state == .downloading || state == .uploading }
     var percent: Int { Int((min(max(progress, 0), 1) * 100).rounded()) }
@@ -176,7 +207,8 @@ final class UploadStore: ObservableObject {
     func enqueue(stream: String, title: String, referer: String,
                  sourceName: String = "", showTitle: String = "",
                  episodeName: String = "", episodeNumber: Int = 0,
-                 roadName: String = "", romajiTitle: String = "")
+                 roadName: String = "", romajiTitle: String = "",
+                 englishTitle: String = "", japaneseTitle: String = "")
         -> DownloadTask {
         var task = DownloadTask(title: title, stream: stream, referer: referer)
         task.sourceName = sourceName.isEmpty ? nil : sourceName
@@ -185,6 +217,8 @@ final class UploadStore: ObservableObject {
         task.episodeNumber = episodeNumber > 0 ? episodeNumber : nil
         task.roadName = roadName.isEmpty ? nil : roadName
         task.romajiTitle = romajiTitle.isEmpty ? nil : romajiTitle
+        task.englishTitle = englishTitle.isEmpty ? nil : englishTitle
+        task.japaneseTitle = japaneseTitle.isEmpty ? nil : japaneseTitle
         tasks.insert(task, at: 0)
         status = "\(L.t("downloadQueued"))：\(title)"
         pump()
@@ -663,6 +697,9 @@ struct DownloadTasksView: View {
     var body: some View {
         List {
             Section {
+                Text(L.t("downloadTasks")).font(.largeTitle.bold())
+            }
+            Section {
                 Text("\(L.t("downloadTaskCount"))：\(uploads.totalCount) · \(L.t("downloadingCount"))：\(uploads.activeCount)"
                      + (uploads.overallPercent.map { " · \(L.t("overallProgress")) \($0)%" } ?? ""))
                     .font(.headline).foregroundColor(.secondary)
@@ -699,7 +736,7 @@ struct DownloadTasksView: View {
                             ProgressView(value: task.progress, total: 1)
                             Text(task.message.isEmpty ? stateLabel(task.state) : task.message)
                                 .font(.subheadline).foregroundColor(.secondary)
-                            if let expires = task.expiresAt, !expires.isEmpty {
+                            if let expires = DownloadTask.formattedExpiry(task.expiresAt) {
                                 Text("\(L.t("expires"))：\(expires)")
                                     .font(.subheadline).foregroundColor(.secondary)
                             }
@@ -733,13 +770,22 @@ struct DownloadTasksView: View {
                     }
                 }
             }
-            if inSheet {
-                Section {
-                    Button(L.t("close")) { dismiss() }
-                }
+            Section {
+                // Always present and focusable: with an empty
+                // list there was nothing to focus, and Menu
+                // dropped straight to the Home screen instead
+                // of returning to Mine.
+                Button(inSheet ? L.t("close") : L.t("back")) { dismiss() }
             }
         }
-        .navigationTitle(L.t("downloadTasks"))
+        .toolbar(.hidden, for: .navigationBar) // no floating grey title overlay
+        .onExitCommand {
+            // Menu always returns one level (to Mine when
+            // pushed, closing the sheet in the player), never
+            // straight to the Home screen. The QR sheet has
+            // its own exit handler and takes precedence.
+            if qrTask != nil { qrTask = nil } else { dismiss() }
+        }
         .onAppear { uploads.pruneExpired() }
         .sheet(item: $qrTask) { task in
             VStack(spacing: 24) {
@@ -749,7 +795,7 @@ struct DownloadTasksView: View {
                     QRCodeView(text: url)
                     Text(url).font(.headline).foregroundColor(.green)
                 }
-                if let expires = task.expiresAt, !expires.isEmpty {
+                if let expires = DownloadTask.formattedExpiry(task.expiresAt) {
                     Text("\(L.t("expires"))：\(expires)")
                         .foregroundColor(.secondary)
                 }

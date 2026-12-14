@@ -80,6 +80,23 @@ struct BangumiItem: Identifiable, Codable, Hashable {
         case .zhHans: return summary.map { TitleVariants.simplified($0) }
         }
     }
+    /// Every known wording of this title, for quick-pick search.
+    var allTitles: [String] {
+        var out: [String] = []
+        func add(_ v: String?) {
+            guard let v else { return }
+            let t = v.trimmingCharacters(in: .whitespaces)
+            if t.count >= 2 && !out.contains(t) { out.append(t) }
+        }
+        add(titleZhTw)
+        if let cn = nameCn {
+            add(TitleVariants.traditional(cn))
+            add(TitleVariants.simplified(cn))
+        }
+        add(title); add(name); add(titleJa); add(titleRomaji); add(titleEn)
+        for alt in altTitles { add(alt) }
+        return out
+    }
     var cover: URL? {
         URL(string: images?.large ?? images?.common ?? images?.medium ?? "")
     }
@@ -233,6 +250,12 @@ struct DanmakuSettings: Codable, Equatable {
     /// nil means "not chosen yet" and follows the app language
     /// (see AppStore.resolvedDanmakuSettings).
     var textConversion: DanmakuTextConversion? = nil
+    /// Merge repeated danmaku: when the same text floods in
+    /// within a short window, keep only one or two copies.
+    /// Optional so settings saved by older builds still decode;
+    /// nil means on (the readable default).
+    var mergeDuplicates: Bool? = nil
+    var mergeDuplicatesOn: Bool { mergeDuplicates ?? true }
 }
 
 // MARK: - App store (catalogue, favourites, history, settings)
@@ -400,6 +423,26 @@ final class AppStore: ObservableObject {
         }
     }
 
+    /// Manual search name typed in the player, per anime, for
+    /// danmaku and subtitle search ("<bgmId>|danmaku" /
+    /// "<bgmId>|subtitle"). Persisted across relaunch/power-off.
+    @Published var playerSearchNames: [String: String] = [:] {
+        didSet { save(playerSearchNames, "playerSearchNames") }
+    }
+    func playerSearchName(bgmId: Int, kind: String) -> String? {
+        let v = playerSearchNames["\(bgmId)|\(kind)"]
+        return (v?.isEmpty == false) ? v : nil
+    }
+    func setPlayerSearchName(_ name: String?, bgmId: Int, kind: String) {
+        guard bgmId > 0 else { return }
+        let key = "\(bgmId)|\(kind)"
+        if let name, !name.trimmingCharacters(in: .whitespaces).isEmpty {
+            playerSearchNames[key] = name.trimmingCharacters(in: .whitespaces)
+        } else {
+            playerSearchNames[key] = nil
+        }
+    }
+
     private let defaults = UserDefaults.standard
     private var loaded = false
 
@@ -464,11 +507,17 @@ final class AppStore: ObservableObject {
            let v = try? JSONDecoder().decode([String: String].self, from: data) {
             sourceKeywords = v
         }
+        if let data = defaults.data(forKey: "playerSearchNames"),
+           let v = try? JSONDecoder().decode([String: String].self, from: data) {
+            playerSearchNames = v
+        }
         loaded = true
     }
 
+    private var suspendSave = false
     private func save<T: Encodable>(_ value: T, _ key: String) {
-        guard loaded, let data = try? JSONEncoder().encode(value) else { return }
+        guard loaded, !suspendSave,
+              let data = try? JSONEncoder().encode(value) else { return }
         defaults.set(data, forKey: key)
     }
     private func saveSetting(_ value: Any, _ key: String) {
@@ -490,7 +539,19 @@ final class AppStore: ObservableObject {
     func resumePosition(bgmId: Int, episodeName: String) -> Double {
         progress[Self.progressKey(bgmId: bgmId, episodeName: episodeName)] ?? 0
     }
+    private var lastProgressPersist = Date.distantPast
     func saveProgress(bgmId: Int, episodeName: String, seconds: Double, duration: Double) {
+        // Called every 5 seconds during playback. Persisting
+        // (JSON encode + defaults write) and republishing on
+        // every call stalled the main thread and made danmaku
+        // visibly stutter; write at most every 30 seconds,
+        // always on completion.
+        let completing = duration > 0 && seconds >= duration - 10
+        let persist = completing
+            || Date().timeIntervalSince(lastProgressPersist) >= 30
+        if persist { lastProgressPersist = Date() }
+        suspendSave = !persist
+        defer { suspendSave = false }
         let key = Self.progressKey(bgmId: bgmId, episodeName: episodeName)
         if duration > 0 && seconds > duration - 30 {
             progress[key] = nil
@@ -704,8 +765,11 @@ final class AppStore: ObservableObject {
                 }
             }
             for await (id, latest) in group {
-                if let latest, latest > watchedMax(bgmId: id) {
-                    updates[id] = latest
+                // Remaining unwatched episodes up to the latest
+                // aired one; the badge shows this as "X集".
+                let remaining = (latest ?? 0) - watchedMax(bgmId: id)
+                if latest != nil, remaining > 0 {
+                    updates[id] = remaining
                 }
             }
         }
@@ -1303,8 +1367,8 @@ struct CoverCard: View {
             .cornerRadius(14)
             .shadow(color: .black.opacity(0.5), radius: 10, y: 5)
             .overlay(alignment: .topLeading) {
-                if let latest = store.favouriteUpdates[item.id] {
-                    Text("\(L.t("newEpisode")) \(latest) \(L.t("episodes"))")
+                if let remaining = store.favouriteUpdates[item.id] {
+                    Text("\(remaining) \(L.t("episodes"))")
                         .font(.subheadline.bold())
                         .foregroundColor(.white)
                         .padding(.horizontal, 12).padding(.vertical, 6)
@@ -1411,6 +1475,14 @@ struct PlayRequest: Identifiable {
     var rule: String = ""
     var road: String = ""
     var romajiTitle: String = ""
+    var englishTitle: String = ""
+    /// Every wording of this title, offered as quick picks in
+    /// the player's danmaku / subtitle search.
+    var aliasTitles: [String] = []
+    /// Same-source episode list, so the player can jump to
+    /// another episode without leaving playback.
+    var episodes: [Episode] = []
+    var sourceReferer: String = ""
 }
 
 // MARK: - Detail
@@ -2199,7 +2271,9 @@ struct EpisodeListView: View {
                         episodeName: ep.name,
                         episodeNumber: ep.number,
                         roadName: source.road,
-                        romajiTitle: item.titleRomaji ?? "")
+                        romajiTitle: item.titleRomaji ?? "",
+                        englishTitle: item.titleEn ?? "",
+                        japaneseTitle: item.name)
         status = "\(L.t("downloadQueued"))：\(item.title) \(ep.name)"
     }
 
@@ -2243,7 +2317,11 @@ struct EpisodeListView: View {
                               japaneseTitle: item.name,
                               rule: choice.rule,
                               road: source.road,
-                              romajiTitle: item.titleRomaji ?? "")
+                              romajiTitle: item.titleRomaji ?? "",
+                              englishTitle: item.titleEn ?? "",
+                              aliasTitles: item.allTitles,
+                              episodes: source.episodes,
+                              sourceReferer: source.referer)
     }
 }
 
@@ -2303,10 +2381,6 @@ struct RecommendView: View {
                     }
                     .pickerStyle(.segmented)
                     .frame(maxWidth: 1080)
-                    if !store.favouritesWithUpdates.isEmpty {
-                        Text(L.t("favouriteUpdates")).font(.title2.bold())
-                        ItemGrid(items: store.favouritesWithUpdates)
-                    }
                     if store.loading && store.days.isEmpty { ProgressView(L.t("loading")) }
                     if !store.message.isEmpty && store.days.isEmpty && tab == 1 {
                         Text(store.message).foregroundColor(.secondary)
@@ -2587,6 +2661,9 @@ struct MyView: View {
     var body: some View {
         NavigationStack(path: $path) {
             List {
+                Section {
+                    Text(L.t("mine")).font(.largeTitle.bold())
+                }
                 Section(L.t("general")) {
                     Picker(L.t("language"), selection: Binding(
                         get: { store.language },
@@ -2642,7 +2719,7 @@ struct MyView: View {
                     Button(L.t("clearFav"), role: .destructive) { store.favourites = [] }
                 }
             }
-            .navigationTitle(L.t("mine"))
+            .toolbar(.hidden, for: .navigationBar) // no floating grey title overlay
             .modifier(RootExitWarning())
             .navigationDestination(for: BangumiItem.self) { DetailView(item: $0) }
             .navigationDestination(for: String.self) { route in
@@ -2666,6 +2743,9 @@ struct RulesView: View {
     @State private var repoInput = ""
     var body: some View {
         List {
+            Section {
+                Text(L.t("ruleSettings")).font(.largeTitle.bold())
+            }
             Section(L.t("ruleRepo")) {
                 LabeledContent(L.t("ruleRepoCurrent")) {
                     Text(rules.repoURL)
@@ -2729,7 +2809,7 @@ struct RulesView: View {
                 }
             }
         }
-        .navigationTitle(L.t("ruleSettings"))
+        .toolbar(.hidden, for: .navigationBar) // no floating grey title overlay
         .onAppear { repoInput = rules.repoURL }
     }
 }

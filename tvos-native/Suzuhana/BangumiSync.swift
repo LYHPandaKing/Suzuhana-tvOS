@@ -180,6 +180,9 @@ struct BangumiAccountView: View {
     var body: some View {
         List {
             Section {
+                Text(L.t("bangumiAccount")).font(.largeTitle.bold())
+            }
+            Section {
                 Label(bangumi.isLoggedIn
                       ? "\(L.t("bangumiLoggedInAs")) \(bangumi.username)"
                       : L.t("bangumiNotLoggedIn"),
@@ -227,7 +230,7 @@ struct BangumiAccountView: View {
                 Section { Text(bangumi.status).font(.headline) }
             }
         }
-        .navigationTitle(L.t("bangumiAccount"))
+        .toolbar(.hidden, for: .navigationBar) // no floating grey title overlay
     }
 }
 

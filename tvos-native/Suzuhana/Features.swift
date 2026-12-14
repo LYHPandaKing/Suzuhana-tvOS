@@ -753,6 +753,8 @@ struct PlayerSubtitleView: View {
     let showTitle: String
     let japaneseTitle: String
     let episode: Int
+    var animeId = 0
+    var aliasTitles: [String] = []
     let primaryCount: Int
     let secondaryCount: Int
     let aiStatus: String
@@ -768,6 +770,9 @@ struct PlayerSubtitleView: View {
     @State private var assrtFiles: [ASSRT.FileItem] = []
     @State private var packFiles: [(name: String, cues: [SubtitleCue])] = []
     @State private var busy = false
+    @State private var keyword = ""
+    @State private var searchedKeyword = ""
+
 
     private var conversionBinding: Binding<DanmakuTextConversion> {
         Binding(get: { store.resolvedSubtitleConversion },
@@ -776,6 +781,51 @@ struct PlayerSubtitleView: View {
 
     var body: some View {
         List {
+            Section {
+                Text(L.t("externalSubtitle")).font(.largeTitle.bold())
+            }
+            // Search first, like danmaku re-matching: type a
+            // name or tap any known wording of this title, then
+            // search Chinese (ASSRT) or Japanese (Jimaku). The
+            // wording is saved per anime across relaunches.
+            Section(L.t("subtitleSearch")) {
+                TextField(L.t("subtitleSearchHint"), text: $keyword)
+                Button(L.t("subtitleSearchBoth")) {
+                    saveKeyword()
+                    Task { await searchASSRT() }
+                }
+                .disabled(busy || keyword.trimmingCharacters(in: .whitespaces).isEmpty)
+                Button(L.t("jimakuSearch")) {
+                    saveKeyword()
+                    Task { await searchJimaku() }
+                }
+                .disabled(busy || keyword.trimmingCharacters(in: .whitespaces).isEmpty)
+                if busy { ProgressView() }
+                if !status.isEmpty {
+                    Text(status).foregroundColor(.secondary)
+                }
+                if let saved = store.playerSearchName(bgmId: animeId,
+                                                      kind: "subtitle") {
+                    Text("\(L.t("savedSearchName"))：\(saved)")
+                        .foregroundColor(.secondary)
+                    Button(L.t("clearSavedSearchName"), role: .destructive) {
+                        store.setPlayerSearchName(nil, bgmId: animeId,
+                                                  kind: "subtitle")
+                    }
+                }
+                if !aliasTitles.isEmpty {
+                    Text(L.t("aliasTitles")).foregroundColor(.secondary)
+                    ForEach(aliasTitles, id: \.self) { title in
+                        Button(title) {
+                            keyword = title
+                            saveKeyword()
+                            Task { await searchASSRT() }
+                        }
+                        .buttonStyle(.card)
+                        .disabled(busy)
+                    }
+                }
+            }
             Section(L.t("subtitlePrimary")) {
                 if primaryCount > 0 {
                     Text("\(L.t("subtitleLoaded"))：\(primaryCount) \(L.t("countUnit"))")
@@ -856,11 +906,6 @@ struct PlayerSubtitleView: View {
                 if ASSRT.token == nil {
                     Text(L.t("assrtNoToken")).foregroundColor(.secondary)
                 } else {
-                    Button(L.t("assrtSearch")) {
-                        Task { await searchASSRT() }
-                    }
-                    .disabled(busy)
-                    if busy { ProgressView() }
                     ForEach(assrtEntries) { entry in
                         Button(entry.language.isEmpty
                                ? entry.name : "\(entry.name)（\(entry.language)）") {
@@ -895,11 +940,6 @@ struct PlayerSubtitleView: View {
                 if Jimaku.apiKey == nil {
                     Text(L.t("jimakuNoKey")).foregroundColor(.secondary)
                 } else {
-                    Button(L.t("jimakuSearch")) {
-                        Task { await searchJimaku() }
-                    }
-                    .disabled(busy)
-                    if busy { ProgressView() }
                     ForEach(entries) { entry in
                         Button(entry.name) {
                             Task { await loadFiles(entry) }
@@ -946,15 +986,20 @@ struct PlayerSubtitleView: View {
                         .foregroundColor(.secondary)
                 }
             }
-            if !status.isEmpty {
-                Section { Text(status).foregroundColor(.secondary) }
-            }
             Section {
                 Button(L.t("close")) { dismiss() }
             }
         }
-        .navigationTitle(L.t("externalSubtitle"))
+        .toolbar(.hidden, for: .navigationBar) // no floating grey title overlay
         .onAppear {
+            if keyword.isEmpty {
+                keyword = store.playerSearchName(bgmId: animeId,
+                                                 kind: "subtitle")
+                    ?? showTitle
+                if ASSRT.token != nil, !keyword.isEmpty {
+                    Task { await searchASSRT() }
+                }
+            }
             server.onReceive = { name, text in
                 let cues = SubtitleParser.parse(text)
                 if cues.isEmpty {
@@ -978,20 +1023,29 @@ struct PlayerSubtitleView: View {
     // order (show title, simplified, Japanese) but pacing inside
     // ASSRT.request keeps the free quota; episode number is used
     // to rank pack files, the user still picks the exact file.
+    private func saveKeyword() {
+        store.setPlayerSearchName(keyword, bgmId: animeId,
+                                  kind: "subtitle")
+    }
+
     private func searchASSRT() async {
+        let query = keyword.trimmingCharacters(in: .whitespaces)
+        guard !query.isEmpty else { return }
+        if ASSRT.token == nil {
+            status = L.t("assrtNoToken")
+            return
+        }
         busy = true
         defer { busy = false }
         assrtFiles = []
         packFiles = []
-        var (found, error) = await ASSRT.search(showTitle)
+        searchedKeyword = query
+        var (found, error) = await ASSRT.search(query)
         if found.isEmpty {
-            let simplified = TitleVariants.simplified(showTitle)
-            if simplified != showTitle {
+            let simplified = TitleVariants.simplified(query)
+            if simplified != query {
                 (found, error) = await ASSRT.search(simplified)
             }
-        }
-        if found.isEmpty && !japaneseTitle.isEmpty {
-            (found, error) = await ASSRT.search(japaneseTitle)
         }
         assrtEntries = found
         status = found.isEmpty ? (error ?? L.t("assrtNoResult")) : ""
@@ -1070,13 +1124,20 @@ struct PlayerSubtitleView: View {
     }
 
     private func searchJimaku() async {
+        let query = keyword.trimmingCharacters(in: .whitespaces)
+        guard !query.isEmpty else { return }
+        if Jimaku.apiKey == nil {
+            status = L.t("jimakuNoKey")
+            return
+        }
         busy = true
         defer { busy = false }
         files = []
-        let query = japaneseTitle.isEmpty ? showTitle : japaneseTitle
+        searchedKeyword = query
         entries = await Jimaku.search(query)
-        if entries.isEmpty && query != showTitle {
-            entries = await Jimaku.search(showTitle)
+        if entries.isEmpty && !japaneseTitle.isEmpty
+            && query != japaneseTitle {
+            entries = await Jimaku.search(japaneseTitle)
         }
         status = entries.isEmpty ? L.t("noDanmakuMatch") : ""
     }
@@ -1120,6 +1181,9 @@ struct PlaybackSettingsView: View {
 
     var body: some View {
         List {
+            Section {
+                Text(L.t("playbackSettings")).font(.largeTitle.bold())
+            }
             Section(L.t("skipOpeningEnding")) {
                 Toggle(L.t("skipEnabled"), isOn: Binding(
                     get: { store.skipEnabled },
@@ -1273,7 +1337,7 @@ struct PlaybackSettingsView: View {
                 }
             }
         }
-        .navigationTitle(L.t("playbackSettings"))
+        .toolbar(.hidden, for: .navigationBar) // no floating grey title overlay
     }
 }
 
@@ -1304,6 +1368,9 @@ struct ExportImportView: View {
 
     var body: some View {
         List {
+            Section {
+                Text(L.t("exportImport")).font(.largeTitle.bold())
+            }
             Section(L.t("exportData")) {
                 Text("\(L.t("collect"))：\(store.favourites.count) · \(L.t("history"))：\(store.history.count)")
                     .foregroundColor(.secondary)
@@ -1332,7 +1399,7 @@ struct ExportImportView: View {
                 }
             }
         }
-        .navigationTitle(L.t("exportImport"))
+        .toolbar(.hidden, for: .navigationBar) // no floating grey title overlay
     }
 
     private func export() async {
