@@ -118,18 +118,21 @@ final class AIAudioExtractor {
                     }
                 }
             })
-        var created: MTAudioProcessingTap?
+        // Classic Unmanaged out-parameter: the macos-15 SDK
+        // (Xcode 16) does not have the newer Swift overlay
+        // signature the xcode-27 runner accepted.
+        var created: Unmanaged<MTAudioProcessingTap>?
         let status = MTAudioProcessingTapCreate(
             kCFAllocatorDefault, &callbacks,
             kMTAudioProcessingTapCreationFlag_PostEffects, &created)
-        guard status == noErr, let created else {
+        guard status == noErr, let createdTap = created?.takeRetainedValue() else {
             onStatus?("AI 字幕實驗：音訊 tap 建立失敗（\(status)）\n"
                 + AISubtitles.availabilityReport())
             return
         }
-        tap = created
+        tap = createdTap
         let params = AVMutableAudioMixInputParameters(track: track)
-        params.audioTapProcessor = created
+        params.audioTapProcessor = createdTap
         let mix = AVMutableAudioMix()
         mix.inputParameters = [params]
         item.audioMix = mix
