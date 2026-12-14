@@ -1304,18 +1304,36 @@ struct CoverCard: View {
 /// Full-width Load more row placed after the last grid row;
 /// disappears when there is nothing more to load.
 struct LoadMoreButton: View {
-    let action: () async -> Void
+    /// Returns the item id focus should land on after loading
+    /// (first newly loaded item, else last item before loading),
+    /// so focus does not jump back to the top of the page.
+    let action: () async -> Int?
+    var focus: FocusState<Int?>.Binding? = nil
     @State private var busy = false
     var body: some View {
         Button {
             guard !busy else { return }
             busy = true
-            Task { await action(); busy = false }
+            Task {
+                let anchor = await action()
+                busy = false
+                if let anchor, let focus {
+                    // Let the grid lay out the new rows first,
+                    // then move focus to the anchor cell.
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    focus.wrappedValue = anchor
+                }
+            }
         } label: {
             HStack(spacing: 16) {
-                if busy { ProgressView() }
+                // Fixed-size slot so the button does not change
+                // size (and lose focus) while loading.
+                ZStack {
+                    if busy { ProgressView() }
+                    else { Image(systemName: "chevron.down") }
+                }
+                .frame(width: 36, height: 36)
                 Text(L.t("loadMore")).font(.headline)
-                Image(systemName: "chevron.down")
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 10)
@@ -1326,12 +1344,26 @@ struct LoadMoreButton: View {
 
 struct ItemGrid: View {
     let items: [BangumiItem]
+    var focus: FocusState<Int?>.Binding? = nil
     var body: some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 232), spacing: 28)], spacing: 28) {
             ForEach(items) { item in
                 NavigationLink(value: item) { CoverCard(item: item) }
                     .buttonStyle(.card)
+                    .modifier(GridFocus(focus: focus, id: item.id))
             }
+        }
+    }
+}
+
+struct GridFocus: ViewModifier {
+    var focus: FocusState<Int?>.Binding?
+    let id: Int
+    func body(content: Content) -> some View {
+        if let focus {
+            content.focused(focus, equals: id)
+        } else {
+            content
         }
     }
 }
@@ -1351,6 +1383,9 @@ struct PlayRequest: Identifiable {
     var episodeTitle: String = ""
     var resumeTime: Double = 0
     var japaneseTitle: String = ""
+    var rule: String = ""
+    var road: String = ""
+    var romajiTitle: String = ""
 }
 
 // MARK: - Detail
@@ -1743,14 +1778,21 @@ struct EpisodeListView: View {
                     }
                     .buttonStyle(.bordered)
                 }
-                if resolving { ProgressView(L.t("resolving")) }
-                if !status.isEmpty { Text(status).foregroundColor(.secondary) }
+                // Fixed-height status row: inserting/removing it
+                // used to shift the whole list (visible jump).
+                HStack(spacing: 16) {
+                    if resolving { ProgressView() }
+                    Text(resolving ? L.t("resolving") : status)
+                        .foregroundColor(.secondary)
+                }
+                .frame(height: 44, alignment: .leading)
                 // Vertical list: long episode titles marquee-scroll
                 // instead of stretching grid cells.
                 LazyVStack(alignment: .leading, spacing: 14) {
                     ForEach(sortedEpisodes) { ep in
                         let pos = store.resumePosition(bgmId: item.id, episodeName: ep.name)
                         Button {
+                            guard !resolving else { return }
                             if pos > 5 {
                                 resumeAsk = ep
                             } else {
@@ -1776,7 +1818,9 @@ struct EpisodeListView: View {
                             .padding(.vertical, 6)
                         }
                         .buttonStyle(.card)
-                        .disabled(resolving)
+                        // Not .disabled while resolving: disabling
+                        // greyed every episode cell for a moment
+                        // (the reported flash). The action guards.
                         .focused($focusedEpisode, equals: ep.id)
                         .contextMenu {
                             Button(L.t("downloadEpisode")) {
@@ -1860,7 +1904,13 @@ struct EpisodeListView: View {
         }
         uploads.enqueue(stream: stream,
                         title: "\(item.title) \(ep.name)",
-                        referer: source.referer)
+                        referer: source.referer,
+                        sourceName: source.rule,
+                        showTitle: item.title,
+                        episodeName: ep.name,
+                        episodeNumber: ep.number,
+                        roadName: source.road,
+                        romajiTitle: item.titleRomaji ?? "")
         status = "\(L.t("downloadQueued"))：\(item.title) \(ep.name)"
     }
 
@@ -1901,7 +1951,10 @@ struct EpisodeListView: View {
                               episodeName: choice.episode.name,
                               episodeTitle: source.title,
                               resumeTime: pendingResume,
-                              japaneseTitle: item.name)
+                              japaneseTitle: item.name,
+                              rule: choice.rule,
+                              road: source.road,
+                              romajiTitle: item.titleRomaji ?? "")
     }
 }
 
@@ -1950,6 +2003,7 @@ struct RecommendView: View {
     @EnvironmentObject var store: AppStore
     @State private var path = NavigationPath()
     @State private var tab = 0
+    @FocusState private var gridFocus: Int?
     var body: some View {
         NavigationStack(path: $path) {
             ScrollView {
@@ -1957,7 +2011,6 @@ struct RecommendView: View {
                     Picker("", selection: $tab) {
                         Text(L.t("thisSeason")).tag(0)
                         Text(L.t("recentUpdates")).tag(1)
-                        Text(L.t("seasonPopular")).tag(2)
                     }
                     .pickerStyle(.segmented)
                     .frame(maxWidth: 1080)
@@ -1972,27 +2025,42 @@ struct RecommendView: View {
                     }
                     if tab == 0 {
                         Text(L.t("thisSeason")).font(.largeTitle.bold())
-                        ItemGrid(items: store.seasonItems)
+                        ItemGrid(items: store.seasonItems, focus: $gridFocus)
                         if store.seasonHasMore {
-                            LoadMoreButton { await store.loadMoreSeason(previous: false) }
+                            LoadMoreButton(action: {
+                                let old = store.seasonItems.count
+                                await store.loadMoreSeason(previous: false)
+                                return store.seasonItems.indices.contains(old)
+                                    ? store.seasonItems[old].id
+                                    : store.seasonItems.last?.id
+                            }, focus: $gridFocus)
                         }
                         Text(L.t("prevSeason")).font(.title2.bold()).padding(.top, 16)
-                        ItemGrid(items: store.prevSeasonItems)
+                        ItemGrid(items: store.prevSeasonItems, focus: $gridFocus)
                         if store.prevSeasonHasMore {
-                            LoadMoreButton { await store.loadMoreSeason(previous: true) }
-                        }
-                    } else if tab == 1 {
-                        Text(L.t("recentUpdates")).font(.largeTitle.bold())
-                        ItemGrid(items: Array(store.recentItems.prefix(store.recentShown)))
-                        if store.recentShown < store.recentItems.count
-                            || store.recentHasMore {
-                            LoadMoreButton { await store.loadMoreRecent() }
+                            LoadMoreButton(action: {
+                                let old = store.prevSeasonItems.count
+                                await store.loadMoreSeason(previous: true)
+                                return store.prevSeasonItems.indices.contains(old)
+                                    ? store.prevSeasonItems[old].id
+                                    : store.prevSeasonItems.last?.id
+                            }, focus: $gridFocus)
                         }
                     } else {
-                        Text(L.t("seasonPopular")).font(.largeTitle.bold())
-                        ItemGrid(items: store.popularItems)
-                        if store.popularHasMore {
-                            LoadMoreButton { await store.loadMorePopular() }
+                        Text(L.t("recentUpdates")).font(.largeTitle.bold())
+                        ItemGrid(items: Array(store.recentItems.prefix(store.recentShown)),
+                                 focus: $gridFocus)
+                        if store.recentShown < store.recentItems.count
+                            || store.recentHasMore {
+                            LoadMoreButton(action: {
+                                let old = min(store.recentShown,
+                                              store.recentItems.count)
+                                await store.loadMoreRecent()
+                                let shown = Array(store.recentItems
+                                    .prefix(store.recentShown))
+                                return shown.indices.contains(old)
+                                    ? shown[old].id : shown.last?.id
+                            }, focus: $gridFocus)
                         }
                     }
                 }
@@ -2004,7 +2072,6 @@ struct RecommendView: View {
         .task {
             await store.loadCalendar()
             await store.loadSeason()
-            await store.loadPopular()
             await store.refreshFavouriteUpdates()
         }
     }
@@ -2047,6 +2114,7 @@ struct SearchView: View {
     @State private var year: Int?
     @State private var country: String?
     @State private var category: String?
+    @FocusState private var gridFocus: Int?
 
     let countries = ["日本", "中国", "欧美", "韩国"]
     let categories = ["科幻", "喜剧", "恋爱", "动作", "奇幻", "日常",
@@ -2104,9 +2172,17 @@ struct SearchView: View {
                     if !store.message.isEmpty {
                         Text(store.message).foregroundColor(.secondary)
                     }
-                    ItemGrid(items: Array(store.results.prefix(store.searchShown)))
+                    ItemGrid(items: Array(store.results.prefix(store.searchShown)),
+                             focus: $gridFocus)
                     if store.searchHasMore {
-                        LoadMoreButton { await store.loadMoreSearch() }
+                        LoadMoreButton(action: {
+                            let old = min(store.searchShown, store.results.count)
+                            await store.loadMoreSearch()
+                            let shown = Array(store.results
+                                .prefix(store.searchShown))
+                            return shown.indices.contains(old)
+                                ? shown[old].id : shown.last?.id
+                        }, focus: $gridFocus)
                     }
                 }
                 .padding(40)

@@ -438,7 +438,13 @@ struct PlayerView: View {
                 onDownloadCurrent: {
                     uploads.enqueue(stream: request.stream,
                                     title: "\(request.showTitle) \(request.episodeName)",
-                                    referer: request.referer)
+                                    referer: request.referer,
+                                    sourceName: request.rule,
+                                    showTitle: request.showTitle,
+                                    episodeName: request.episodeName,
+                                    episodeNumber: request.episode,
+                                    roadName: request.road,
+                                    romajiTitle: request.romajiTitle)
                 },
                 onUpload: { sheet = .downloads },
                 onMenuExit: {

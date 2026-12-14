@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import CoreImage.CIFilterBuiltins
+import AVFoundation
 
 // Download an episode (mp4 directly, m3u8 by fetching segments and
 // concatenating into .ts) and upload it anonymously to storage.to
@@ -34,6 +35,56 @@ struct DownloadTask: Identifiable, Codable {
     var url: String? = nil
     var expiresAt: String? = nil
     var date: Date = Date()
+    // Download metadata (optional so old saved tasks decode).
+    var sourceName: String? = nil
+    var showTitle: String? = nil
+    var episodeName: String? = nil
+    var episodeNumber: Int? = nil
+    var roadName: String? = nil
+    var romajiTitle: String? = nil
+    var fileName: String? = nil
+
+    /// "[Source] Romaji Title - 01 [road]" file naming.
+    var fileBaseName: String {
+        let source = Self.sanitized(sourceName ?? "")
+        var romaji = (romajiTitle ?? "").trimmingCharacters(in: .whitespaces)
+        if romaji.isEmpty {
+            romaji = Self.romanized(showTitle ?? title)
+        }
+        romaji = Self.sanitized(romaji)
+        let ep = episodeNumber.map { String(format: "%02d", $0) }
+            ?? Self.sanitized(episodeName ?? "")
+        let road = Self.sanitized(roadName ?? "")
+        var name = ""
+        if !source.isEmpty { name += "[\(source)] " }
+        name += romaji.isEmpty ? Self.sanitized(title) : romaji
+        if !ep.isEmpty { name += " - \(ep)" }
+        if !road.isEmpty { name += " [\(road)]" }
+        return name
+    }
+    var displayTitle: String {
+        let show = showTitle ?? ""
+        let ep = episodeName ?? ""
+        if !show.isEmpty {
+            return ep.isEmpty ? show : "\(show) \(ep)"
+        }
+        return title
+    }
+    static func sanitized(_ text: String) -> String {
+        text.components(separatedBy: CharacterSet(
+                charactersIn: "/\\:*?\"<>|[]"))
+            .joined(separator: " ")
+            .components(separatedBy: .whitespaces)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+    /// Kana/kanji -> Latin fallback when no romaji title known.
+    static func romanized(_ text: String) -> String {
+        let mutable = NSMutableString(string: text)
+        CFStringTransform(mutable, nil,
+                          "Any-Latin; Latin-ASCII" as CFString, false)
+        return mutable as String
+    }
     var isActive: Bool { state == .queued || state == .downloading || state == .uploading }
     var percent: Int { Int((min(max(progress, 0), 1) * 100).rounded()) }
 }
@@ -122,8 +173,18 @@ final class UploadStore: ObservableObject {
     }
 
     @discardableResult
-    func enqueue(stream: String, title: String, referer: String) -> DownloadTask {
-        let task = DownloadTask(title: title, stream: stream, referer: referer)
+    func enqueue(stream: String, title: String, referer: String,
+                 sourceName: String = "", showTitle: String = "",
+                 episodeName: String = "", episodeNumber: Int = 0,
+                 roadName: String = "", romajiTitle: String = "")
+        -> DownloadTask {
+        var task = DownloadTask(title: title, stream: stream, referer: referer)
+        task.sourceName = sourceName.isEmpty ? nil : sourceName
+        task.showTitle = showTitle.isEmpty ? nil : showTitle
+        task.episodeName = episodeName.isEmpty ? nil : episodeName
+        task.episodeNumber = episodeNumber > 0 ? episodeNumber : nil
+        task.roadName = roadName.isEmpty ? nil : roadName
+        task.romajiTitle = romajiTitle.isEmpty ? nil : romajiTitle
         tasks.insert(task, at: 0)
         status = "\(L.t("downloadQueued"))：\(title)"
         pump()
@@ -204,7 +265,15 @@ final class UploadStore: ObservableObject {
                 t.message = "\(L.t("downloading")) 0%"
             }
             let (file, filename, contentType) = try await Self.download(
-                stream: task.stream, title: task.title, referer: task.referer
+                stream: task.stream, title: task.fileBaseName,
+                referer: task.referer,
+                onConverting: { [weak self] in
+                    Task { @MainActor in
+                        self?.update(id) { t in
+                            t.message = L.t("convertingMp4")
+                        }
+                    }
+                }
             ) { [weak self] fraction in
                 Task { @MainActor in
                     self?.update(id) { t in
@@ -237,6 +306,7 @@ final class UploadStore: ObservableObject {
             update(id) { t in
                 t.state = .done
                 t.progress = 1
+                t.fileName = filename
                 t.url = record.url
                 t.expiresAt = record.expiresAt
                 t.message = L.t("taskDone")
@@ -275,6 +345,7 @@ final class UploadStore: ObservableObject {
     }
 
     static func download(stream: String, title: String, referer: String,
+                         onConverting: @escaping () -> Void = {},
                          progress: @escaping (Double) -> Void) async throws
         -> (URL, String, String) {
         let safeTitle = title.components(separatedBy: CharacterSet(charactersIn: "/\\:*?\"<>|"))
@@ -317,6 +388,15 @@ final class UploadStore: ObservableObject {
                 try handle.write(contentsOf: data)
                 progress(Double(i + 1) / Double(segments.count))
             }
+            try? handle.close()
+            // Remux TS -> MP4 (passthrough, no re-encode) before
+            // upload. MKV muxing is not available on tvOS, so MP4
+            // is the target; if remux fails keep the .ts.
+            onConverting()
+            if let mp4 = await remuxToMP4(out, baseName: safeTitle) {
+                try? FileManager.default.removeItem(at: out)
+                return (mp4, "\(safeTitle).mp4", "video/mp4")
+            }
             return (out, "\(safeTitle).ts", "video/mp2t")
         }
 
@@ -325,7 +405,39 @@ final class UploadStore: ObservableObject {
         let data = try await fetchData(stream, headers: headers, progress: progress)
         try data.write(to: out)
         progress(1)
+        if ext != "mp4" {
+            onConverting()
+            if let mp4 = await remuxToMP4(out, baseName: safeTitle) {
+                try? FileManager.default.removeItem(at: out)
+                return (mp4, "\(safeTitle).mp4", "video/mp4")
+            }
+        }
         return (out, out.lastPathComponent, ext == "mkv" ? "video/x-matroska" : "video/mp4")
+    }
+
+    /// Passthrough remux to MP4 via AVAssetExportSession.
+    /// Returns nil when the codecs/container cannot be muxed
+    /// into MP4 on tvOS (caller keeps the original file).
+    static func remuxToMP4(_ file: URL, baseName: String) async -> URL? {
+        let asset = AVURLAsset(url: file)
+        guard let session = AVAssetExportSession(
+                asset: asset, presetName: AVAssetExportPresetPassthrough),
+              session.supportedFileTypes.contains(.mp4) else { return nil }
+        let out = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(baseName).mp4")
+        try? FileManager.default.removeItem(at: out)
+        session.outputURL = out
+        session.outputFileType = .mp4
+        session.shouldOptimizeForNetworkUse = true
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            session.exportAsynchronously { cont.resume() }
+        }
+        guard session.status == .completed,
+              FileManager.default.fileExists(atPath: out.path) else {
+            try? FileManager.default.removeItem(at: out)
+            return nil
+        }
+        return out
     }
 
     static func absolute(_ href: String, base: String) -> String {
@@ -571,11 +683,19 @@ struct DownloadTasksView: View {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(spacing: 16) {
                                 Image(systemName: icon(task.state))
-                                Text(task.title).font(.headline)
+                                Text(task.displayTitle).font(.headline)
                                     .multilineTextAlignment(.leading)
                                 Spacer()
                                 Text("\(task.percent)%").font(.headline)
                             }
+                            if let source = task.sourceName, !source.isEmpty {
+                                Text("\(L.t("sources"))：\(source)"
+                                     + ((task.roadName?.isEmpty == false)
+                                        ? " · \(task.roadName!)" : ""))
+                                    .font(.subheadline).foregroundColor(.secondary)
+                            }
+                            Text("\(L.t("fileName"))：\(task.fileName ?? task.fileBaseName)")
+                                .font(.subheadline).foregroundColor(.secondary)
                             ProgressView(value: task.progress, total: 1)
                             Text(task.message.isEmpty ? stateLabel(task.state) : task.message)
                                 .font(.subheadline).foregroundColor(.secondary)
@@ -600,8 +720,15 @@ struct DownloadTasksView: View {
                                 uploads.clear(task.id)
                             }
                         }
-                        if task.state == .done, task.url != nil {
-                            Button("QR code") { qrTask = task }
+                        if task.state == .done {
+                            if task.url != nil {
+                                Button("QR code") { qrTask = task }
+                            }
+                            // Manual removal, e.g. a completed task
+                            // past expiry that was not auto-pruned.
+                            Button(L.t("removeTask"), role: .destructive) {
+                                uploads.clear(task.id)
+                            }
                         }
                     }
                 }
@@ -616,7 +743,7 @@ struct DownloadTasksView: View {
         .onAppear { uploads.pruneExpired() }
         .sheet(item: $qrTask) { task in
             VStack(spacing: 24) {
-                Text(task.title).font(.title3.bold())
+                Text(task.displayTitle).font(.title3.bold())
                     .multilineTextAlignment(.center)
                 if let url = task.url {
                     QRCodeView(text: url)
