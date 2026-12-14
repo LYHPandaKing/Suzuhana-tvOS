@@ -336,7 +336,7 @@ final class SubtitleUploadServer: ObservableObject {
         urlString = ""
     }
 
-    static func localIP() -> String? {
+    nonisolated static func localIP() -> String? {
         var address: String?
         var interfaces: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&interfaces) == 0, let first = interfaces else {
@@ -426,7 +426,7 @@ final class SubtitleUploadServer: ObservableObject {
         })
     }
 
-    private static func parseUpload(header: String,
+    nonisolated private static func parseUpload(header: String,
                                     body: Data) -> (String, String)? {
         // multipart/form-data file field
         if let boundaryRange = header.range(of: "boundary=") {
@@ -466,7 +466,7 @@ final class SubtitleUploadServer: ObservableObject {
         return nil
     }
 
-    private static let formPage = """
+    nonisolated private static let formPage = """
     <!doctype html><html lang="zh-Hant"><head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <title>Suzuhana 外掛字幕</title></head>
@@ -482,7 +482,7 @@ final class SubtitleUploadServer: ObservableObject {
     <p><button type="submit" style="font-size:20px;padding:10px 28px">送出</button></p>
     </form></body></html>
     """
-    private static let donePage = """
+    nonisolated private static let donePage = """
     <!doctype html><html lang="zh-Hant"><head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <title>Suzuhana</title></head>
