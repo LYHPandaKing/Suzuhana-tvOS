@@ -23,6 +23,7 @@ final class BangumiSync: ObservableObject {
     @Published var username: String = ""
     @Published var status: String = ""
     @Published var busy = false
+    @Published var conflicts: [BangumiConflict] = []
     private var syncedWatched: Set<String> = []
 
     var isLoggedIn: Bool { Self.token() != nil && !username.isEmpty }
@@ -227,5 +228,209 @@ struct BangumiAccountView: View {
             }
         }
         .navigationTitle(L.t("bangumiAccount"))
+    }
+}
+
+// MARK: - Launch import, conflict resolution, periodic upload
+
+struct BangumiConflict: Identifiable {
+    var id: Int { subjectId }
+    let subjectId: Int
+    let item: BangumiItem
+    let localEpisode: Int
+    let remoteEpisode: Int
+    let localNewer: Bool
+}
+
+extension BangumiSync {
+    /// Fetch watching + completed collections (paged).
+    func fetchCollections() async -> [(item: BangumiItem, epStatus: Int,
+                                        updatedAt: Date?)] {
+        guard isLoggedIn, !username.isEmpty else { return [] }
+        var out: [(BangumiItem, Int, Date?)] = []
+        for type in [3, 2] {
+            var offset = 0
+            while offset < 500 {
+                let (code, obj) = await request(
+                    "GET",
+                    "/users/\(username)/collections?subject_type=2&type=\(type)&limit=50&offset=\(offset)")
+                guard code == 200,
+                      let data = obj["data"] as? [[String: Any]],
+                      !data.isEmpty else { break }
+                for entry in data {
+                    guard let subject = entry["subject"] as? [String: Any],
+                          let sid = (subject["id"] as? NSNumber)?.intValue
+                            ?? (entry["subject_id"] as? NSNumber)?.intValue
+                    else { continue }
+                    var dict = subject
+                    if let date = subject["date"] { dict["air_date"] = date }
+                    var item = BangumiItem(
+                        id: sid,
+                        name: subject["name"] as? String ?? "",
+                        nameCn: subject["name_cn"] as? String,
+                        summary: subject["summary"] as? String)
+                    if let images = subject["images"] as? [String: Any] {
+                        item.images = BangumiItem.Images(
+                            large: images["large"] as? String,
+                            common: images["common"] as? String,
+                            medium: images["medium"] as? String)
+                    }
+                    item.airDate = subject["date"] as? String
+                    if let rating = subject["rating"] as? [String: Any] {
+                        item.ratingScore = (rating["score"] as? NSNumber)?.doubleValue
+                    }
+                    let ep = (entry["ep_status"] as? NSNumber)?.intValue ?? 0
+                    let updated = (entry["updated_at"] as? String)
+                        .flatMap { UploadStore.parseDate($0) }
+                    out.append((item, ep, updated))
+                }
+                if data.count < 50 { break }
+                offset += 50
+            }
+        }
+        return out
+    }
+
+    private var baseline: [String: Int] {
+        get {
+            (UserDefaults.standard.dictionary(forKey: "bangumiBaselineEp")
+                as? [String: Int]) ?? [:]
+        }
+        set { UserDefaults.standard.set(newValue, forKey: "bangumiBaselineEp") }
+    }
+
+    /// On every app launch: import Bangumi records. Where both
+    /// sides hold different progress, queue a blocking conflict
+    /// prompt naming the newer side; the user must choose which
+    /// side overwrites the other. One-sided records import or
+    /// upload automatically.
+    func importOnLaunch(store: AppStore) async {
+        guard isLoggedIn else { return }
+        let remote = await fetchCollections()
+        guard !remote.isEmpty else {
+            // Nothing remote yet: push local records up.
+            await syncAll(favourites: store.favourites, history: store.history)
+            return
+        }
+        var base = baseline
+        for entry in remote {
+            let sid = entry.item.id
+            let localEp = max(store.watchedMax(bgmId: sid),
+                              store.history.filter { $0.item.id == sid }
+                                  .map { Int($0.episodeName.filter { $0.isNumber }) ?? 0 }
+                                  .max() ?? 0)
+            let remoteEp = entry.epStatus
+            if !store.isFavourite(entry.item) && sid > 0 {
+                store.favourites.append(entry.item)
+            }
+            if localEp == remoteEp {
+                if remoteEp > 0 { store.setWatched(bgmId: sid, upTo: remoteEp) }
+                base["\(sid)"] = remoteEp
+            } else if localEp == 0 {
+                store.setWatched(bgmId: sid, upTo: remoteEp)
+                base["\(sid)"] = remoteEp
+            } else if remoteEp == 0 {
+                await syncWatched(subjectId: sid, episodeNumber: localEp)
+                base["\(sid)"] = localEp
+            } else if base["\(sid)"] == localEp {
+                // Only Bangumi changed since last sync: import.
+                store.setWatched(bgmId: sid, upTo: remoteEp)
+                base["\(sid)"] = remoteEp
+            } else if base["\(sid)"] == remoteEp {
+                // Only local changed since last sync: upload.
+                await syncWatched(subjectId: sid, episodeNumber: localEp)
+                base["\(sid)"] = localEp
+            } else {
+                let localDate = store.localRecordUpdated["\(sid)"]
+                    .map { Date(timeIntervalSince1970: $0) }
+                    ?? store.history.filter { $0.item.id == sid }
+                        .map(\.date).max()
+                let localNewer: Bool
+                if let localDate, let remoteDate = entry.updatedAt {
+                    localNewer = localDate > remoteDate
+                } else {
+                    localNewer = localDate != nil
+                }
+                if !conflicts.contains(where: { $0.subjectId == sid }) {
+                    conflicts.append(BangumiConflict(
+                        subjectId: sid, item: entry.item,
+                        localEpisode: localEp, remoteEpisode: remoteEp,
+                        localNewer: localNewer))
+                }
+            }
+        }
+        baseline = base
+        if conflicts.isEmpty { status = L.t("bangumiSyncDone") }
+    }
+
+    func resolveConflict(_ conflict: BangumiConflict,
+                         overwriteLocal: Bool, store: AppStore) async {
+        if overwriteLocal {
+            store.setWatched(bgmId: conflict.subjectId,
+                             upTo: conflict.remoteEpisode)
+            var base = baseline
+            base["\(conflict.subjectId)"] = conflict.remoteEpisode
+            baseline = base
+        } else {
+            await syncWatched(subjectId: conflict.subjectId,
+                              episodeNumber: conflict.localEpisode)
+            var base = baseline
+            base["\(conflict.subjectId)"] = conflict.localEpisode
+            baseline = base
+        }
+        conflicts.removeAll { $0.subjectId == conflict.subjectId }
+        status = L.t("bangumiSyncDone")
+    }
+
+    /// Periodic upload of completed records (every 5 minutes
+    /// while the app is open).
+    func periodicUpload(store: AppStore) async {
+        while !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 300_000_000_000)
+            guard isLoggedIn else { continue }
+            for (sidText, episodes) in store.watchedEpisodes {
+                guard let sid = Int(sidText), let maxEp = episodes.max()
+                else { continue }
+                await syncWatched(subjectId: sid, episodeNumber: maxEp)
+            }
+        }
+    }
+}
+
+/// Blocking conflict prompt: Menu/back does nothing; the user
+/// must pick a side. States which side is newer.
+struct BangumiConflictView: View {
+    @EnvironmentObject var store: AppStore
+    @ObservedObject var bangumi = BangumiSync.shared
+    let conflict: BangumiConflict
+    var body: some View {
+        List {
+            Section {
+                Label(L.t("bangumiConflictTitle"),
+                      systemImage: "exclamationmark.arrow.triangle.2.circlepath")
+                    .font(.title2.bold())
+                Text(conflict.item.title).font(.headline)
+                Text(conflict.localNewer
+                     ? L.t("bangumiLocalNewer") : L.t("bangumiRemoteNewer"))
+                    .font(.headline).foregroundColor(.orange)
+                Text("\(L.t("bangumiLocalProgress"))：\(conflict.localEpisode) \(L.t("episodes"))")
+                Text("\(L.t("bangumiRemoteProgress"))：\(conflict.remoteEpisode) \(L.t("episodes"))")
+            }
+            Section {
+                Button(L.t("bangumiOverwriteLocal")) {
+                    Task {
+                        await bangumi.resolveConflict(
+                            conflict, overwriteLocal: true, store: store)
+                    }
+                }
+                Button(L.t("bangumiOverwriteRemote")) {
+                    Task {
+                        await bangumi.resolveConflict(
+                            conflict, overwriteLocal: false, store: store)
+                    }
+                }
+            }
+        }
+        .onExitCommand { /* must choose; back does nothing */ }
     }
 }

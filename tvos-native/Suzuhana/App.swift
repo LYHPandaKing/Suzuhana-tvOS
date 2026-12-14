@@ -161,6 +161,11 @@ enum Net {
         var req = URLRequest(url: u, timeoutInterval: 8)
         req.setValue(ua, forHTTPHeaderField: "User-Agent")
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        // Signed-in rule sites (e.g. 次元城): send saved cookie.
+        if headers["Cookie"] == nil,
+           let cookie = RuleLogin.cookieHeader(for: url) {
+            req.setValue(cookie, forHTTPHeaderField: "Cookie")
+        }
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
               (resp as? HTTPURLResponse).map({ (200..<400).contains($0.statusCode) }) ?? true
         else { return nil }
@@ -181,6 +186,10 @@ enum Net {
         req.setValue(ua, forHTTPHeaderField: "User-Agent")
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        if headers["Cookie"] == nil,
+           let cookie = RuleLogin.cookieHeader(for: url) {
+            req.setValue(cookie, forHTTPHeaderField: "Cookie")
+        }
         var comps = URLComponents(); comps.queryItems = fields
         req.httpBody = comps.percentEncodedQuery?.data(using: .utf8)
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
@@ -234,6 +243,21 @@ final class AppStore: ObservableObject {
     @Published var seasonItems: [BangumiItem] = []
     @Published var prevSeasonItems: [BangumiItem] = []
     @Published var results: [BangumiItem] = []
+    // Load-more paging: season lists start at 18 (6x3) and grow
+    // by 30 (5 rows x 6); recent/search start at 30/18, +30.
+    @Published var seasonHasMore = false
+    @Published var prevSeasonHasMore = false
+    @Published var recentExtra: [BangumiItem] = []
+    @Published var recentShown = 30
+    @Published var recentHasMore = true
+    @Published var searchShown = 18
+    @Published var searchHasMore = false
+    private var seasonOffset = 0
+    private var prevSeasonOffset = 0
+    private var recentOffset = 0
+    private var searchOffset = 0
+    private var lastFilter: (keyword: String, year: Int?,
+                             country: String?, category: String?)?
     @Published var loading = false
     @Published var message = ""
 
@@ -256,6 +280,36 @@ final class AppStore: ObservableObject {
     }
     @Published var progress: [String: Double] = [:] {
         didSet { save(progress, "progress") }
+    }
+    /// Completed episodes per anime (Bangumi id -> episode
+    /// numbers). Shown on the episode list for every source.
+    @Published var watchedEpisodes: [String: [Int]] = [:] {
+        didSet { save(watchedEpisodes, "watchedEpisodes") }
+    }
+    /// When the local record for an anime last changed (epoch),
+    /// used to tell which side is newer in a Bangumi conflict.
+    @Published var localRecordUpdated: [String: Double] = [:] {
+        didSet { save(localRecordUpdated, "localRecordUpdated") }
+    }
+    func isWatched(bgmId: Int, episodeNumber: Int) -> Bool {
+        watchedEpisodes["\(bgmId)"]?.contains(episodeNumber) ?? false
+    }
+    func watchedMax(bgmId: Int) -> Int {
+        watchedEpisodes["\(bgmId)"]?.max() ?? 0
+    }
+    func markWatched(bgmId: Int, episodeNumber: Int, touch: Bool = true) {
+        guard bgmId > 0, episodeNumber > 0 else { return }
+        var list = watchedEpisodes["\(bgmId)"] ?? []
+        if !list.contains(episodeNumber) {
+            list.append(episodeNumber)
+            watchedEpisodes["\(bgmId)"] = list.sorted()
+        }
+        if touch { localRecordUpdated["\(bgmId)"] = Date().timeIntervalSince1970 }
+    }
+    func setWatched(bgmId: Int, upTo episodeNumber: Int) {
+        guard bgmId > 0 else { return }
+        watchedEpisodes["\(bgmId)"] = episodeNumber > 0
+            ? Array(1...episodeNumber) : []
     }
     @Published var defaultPlayer = "ask" { didSet { saveSetting(defaultPlayer, "defaultPlayer") } }
     @Published var language: AppLanguage = .zhHant {
@@ -300,6 +354,14 @@ final class AppStore: ObservableObject {
         if let v = defaults.array(forKey: "enabledRules") as? [String] {
             enabledRules = Set(v)
         }
+        if let data = defaults.data(forKey: "watchedEpisodes"),
+           let v = try? JSONDecoder().decode([String: [Int]].self, from: data) {
+            watchedEpisodes = v
+        }
+        if let data = defaults.data(forKey: "localRecordUpdated"),
+           let v = try? JSONDecoder().decode([String: Double].self, from: data) {
+            localRecordUpdated = v
+        }
         if let data = defaults.data(forKey: "episodeNewestFirst"),
            let v = try? JSONDecoder().decode([String: Bool].self, from: data) {
             episodeNewestFirst = v
@@ -342,12 +404,17 @@ final class AppStore: ObservableObject {
         }) {
             history[idx].position = progress[key]
         }
-        // Mostly watched: sync the episode to Bangumi (once).
-        if duration > 0 && seconds / duration >= 0.8 {
+        // Leaving within the last 10 seconds counts as having
+        // completed the episode: mark it (shown for every
+        // source) and sync to Bangumi.
+        if duration > 0 && seconds >= duration - 10 {
             let number = Int(episodeName.filter { $0.isNumber }) ?? 0
-            Task {
-                await BangumiSync.shared.syncWatched(
-                    subjectId: bgmId, episodeNumber: number)
+            if number > 0 && !isWatched(bgmId: bgmId, episodeNumber: number) {
+                markWatched(bgmId: bgmId, episodeNumber: number)
+                Task {
+                    await BangumiSync.shared.syncWatched(
+                        subjectId: bgmId, episodeNumber: number)
+                }
             }
         }
     }
@@ -358,6 +425,9 @@ final class AppStore: ObservableObject {
                                     sourceRule: rule, date: Date(),
                                     position: pos > 0 ? pos : nil), at: 0)
         if history.count > 100 { history = Array(history.prefix(100)) }
+        if item.id > 0 {
+            localRecordUpdated["\(item.id)"] = Date().timeIntervalSince1970
+        }
     }
 
     var todayId: Int {
@@ -390,10 +460,36 @@ final class AppStore: ObservableObject {
     /// so order by how many days ago their broadcast weekday was.
     var recentItems: [BangumiItem] {
         var seen = Set<Int>()
-        return (0...6).flatMap { ago -> [BangumiItem] in
+        let calendar = (0...6).flatMap { ago -> [BangumiItem] in
             let dayId = ((todayId - 1 - ago) % 7 + 7) % 7 + 1
             return days.first { $0.id == dayId }?.items ?? []
-        }.filter { seen.insert($0.id).inserted }
+        }
+        return (calendar + recentExtra)
+            .filter { seen.insert($0.id).inserted }
+    }
+    /// Recent updates: Japanese anime only. First 30 shown,
+    /// each Load more reveals 30 more, fetching further pages
+    /// of currently-airing Japanese anime when the calendar
+    /// list runs out.
+    func loadMoreRecent() async {
+        recentShown += 30
+        guard recentShown > recentItems.count, recentHasMore else { return }
+        let from = Self.dateString(daysAgo: 120)
+        let page = await Self.bangumiBrowse(
+            keyword: "", from: from, to: nil, tags: ["日本"],
+            limit: 30, offset: recentOffset)
+        recentOffset += 30
+        let known = Set(recentItems.map(\.id))
+        let fresh = page.filter { !known.contains($0.id) }
+        recentExtra += fresh
+        if page.count < 30 { recentHasMore = false }
+    }
+    static func dateString(daysAgo: Int) -> String {
+        let date = Calendar.current.date(
+            byAdding: .day, value: -daysAgo, to: Date()) ?? Date()
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        return f.string(from: date)
     }
 
     static func seasonRange(offset: Int) -> (String, String) {
@@ -413,28 +509,61 @@ final class AppStore: ObservableObject {
                 String(format: "%04d-%02d-01", endYear, endMonth))
     }
 
+    /// This/last season: every Japanese anime of that Japanese
+    /// anime season (Chinese donghua excluded via the 日本
+    /// meta tag, verified live), first 18 (6x3), then Load
+    /// more adds 30 (5 rows x 6) at a time until exhausted.
     func loadSeason() async {
         guard seasonItems.isEmpty else { return }
         let cur = Self.seasonRange(offset: 0)
         let prev = Self.seasonRange(offset: -1)
-        async let a = Self.bangumiBrowse(keyword: "", from: cur.0, to: cur.1, tags: [])
-        async let b = Self.bangumiBrowse(keyword: "", from: prev.0, to: prev.1, tags: [])
+        async let a = Self.bangumiBrowse(keyword: "", from: cur.0, to: cur.1,
+                                         tags: ["日本"], limit: 18, offset: 0)
+        async let b = Self.bangumiBrowse(keyword: "", from: prev.0, to: prev.1,
+                                         tags: ["日本"], limit: 18, offset: 0)
         seasonItems = await a
+        seasonOffset = seasonItems.count
+        seasonHasMore = seasonItems.count >= 18
         let currentIds = Set(seasonItems.map(\.id))
         prevSeasonItems = await b.filter { !currentIds.contains($0.id) }
+        prevSeasonOffset = 18
+        prevSeasonHasMore = prevSeasonItems.count >= 17
+    }
+    func loadMoreSeason(previous: Bool) async {
+        let range = Self.seasonRange(offset: previous ? -1 : 0)
+        let offset = previous ? prevSeasonOffset : seasonOffset
+        let page = await Self.bangumiBrowse(
+            keyword: "", from: range.0, to: range.1, tags: ["日本"],
+            limit: 30, offset: offset)
+        if previous {
+            prevSeasonOffset += 30
+            let known = Set(prevSeasonItems.map(\.id))
+                .union(seasonItems.map(\.id))
+            prevSeasonItems += page.filter { !known.contains($0.id) }
+            prevSeasonHasMore = page.count >= 30
+        } else {
+            seasonOffset += 30
+            let known = Set(seasonItems.map(\.id))
+            seasonItems += page.filter { !known.contains($0.id) }
+            seasonHasMore = page.count >= 30
+        }
     }
 
     /// Bangumi v0 subject search with air-date range + meta tags
     /// (country / category). Verified live: 2025 + 日本 returns
     /// 451 titles. TMDB was not used: it requires an API key.
     static func bangumiBrowse(keyword: String, from: String?, to: String?,
-                              tags: [String]) async -> [BangumiItem] {
+                              tags: [String], limit: Int = 48,
+                              offset: Int = 0) async -> [BangumiItem] {
         var filter: [String: Any] = ["type": [2]]
-        if let from, let to { filter["air_date"] = [">=" + from, "<" + to] }
+        var dates: [String] = []
+        if let from { dates.append(">=" + from) }
+        if let to { dates.append("<" + to) }
+        if !dates.isEmpty { filter["air_date"] = dates }
         if !tags.isEmpty { filter["meta_tags"] = tags }
         let body: [String: Any] = ["keyword": keyword, "sort": "heat", "filter": filter]
         guard let obj = await Net.postJSON(
-                "https://api.bgm.tv/v0/search/subjects?limit=48", body: body,
+                "https://api.bgm.tv/v0/search/subjects?limit=\(limit)&offset=\(offset)", body: body,
                 headers: ["User-Agent": "Suzuhana/1.0"]) as? [String: Any],
               let list = obj["data"] as? [[String: Any]] else { return [] }
         return list.compactMap { raw in
@@ -458,12 +587,39 @@ final class AppStore: ObservableObject {
         var tags: [String] = []
         if let country { tags.append(country) }
         if let category { tags.append(category) }
+        lastFilter = (keyword, year, country, category)
+        searchShown = 18
+        searchOffset = 18
         results = await Self.bangumiBrowse(
             keyword: TitleVariants.simplified(keyword),
             from: year.map { "\($0)-01-01" },
             to: year.map { "\($0 + 1)-01-01" },
-            tags: tags)
+            tags: tags, limit: 18, offset: 0)
+        searchHasMore = results.count >= 18
         message = results.isEmpty ? L.t("noResult") : ""
+    }
+
+    /// Search Load more: reveal/fetch 30 more each time; the
+    /// button sits after the last row and disappears when
+    /// there is nothing more.
+    func loadMoreSearch() async {
+        searchShown += 30
+        if let filter = lastFilter {
+            var tags: [String] = []
+            if let country = filter.country { tags.append(country) }
+            if let category = filter.category { tags.append(category) }
+            let page = await Self.bangumiBrowse(
+                keyword: TitleVariants.simplified(filter.keyword),
+                from: filter.year.map { "\($0)-01-01" },
+                to: filter.year.map { "\($0 + 1)-01-01" },
+                tags: tags, limit: 30, offset: searchOffset)
+            searchOffset += 30
+            let known = Set(results.map(\.id))
+            results += page.filter { !known.contains($0.id) }
+            searchHasMore = page.count >= 30
+        } else {
+            searchHasMore = results.count > searchShown
+        }
     }
 
     /// Multi-language search: Bangumi (Chinese titles; query tried
@@ -492,7 +648,10 @@ final class AppStore: ObservableObject {
             group.addTask { await Self.kitsuSearch(kw) }
             for await list in group { list.forEach(add) }
         }
+        lastFilter = nil
+        searchShown = 18
         results = merged
+        searchHasMore = results.count > searchShown
         message = results.isEmpty ? "\(L.t("noResult"))「\(kw)」" : ""
     }
 
@@ -989,6 +1148,29 @@ struct CoverCard: View {
     }
 }
 
+/// Full-width Load more row placed after the last grid row;
+/// disappears when there is nothing more to load.
+struct LoadMoreButton: View {
+    let action: () async -> Void
+    @State private var busy = false
+    var body: some View {
+        Button {
+            guard !busy else { return }
+            busy = true
+            Task { await action(); busy = false }
+        } label: {
+            HStack(spacing: 16) {
+                if busy { ProgressView() }
+                Text(L.t("loadMore")).font(.headline)
+                Image(systemName: "chevron.down")
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 10)
+        }
+        .buttonStyle(.card)
+    }
+}
+
 struct ItemGrid: View {
     let items: [BangumiItem]
     var body: some View {
@@ -1425,7 +1607,12 @@ struct EpisodeListView: View {
                                 MarqueeText(text: ep.name, fontSize: 30,
                                             weight: .regular, height: 44)
                                     .frame(maxWidth: .infinity, alignment: .leading)
-                                if pos > 0 {
+                                if store.isWatched(bgmId: item.id,
+                                                   episodeNumber: ep.number) {
+                                    Label(L.t("completed"),
+                                          systemImage: "checkmark.circle.fill")
+                                        .font(.subheadline).foregroundColor(.green)
+                                } else if pos > 0 {
                                     Text("\(L.t("watchedTo")) \(Self.mmss(pos))")
                                         .font(.subheadline).foregroundColor(.secondary)
                                 }
@@ -1626,11 +1813,21 @@ struct RecommendView: View {
                     if tab == 0 {
                         Text(L.t("thisSeason")).font(.largeTitle.bold())
                         ItemGrid(items: store.seasonItems)
+                        if store.seasonHasMore {
+                            LoadMoreButton { await store.loadMoreSeason(previous: false) }
+                        }
                         Text(L.t("prevSeason")).font(.title2.bold()).padding(.top, 16)
                         ItemGrid(items: store.prevSeasonItems)
+                        if store.prevSeasonHasMore {
+                            LoadMoreButton { await store.loadMoreSeason(previous: true) }
+                        }
                     } else {
                         Text(L.t("recentUpdates")).font(.largeTitle.bold())
-                        ItemGrid(items: store.recentItems)
+                        ItemGrid(items: Array(store.recentItems.prefix(store.recentShown)))
+                        if store.recentShown < store.recentItems.count
+                            || store.recentHasMore {
+                            LoadMoreButton { await store.loadMoreRecent() }
+                        }
                     }
                 }
                 .padding(40)
@@ -1739,7 +1936,10 @@ struct SearchView: View {
                     if !store.message.isEmpty {
                         Text(store.message).foregroundColor(.secondary)
                     }
-                    ItemGrid(items: store.results)
+                    ItemGrid(items: Array(store.results.prefix(store.searchShown)))
+                    if store.searchHasMore {
+                        LoadMoreButton { await store.loadMoreSearch() }
+                    }
                 }
                 .padding(40)
             }
@@ -1959,6 +2159,11 @@ struct RulesView: View {
                     Task { await rules.importFromURL(importURL) }
                 }.disabled(rules.busy || importURL.isEmpty)
             }
+            ForEach(rules.all.filter {
+                RuleLogin.loginRules[$0.name] != nil
+            }, id: \.name) { rule in
+                RuleLoginSection(rule: rule)
+            }
             Section {
                 Button(L.t("enableAll")) {
                     store.enabledRules = Set(rules.all.map { $0.name })
@@ -1984,6 +2189,7 @@ struct RulesView: View {
 struct ContentView: View {
     @StateObject private var store = AppStore()
     @StateObject private var uploads = UploadStore()
+    @ObservedObject private var bangumi = BangumiSync.shared
     var body: some View {
         // No exit handler here: Menu must pop one navigation
         // level at a time on every page, and only exit to the
@@ -2004,6 +2210,19 @@ struct ContentView: View {
         .environmentObject(store)
         .environmentObject(uploads)
         .id(store.language.rawValue)
+        .task {
+            // Every launch: import Bangumi records (conflicts
+            // prompt, naming the newer side), then keep
+            // uploading completed records periodically.
+            await BangumiSync.shared.importOnLaunch(store: store)
+            await BangumiSync.shared.periodicUpload(store: store)
+        }
+        .fullScreenCover(item: Binding(
+            get: { bangumi.conflicts.first },
+            set: { _ in })) { conflict in
+            BangumiConflictView(conflict: conflict)
+                .environmentObject(store)
+        }
     }
 }
 

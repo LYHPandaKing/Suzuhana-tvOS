@@ -76,6 +76,41 @@ final class UploadStore: ObservableObject {
             }
         }
         loaded = true
+        pruneExpired()
+    }
+    /// Completed tasks past their expiry date are deleted
+    /// automatically (the storage.to link is dead by then).
+    func pruneExpired() {
+        let now = Date()
+        func expired(_ text: String?) -> Bool {
+            guard let text, !text.isEmpty,
+                  let date = Self.parseDate(text) else { return false }
+            return date < now
+        }
+        let keptTasks = tasks.filter { !($0.state == .done && expired($0.expiresAt)) }
+        if keptTasks.count != tasks.count { tasks = keptTasks }
+        let keptRecords = records.filter { !expired($0.expiresAt) }
+        if keptRecords.count != records.count { records = keptRecords }
+    }
+    static func parseDate(_ text: String) -> Date? {
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = iso.date(from: text) { return d }
+        iso.formatOptions = [.withInternetDateTime]
+        if let d = iso.date(from: text) { return d }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        for format in ["yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd"] {
+            f.dateFormat = format
+            if let d = f.date(from: text) { return d }
+        }
+        return nil
+    }
+    /// Remove a stopped (cancelled/failed) task from the record.
+    func clear(_ id: String) {
+        running[id]?.cancel()
+        running[id] = nil
+        tasks.removeAll { $0.id == id && !$0.isActive }
     }
     private func saveRecords() {
         guard loaded, let data = try? JSONEncoder().encode(records) else { return }
@@ -546,6 +581,9 @@ struct DownloadTasksView: View {
                             Button(L.t("retry")) {
                                 uploads.retry(task.id)
                             }
+                            Button(L.t("clearTask"), role: .destructive) {
+                                uploads.clear(task.id)
+                            }
                         }
                         if task.state == .done, task.url != nil {
                             Button("QR code") { qrTask = task }
@@ -560,6 +598,7 @@ struct DownloadTasksView: View {
             }
         }
         .navigationTitle(L.t("downloadTasks"))
+        .onAppear { uploads.pruneExpired() }
         .sheet(item: $qrTask) { task in
             VStack(spacing: 24) {
                 Text(task.title).font(.title3.bold())
