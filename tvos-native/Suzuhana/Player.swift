@@ -707,7 +707,7 @@ struct PlayerControllerView: UIViewControllerRepresentable {
             aiLabel?.isHidden = !aiEnabled
             // AI experiment: attach/detach audio extraction with
             // the toggle; failures only change the status text.
-            if aiEnabled, aiExtractor == nil, let player {
+            if aiEnabled, aiExtractor == nil {
                 let extractor = AIAudioExtractor()
                 extractor.onStatus = { [weak self] status in
                     self?.aiLabel?.text = status
