@@ -258,6 +258,16 @@ enum L {
         "aiSubtitle": [.zhHant: "AI 即時字幕（實驗）", .zhHans: "AI 即时字幕（实验）", .en: "AI live subtitles (experimental)", .ja: "AI ライブ字幕（実験）"],
         "aiSubtitleEnabled": [.zhHant: "啟用 AI 即時字幕實驗", .zhHans: "启用 AI 即时字幕实验", .en: "Enable AI live subtitle experiment", .ja: "AI ライブ字幕実験を有効化"],
         "aiSubtitleHint": [.zhHant: "實驗功能：嘗試在本機抽取播放音訊並檢查語音辨識可用性。辨識或翻譯不可用時會顯示原因，不影響正常播放。", .zhHans: "实验功能：尝试在本机抽取播放音频并检查语音识别可用性。识别或翻译不可用时会显示原因，不影响正常播放。", .en: "Experimental: extracts playback audio on-device and checks speech recognition availability. Reasons are shown when unavailable; playback is unaffected.", .ja: "実験機能：再生音声を端末で抽出し、音声認識の可用性を確認します。利用できない場合は理由を表示し、再生には影響しません。"],
+        "availableSources": [.zhHant: "可用來源", .zhHans: "可用来源", .en: "Available sources", .ja: "利用可能なソース"],
+        "unavailableSources": [.zhHant: "暫不可用來源", .zhHans: "暂不可用来源", .en: "Currently unavailable sources", .ja: "現在利用できないソース"],
+        "unavailableHint": [.zhHant: "以下來源暫時無法連接，或以目前字眼搜尋不到。長按來源可修改該來源的搜尋字眼。", .zhHans: "以下来源暂时无法连接，或以目前字眼搜索不到。长按来源可修改该来源的搜索字眼。", .en: "These sources could not be reached, or found nothing for the current wording. Long-press a source to change its search wording.", .ja: "以下のソースは接続できないか、現在の表記では見つかりませんでした。長押しで検索表記を変更できます。"],
+        "noResultForSource": [.zhHant: "暫時搜尋不到", .zhHans: "暂时搜索不到", .en: "No result for now", .ja: "現在結果なし"],
+        "editSourceKeyword": [.zhHant: "修改搜尋字眼", .zhHans: "修改搜索字眼", .en: "Edit search wording", .ja: "検索表記を変更"],
+        "editSourceKeywordHint": [.zhHant: "此字眼只用於這個來源搜尋這套動畫，並會儲存下來，重新開啟程式後仍然保留。", .zhHans: "此字眼只用于这个来源搜索这套动画，并会保存下来，重新打开程序后仍然保留。", .en: "This wording is used only for this source and this anime, and is saved across relaunches.", .ja: "この表記はこのソースとこのアニメ専用で、再起動後も保存されます。"],
+        "customKeyword": [.zhHant: "專屬字眼", .zhHans: "专属字眼", .en: "Custom wording", .ja: "専用表記"],
+        "saveAndResearch": [.zhHant: "儲存並重新搜尋此來源", .zhHans: "保存并重新搜索此来源", .en: "Save and search this source again", .ja: "保存してこのソースを再検索"],
+        "clearCustomKeyword": [.zhHant: "清除專屬字眼，回復預設搜尋", .zhHans: "清除专属字眼，恢复默认搜索", .en: "Clear custom wording, back to default search", .ja: "専用表記を消去してデフォルトに戻す"],
+        "aliasTitles": [.zhHant: "其他譯法／字眼（點按即用）", .zhHans: "其他译法／字眼（点按即用）", .en: "Other titles / wordings (select to use)", .ja: "他のタイトル／表記（選択で使用）"],
         "noDanmakuMatch": [.zhHant: "找不到彈幕配對", .zhHans: "找不到弹幕配对", .en: "No danmaku match found", .ja: "弾幕が見つかりません"],
     ]
 }

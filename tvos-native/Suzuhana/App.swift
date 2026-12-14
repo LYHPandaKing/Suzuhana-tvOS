@@ -379,6 +379,27 @@ final class AppStore: ObservableObject {
         episodeNewestFirst["\(bgmId)"] = value
     }
 
+    /// Custom search keyword per anime per source rule
+    /// ("<bgmId>|<rule>" -> keyword). Some sources index a show
+    /// under a different translation; the user can long-press an
+    /// unavailable source and set the wording that source uses.
+    /// Persisted, so it survives relaunch / power-off.
+    @Published var sourceKeywords: [String: String] = [:] {
+        didSet { save(sourceKeywords, "sourceKeywords") }
+    }
+    func sourceKeyword(bgmId: Int, rule: String) -> String? {
+        let v = sourceKeywords["\(bgmId)|\(rule)"]
+        return (v?.isEmpty == false) ? v : nil
+    }
+    func setSourceKeyword(_ keyword: String?, bgmId: Int, rule: String) {
+        let key = "\(bgmId)|\(rule)"
+        if let keyword, !keyword.trimmingCharacters(in: .whitespaces).isEmpty {
+            sourceKeywords[key] = keyword.trimmingCharacters(in: .whitespaces)
+        } else {
+            sourceKeywords[key] = nil
+        }
+    }
+
     private let defaults = UserDefaults.standard
     private var loaded = false
 
@@ -438,6 +459,10 @@ final class AppStore: ObservableObject {
         if let data = defaults.data(forKey: "episodeNewestFirst"),
            let v = try? JSONDecoder().decode([String: Bool].self, from: data) {
             episodeNewestFirst = v
+        }
+        if let data = defaults.data(forKey: "sourceKeywords"),
+           let v = try? JSONDecoder().decode([String: String].self, from: data) {
+            sourceKeywords = v
         }
         loaded = true
     }
@@ -1409,12 +1434,50 @@ struct DetailView: View {
     @State private var status = ""
     @State private var manualKeyword = ""
     @State private var showFullSummary = false
+    /// Rules whose search has finished (with or without results),
+    /// so finished-but-empty rules can be listed as unavailable
+    /// while the rest are still searching.
+    @State private var finishedRules: Set<String> = []
+    @State private var editingRule: String?
 
     var shown: BangumiItem { detail ?? item }
     var groupedRules: [String] {
         var seen: [String] = []
         for src in sources where !seen.contains(src.rule) { seen.append(src.rule) }
         return seen
+    }
+    /// Enabled rules that finished searching with no result —
+    /// unreachable, or the show is indexed under other wording.
+    var unavailableRules: [String] {
+        RuleStore.shared.all.map(\.name).filter {
+            store.enabledRules.contains($0)
+                && finishedRules.contains($0)
+                && !groupedRules.contains($0)
+        }
+    }
+    /// Every known wording of this title (繁／簡／台譯／日文／
+    /// 羅馬拼音／英文／別名), offered as quick picks when
+    /// editing a source's search keyword.
+    var aliasTitles: [String] {
+        var out: [String] = []
+        func add(_ v: String?) {
+            guard let v else { return }
+            let t = v.trimmingCharacters(in: .whitespaces)
+            if t.count >= 2 && !out.contains(t) { out.append(t) }
+        }
+        add(shown.titleZhTw)
+        if let cn = shown.nameCn {
+            add(TitleVariants.traditional(cn))
+            add(TitleVariants.simplified(cn))
+        }
+        add(shown.title)
+        add(shown.name)
+        add(shown.titleJa)
+        add(shown.titleRomaji)
+        add(shown.titleEn)
+        for alt in shown.altTitles { add(alt) }
+        for alt in item.altTitles { add(alt) }
+        return out
     }
 
     var body: some View {
@@ -1471,13 +1534,16 @@ struct DetailView: View {
                 Text(L.t("sources")).font(.title2.bold())
                 if loadingSources {
                     ProgressView(L.t("searchingSources"))
-                } else if sources.isEmpty {
+                }
+                // Available sources first: results appear here as
+                // each rule returns — visible and focusable
+                // directly, same card style as the rest of the app.
+                if !groupedRules.isEmpty {
+                    Text(L.t("availableSources")).font(.title3.bold())
+                } else if !loadingSources && sources.isEmpty {
                     Text(status.isEmpty ? L.t("noSource") : status)
                         .foregroundColor(.secondary)
                 }
-                // Sources appear here as each rule returns — visible
-                // and focusable directly, same card style as the
-                // rest of the app.
                 ForEach(groupedRules, id: \.self) { rule in
                     let group = sources.filter { $0.rule == rule }
                     NavigationLink(value: DetailRoute.roads(rule)) {
@@ -1493,6 +1559,42 @@ struct DetailView: View {
                         }.padding(.vertical, 8)
                     }
                     .buttonStyle(.card)
+                    .contextMenu {
+                        Button(L.t("editSourceKeyword")) { editingRule = rule }
+                    }
+                }
+                // Then unavailable sources (unreachable, or no
+                // result for the current wording). Long-press —
+                // or select — to change that source's keyword.
+                if !unavailableRules.isEmpty {
+                    Text(L.t("unavailableSources")).font(.title3.bold())
+                    Text(L.t("unavailableHint"))
+                        .font(.subheadline).foregroundColor(.secondary)
+                    ForEach(unavailableRules, id: \.self) { rule in
+                        Button {
+                            editingRule = rule
+                        } label: {
+                            HStack(spacing: 24) {
+                                Image(systemName: "play.rectangle.on.rectangle")
+                                    .foregroundColor(.secondary)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(rule).font(.headline)
+                                        .foregroundColor(.secondary)
+                                    Text(store.sourceKeyword(bgmId: item.id, rule: rule)
+                                         .map { "\(L.t("customKeyword"))：\($0)" }
+                                         ?? L.t("noResultForSource"))
+                                        .font(.subheadline).foregroundColor(.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: "pencil")
+                                    .foregroundColor(.secondary)
+                            }.padding(.vertical, 8)
+                        }
+                        .buttonStyle(.card)
+                        .contextMenu {
+                            Button(L.t("editSourceKeyword")) { editingRule = rule }
+                        }
+                    }
                 }
 
                 Divider()
@@ -1535,11 +1637,27 @@ struct DetailView: View {
             }
             .onExitCommand { showFullSummary = false }
         }
+        .sheet(item: Binding(
+            get: { editingRule.map { EditingRule(name: $0) } },
+            set: { editingRule = $0?.name })) { editing in
+            SourceKeywordEditView(
+                item: shown, rule: editing.name, aliases: aliasTitles,
+                current: store.sourceKeyword(bgmId: item.id, rule: editing.name) ?? ""
+            ) { keyword in
+                editingRule = nil
+                Task { await researchRule(editing.name, keyword: keyword) }
+            }
+        }
         .navigationDestination(for: DetailRoute.self) { route in
             switch route {
             case .sources:
                 SourceListView(item: shown, sources: $sources,
-                               loading: $loadingSources)
+                               loading: $loadingSources,
+                               unavailable: unavailableRules,
+                               customKeyword: { rule in
+                                   store.sourceKeyword(bgmId: item.id, rule: rule)
+                               },
+                               onEditKeyword: { rule in editingRule = rule })
             case .roads(let rule):
                 RoadListView(rule: rule, sources: $sources)
             case .episodes(let sourceId):
@@ -1565,7 +1683,8 @@ struct DetailView: View {
                 common: images["common"] as? String,
                 medium: images["medium"] as? String)
         }
-        // 台灣譯名 sometimes in Bangumi infobox aliases.
+        // 台灣譯名 sometimes in Bangumi infobox aliases; keep
+        // every alias as a quick-pick wording for source search.
         if let infobox = obj["infobox"] as? [[String: Any]] {
             for entry in infobox where (entry["key"] as? String)?.contains("别名") == true {
                 if let values = entry["value"] as? [[String: Any]] {
@@ -1573,6 +1692,10 @@ struct DetailView: View {
                         let k = v["k"] as? String ?? ""
                         if k.contains("台") || k.contains("繁") {
                             merged.titleZhTw = v["v"] as? String
+                        }
+                        if let alias = v["v"] as? String,
+                           !merged.altTitles.contains(alias) {
+                            merged.altTitles.append(alias)
                         }
                     }
                 }
@@ -1586,6 +1709,9 @@ struct DetailView: View {
             merged.titleJa = found.titleJa
             if merged.titleZhTw == nil { merged.titleZhTw = found.titleZhTw }
             merged.summaryEn = found.summaryEn
+            for alt in found.altTitles where !merged.altTitles.contains(alt) {
+                merged.altTitles.append(alt)
+            }
         }
         detail = merged
         dateText = (obj["date"] as? String) ?? item.airDate ?? ""
@@ -1597,10 +1723,21 @@ struct DetailView: View {
         }
     }
 
+    /// Cache key includes this anime's custom per-source
+    /// keywords, so changing one never serves stale results.
+    func sourcesCacheKey(keyword: String?) -> String {
+        let custom = store.sourceKeywords
+            .filter { $0.key.hasPrefix("\(item.id)|") }
+            .sorted { $0.key < $1.key }
+            .map { "\($0.key)=\($0.value)" }.joined(separator: ",")
+        return "\(item.id)|\(keyword ?? item.title)|\(store.enabledRules.sorted().joined(separator: ","))|\(custom)"
+    }
+
     func loadSources(keyword: String?) async {
-        let cacheKey = "\(item.id)|\(keyword ?? item.title)|\(store.enabledRules.sorted().joined(separator: ","))"
+        let cacheKey = sourcesCacheKey(keyword: keyword)
         if let cached = SourceCache.shared.get(cacheKey) {
             sources = cached
+            finishedRules = store.enabledRules
             loadingSources = false
             status = cached.isEmpty ? L.t("noSource") : ""
             return
@@ -1608,6 +1745,7 @@ struct DetailView: View {
         loadingSources = true
         status = ""
         sources = []
+        finishedRules = []
         defer { loadingSources = false }
         var variants = keyword.map { [TitleVariants.simplified($0), $0] }
             ?? TitleVariants.make(title: item.title, name: item.name)
@@ -1626,17 +1764,27 @@ struct DetailView: View {
         var seen = Set<String>()
         // Stream results in as each rule finishes; priority rules
         // are first in `rules` and all run in parallel (8s timeout).
-        await withTaskGroup(of: [SourceResult].self) { group in
+        // A rule with a saved custom keyword for this anime is
+        // searched with that wording only.
+        await withTaskGroup(of: (String, [SourceResult]).self) { group in
             for rule in rules {
+                let custom = store.sourceKeyword(bgmId: item.id, rule: rule.name)
+                let ruleVariants = custom.map { kw in
+                    [TitleVariants.simplified(kw), kw]
+                        .reduce(into: [String]()) { acc, v in
+                            if !acc.contains(v) { acc.append(v) }
+                        }
+                } ?? variants
                 group.addTask {
-                    for variant in variants {
+                    for variant in ruleVariants {
                         let results = await RuleEngine.search(rule: rule, keyword: variant)
-                        if !results.isEmpty { return results }
+                        if !results.isEmpty { return (rule.name, results) }
                     }
-                    return []
+                    return (rule.name, [])
                 }
             }
-            for await results in group {
+            for await (ruleName, results) in group {
+                finishedRules.insert(ruleName)
                 let fresh = results.filter { seen.insert($0.id).inserted }
                 if !fresh.isEmpty {
                     sources = (sources + fresh)
@@ -1648,16 +1796,121 @@ struct DetailView: View {
         if sources.isEmpty { status = L.t("noSource") }
     }
 
+    /// Save (or clear, when nil) one source's custom keyword for
+    /// this anime and re-search just that source with it.
+    func researchRule(_ ruleName: String, keyword: String?) async {
+        store.setSourceKeyword(keyword, bgmId: item.id, rule: ruleName)
+        guard let rule = RuleStore.shared.all.first(where: { $0.name == ruleName })
+        else { return }
+        sources.removeAll { $0.rule == ruleName }
+        finishedRules.remove(ruleName)
+        loadingSources = true
+        defer { loadingSources = false }
+        let variants: [String]
+        if let keyword, !keyword.isEmpty {
+            variants = [TitleVariants.simplified(keyword), keyword]
+                .reduce(into: [String]()) { acc, v in
+                    if !acc.contains(v) { acc.append(v) }
+                }
+        } else {
+            variants = Array(TitleVariants.make(title: item.title, name: item.name).prefix(4))
+        }
+        var found: [SourceResult] = []
+        for variant in variants {
+            found = await RuleEngine.search(rule: rule, keyword: variant)
+            if !found.isEmpty { break }
+        }
+        let order = Dictionary(uniqueKeysWithValues:
+            RuleStore.shared.all.enumerated().map { ($0.element.name, $0.offset) })
+        let known = Set(sources.map(\.id))
+        sources = (sources + found.filter { !known.contains($0.id) })
+            .sorted { (order[$0.rule] ?? 999) < (order[$1.rule] ?? 999) }
+        finishedRules.insert(ruleName)
+        status = sources.isEmpty ? L.t("noSource") : ""
+        SourceCache.shared.set(sourcesCacheKey(keyword: nil), sources)
+    }
+
 }
 
 
 // MARK: - Source / road / episode pages (separate pushed pages so
 // focus and scroll position never jump back to the top)
 
+struct EditingRule: Identifiable {
+    let name: String
+    var id: String { name }
+}
+
+/// Change one source's search keyword for this anime: manual
+/// input on top, every known title wording below as quick picks
+/// (each its own row/button). Saving persists per anime+source
+/// and re-searches that source.
+struct SourceKeywordEditView: View {
+    let item: BangumiItem
+    let rule: String
+    let aliases: [String]
+    let current: String
+    let onSave: (String?) -> Void
+    @State private var keyword = ""
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                Text("\(L.t("editSourceKeyword")) · \(rule)")
+                    .font(.largeTitle.bold())
+                Text(item.title).font(.title3).foregroundColor(.secondary)
+                Text(L.t("editSourceKeywordHint"))
+                    .font(.subheadline).foregroundColor(.secondary)
+                TextField(L.t("keywordHint"), text: $keyword)
+                    .frame(maxWidth: 900)
+                Button(L.t("saveAndResearch")) {
+                    onSave(keyword)
+                }
+                .disabled(keyword.trimmingCharacters(in: .whitespaces).isEmpty)
+                if !current.isEmpty {
+                    Button(L.t("clearCustomKeyword"), role: .destructive) {
+                        onSave(nil)
+                    }
+                }
+                if !aliases.isEmpty {
+                    Divider()
+                    Text(L.t("aliasTitles")).font(.title3.bold())
+                    ForEach(aliases, id: \.self) { alias in
+                        Button {
+                            keyword = alias
+                            onSave(alias)
+                        } label: {
+                            HStack(spacing: 20) {
+                                Image(systemName: "text.magnifyingglass")
+                                Text(alias).font(.headline)
+                                Spacer()
+                                if alias == current {
+                                    Image(systemName: "checkmark")
+                                }
+                            }.padding(.vertical, 6)
+                        }
+                        .buttonStyle(.card)
+                    }
+                }
+                Divider()
+                Button(L.t("close")) { dismiss() }
+            }
+            .padding(48)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .onAppear { keyword = current }
+        .onExitCommand { dismiss() }
+    }
+}
+
 struct SourceListView: View {
     let item: BangumiItem
     @Binding var sources: [SourceResult]
     @Binding var loading: Bool
+    var unavailable: [String] = []
+    var customKeyword: (String) -> String? = { _ in nil }
+    var onEditKeyword: (String) -> Void = { _ in }
     @FocusState private var focusedRule: String?
 
     var groupedRules: [String] {
@@ -1672,7 +1925,9 @@ struct SourceListView: View {
                 Text(L.t("sourceList")).font(.largeTitle.bold())
                 Text(item.title).font(.title3).foregroundColor(.secondary)
                 if loading { ProgressView(L.t("searchingSources")) }
-                if !loading && sources.isEmpty {
+                if !groupedRules.isEmpty {
+                    Text(L.t("availableSources")).font(.title3.bold())
+                } else if !loading && sources.isEmpty {
                     Button(L.t("noSource")) {}
                 }
                 ForEach(groupedRules, id: \.self) { rule in
@@ -1691,12 +1946,46 @@ struct SourceListView: View {
                     }
                     .buttonStyle(.card)
                     .focused($focusedRule, equals: rule)
+                    .contextMenu {
+                        Button(L.t("editSourceKeyword")) { onEditKeyword(rule) }
+                    }
+                }
+                if !unavailable.isEmpty {
+                    Text(L.t("unavailableSources")).font(.title3.bold())
+                    Text(L.t("unavailableHint"))
+                        .font(.subheadline).foregroundColor(.secondary)
+                    ForEach(unavailable, id: \.self) { rule in
+                        Button {
+                            onEditKeyword(rule)
+                        } label: {
+                            HStack(spacing: 24) {
+                                Image(systemName: "play.rectangle.on.rectangle")
+                                    .foregroundColor(.secondary)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(rule).font(.headline)
+                                        .foregroundColor(.secondary)
+                                    Text(customKeyword(rule)
+                                         .map { "\(L.t("customKeyword"))：\($0)" }
+                                         ?? L.t("noResultForSource"))
+                                        .font(.subheadline).foregroundColor(.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: "pencil")
+                                    .foregroundColor(.secondary)
+                            }.padding(.vertical, 8)
+                        }
+                        .buttonStyle(.card)
+                        .focused($focusedRule, equals: rule)
+                        .contextMenu {
+                            Button(L.t("editSourceKeyword")) { onEditKeyword(rule) }
+                        }
+                    }
                 }
             }
             .padding(48)
         }
         .onAppear {
-            if focusedRule == nil { focusedRule = groupedRules.first }
+            if focusedRule == nil { focusedRule = groupedRules.first ?? unavailable.first }
         }
         .onChange(of: groupedRules) { rules in
             if focusedRule == nil { focusedRule = rules.first }
