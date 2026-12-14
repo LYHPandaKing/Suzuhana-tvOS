@@ -17,7 +17,7 @@ env:
 jobs:
   flutter-build-tvos:
     name: "Release for tvOS"
-    runs-on: "xcode-27"
+    runs-on: "macos-15"  # xcode-27 runner not acquired 2026-12-14, native tvOS 16 target builds on macos-15
     permissions:
       contents: read
     steps:
