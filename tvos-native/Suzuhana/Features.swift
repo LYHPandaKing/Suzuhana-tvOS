@@ -3,6 +3,7 @@ import UIKit
 import Security
 import Network
 import Darwin
+import Compression
 
 // MARK: - AniSkip (opening / ending skip times)
 //
@@ -122,10 +123,16 @@ enum SubtitleParser {
     }
 
     static func decode(_ data: Data) -> String? {
-        for encoding in [String.Encoding.utf8, .shiftJIS, .isoLatin1] {
-            if let s = String(data: data, encoding: encoding) { return s }
+        // Chinese subtitle packs are often GB18030 / Big5 encoded.
+        let gb = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
+            CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
+        let big5 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
+            CFStringEncoding(CFStringEncodings.big5.rawValue)))
+        for encoding in [String.Encoding.utf8, gb, big5, .shiftJIS, .isoLatin1] {
+            if let s = String(data: data, encoding: encoding),
+               !s.contains("\u{FFFD}") { return s }
         }
-        return nil
+        return String(data: data, encoding: .utf8)
     }
 
     private static func time(_ s: String) -> Double? {
@@ -284,6 +291,245 @@ enum Jimaku {
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
               (resp as? HTTPURLResponse)?.statusCode == 200 else { return nil }
         return SubtitleParser.decode(data)
+    }
+}
+
+
+// MARK: - ASSRT (Chinese subtitles, free token)
+//
+// api.assrt.net/v1: GET /sub/search?token=…&q=… and
+// GET /sub/detail?token=…&id=… . Free accounts are rate-limited
+// (about 5 requests/minute), so searches try the show title
+// first and only fall back to variants when empty, and API
+// error codes are surfaced instead of failing silently.
+// Detail returns a file list; packs are usually zip (extracted
+// locally) and occasionally rar (reported, not extracted).
+
+enum ASSRT {
+    struct Entry: Identifiable {
+        let id: Int
+        let name: String
+        let language: String
+    }
+    struct FileItem: Identifiable {
+        let name: String
+        let url: String
+        var id: String { url + name }
+    }
+
+    private static let service = "com.suzuhana.tv.assrt"
+    private static var lastRequest = Date.distantPast
+
+    static var token: String? {
+        get {
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: service,
+                kSecAttrAccount as String: "token",
+                kSecReturnData as String: true,
+                kSecMatchLimit as String: kSecMatchLimitOne,
+            ]
+            var item: CFTypeRef?
+            guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+                  let data = item as? Data else { return nil }
+            return String(data: data, encoding: .utf8)
+        }
+        set {
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: service,
+                kSecAttrAccount as String: "token",
+            ]
+            SecItemDelete(query as CFDictionary)
+            guard let newValue, !newValue.isEmpty,
+                  let data = newValue.data(using: .utf8) else { return }
+            var attrs = query
+            attrs[kSecValueData as String] = data
+            SecItemAdd(attrs as CFDictionary, nil)
+        }
+    }
+
+    /// One API call with client-side pacing for the free quota.
+    private static func request(_ path: String) async -> ([String: Any]?, String?) {
+        guard let token else { return (nil, L.t("assrtNoToken")) }
+        let wait = 12 - Date().timeIntervalSince(lastRequest)
+        if wait > 0 {
+            try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+        }
+        lastRequest = Date()
+        let sep = path.contains("?") ? "&" : "?"
+        guard let url = URL(string: "https://api.assrt.net/v1\(path)\(sep)token=\(Net.enc(token))")
+        else { return (nil, L.t("assrtNoResult")) }
+        var req = URLRequest(url: url, timeoutInterval: 20)
+        req.setValue(Net.ua, forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await URLSession.shared.data(for: req)
+        else { return (nil, L.t("assrtNoResult")) }
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        if code == 429 { return (nil, "ASSRT: HTTP 429") }
+        guard let obj = (try? JSONSerialization.jsonObject(with: data))
+            as? [String: Any] else {
+            return (nil, "ASSRT: HTTP \(code)")
+        }
+        // status 0 = ok; 20001 invalid token, others quota/limit.
+        if let status = (obj["status"] as? NSNumber)?.intValue, status != 0 {
+            return (nil, "ASSRT: \(status)")
+        }
+        return (obj, nil)
+    }
+
+    private static func subs(_ obj: [String: Any]) -> [[String: Any]] {
+        if let sub = obj["sub"] as? [String: Any],
+           let list = sub["subs"] as? [[String: Any]] { return list }
+        if let list = obj["subs"] as? [[String: Any]] { return list }
+        return []
+    }
+
+    static func search(_ query: String) async -> ([Entry], String?) {
+        let (obj, error) = await request(
+            "/sub/search?q=\(Net.enc(query))&cnt=20")
+        guard let obj else { return ([], error) }
+        let entries = subs(obj).compactMap { raw -> Entry? in
+            guard let id = (raw["id"] as? NSNumber)?.intValue else { return nil }
+            let name = (raw["native_name"] as? String)
+                ?? (raw["videoname"] as? String)
+                ?? (raw["title"] as? String) ?? "\(id)"
+            var language = ""
+            if let lang = raw["lang"] as? [String: Any] {
+                language = (lang["desc"] as? String) ?? ""
+            }
+            return Entry(id: id, name: name, language: language)
+        }
+        return (entries, entries.isEmpty ? L.t("assrtNoResult") : nil)
+    }
+
+    static func files(entryId: Int) async -> ([FileItem], String?) {
+        let (obj, error) = await request("/sub/detail?id=\(entryId)")
+        guard let obj else { return ([], error) }
+        var out: [FileItem] = []
+        for raw in subs(obj) {
+            if let list = raw["filelist"] as? [[String: Any]] {
+                for f in list {
+                    if let name = (f["f"] as? String) ?? (f["filename"] as? String),
+                       let url = f["url"] as? String {
+                        out.append(FileItem(name: name, url: url))
+                    }
+                }
+            }
+            if out.isEmpty, let url = raw["url"] as? String {
+                let name = (raw["filename"] as? String)
+                    ?? (raw["native_name"] as? String) ?? "subtitle.zip"
+                out.append(FileItem(name: name, url: url))
+            }
+        }
+        return (out, out.isEmpty ? L.t("assrtNoResult") : nil)
+    }
+
+    static func download(_ file: FileItem) async -> Data? {
+        guard let url = URL(string: file.url) else { return nil }
+        var req = URLRequest(url: url, timeoutInterval: 60)
+        req.setValue(Net.ua, forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        return data
+    }
+}
+
+// MARK: - Minimal zip reader (stored + deflate)
+//
+// Subtitle packs from ASSRT are zip archives of srt/ass files.
+// No third-party unzip library: parse the central directory and
+// inflate with the system Compression framework (raw DEFLATE).
+
+enum ZipReader {
+    struct Entry {
+        let name: String
+        let data: Data
+    }
+
+    static func isZip(_ data: Data) -> Bool {
+        data.count > 4 && data[0] == 0x50 && data[1] == 0x4B
+    }
+    static func isRar(_ data: Data) -> Bool {
+        data.count > 4 && data[0] == 0x52 && data[1] == 0x61
+            && data[2] == 0x72 && data[3] == 0x21
+    }
+
+    static func entries(_ data: Data) -> [Entry] {
+        let bytes = [UInt8](data)
+        func u16(_ i: Int) -> Int {
+            i + 1 < bytes.count ? Int(bytes[i]) | Int(bytes[i + 1]) << 8 : 0
+        }
+        func u32(_ i: Int) -> Int {
+            i + 3 < bytes.count
+                ? Int(bytes[i]) | Int(bytes[i + 1]) << 8
+                    | Int(bytes[i + 2]) << 16 | Int(bytes[i + 3]) << 24 : 0
+        }
+        // Find End Of Central Directory (signature PK\x05\x06).
+        var eocd = -1
+        var i = max(0, bytes.count - 22 - 65536)
+        while i + 22 <= bytes.count {
+            if bytes[i] == 0x50 && bytes[i + 1] == 0x4B
+                && bytes[i + 2] == 0x05 && bytes[i + 3] == 0x06 {
+                eocd = i
+            }
+            i += 1
+        }
+        guard eocd >= 0 else { return [] }
+        let count = u16(eocd + 10)
+        var offset = u32(eocd + 16)
+        var out: [Entry] = []
+        for _ in 0..<count {
+            guard offset + 46 <= bytes.count,
+                  bytes[offset] == 0x50, bytes[offset + 1] == 0x4B,
+                  bytes[offset + 2] == 0x01, bytes[offset + 3] == 0x02
+            else { break }
+            let method = u16(offset + 10)
+            let compressedSize = u32(offset + 20)
+            let uncompressedSize = u32(offset + 24)
+            let nameLength = u16(offset + 28)
+            let extraLength = u16(offset + 30)
+            let commentLength = u16(offset + 32)
+            let localOffset = u32(offset + 42)
+            let nameStart = offset + 46
+            let nameData = Data(bytes[nameStart..<min(bytes.count, nameStart + nameLength)])
+            let name = SubtitleParser.decode(nameData) ?? ""
+            offset = nameStart + nameLength + extraLength + commentLength
+            // Local header: skip to the compressed payload.
+            guard localOffset + 30 <= bytes.count,
+                  bytes[localOffset] == 0x50, bytes[localOffset + 1] == 0x4B
+            else { continue }
+            let localName = u16(localOffset + 26)
+            let localExtra = u16(localOffset + 28)
+            let payloadStart = localOffset + 30 + localName + localExtra
+            let payloadEnd = min(bytes.count, payloadStart + compressedSize)
+            guard payloadStart < payloadEnd else { continue }
+            let payload = Data(bytes[payloadStart..<payloadEnd])
+            let content: Data?
+            if method == 0 {
+                content = payload
+            } else if method == 8, uncompressedSize > 0,
+                      uncompressedSize < 20_000_000 {
+                var buffer = Data(count: uncompressedSize)
+                let written = buffer.withUnsafeMutableBytes { dst -> Int in
+                    guard let dstBase = dst.baseAddress else { return 0 }
+                    return payload.withUnsafeBytes { src -> Int in
+                        guard let srcBase = src.baseAddress else { return 0 }
+                        return compression_decode_buffer(
+                            dstBase.assumingMemoryBound(to: UInt8.self),
+                            uncompressedSize,
+                            srcBase.assumingMemoryBound(to: UInt8.self),
+                            payload.count, nil, COMPRESSION_ZLIB)
+                    }
+                }
+                content = written == uncompressedSize ? buffer : nil
+            } else {
+                content = nil
+            }
+            if let content, !name.hasSuffix("/") {
+                out.append(Entry(name: name, data: content))
+            }
+        }
+        return out
     }
 }
 
@@ -491,33 +737,51 @@ final class SubtitleUploadServer: ObservableObject {
     """
 }
 
-// MARK: - Player subtitle sheet (QR upload + Jimaku)
+// MARK: - Player subtitle sheet (dual tracks + ASSRT + Jimaku + QR)
 //
 // Opened from the UIKit transport-bar button, same architecture
-// as the danmaku settings / download task sheets.
+// as the danmaku settings / download task sheets. Primary track
+// is Chinese (ASSRT / upload), secondary is Japanese (Jimaku /
+// upload); each has its own switch, size and time offset, and
+// both follow the shared Simplified/Traditional conversion.
+
+enum SubtitleTrack {
+    case primary, secondary
+}
 
 struct PlayerSubtitleView: View {
     let showTitle: String
     let japaneseTitle: String
     let episode: Int
-    let loadedCount: Int
-    let onLoad: ([SubtitleCue], String) -> Void
+    let primaryCount: Int
+    let secondaryCount: Int
+    let aiStatus: String
+    let onLoad: (SubtitleTrack, [SubtitleCue], String) -> Void
     @EnvironmentObject var store: AppStore
     @Environment(\.dismiss) var dismiss
     @StateObject private var server = SubtitleUploadServer()
     @State private var status = ""
+    @State private var uploadToSecondary = false
     @State private var entries: [Jimaku.Entry] = []
     @State private var files: [Jimaku.FileItem] = []
+    @State private var assrtEntries: [ASSRT.Entry] = []
+    @State private var assrtFiles: [ASSRT.FileItem] = []
+    @State private var packFiles: [(name: String, cues: [SubtitleCue])] = []
     @State private var busy = false
+
+    private var conversionBinding: Binding<DanmakuTextConversion> {
+        Binding(get: { store.resolvedSubtitleConversion },
+                set: { store.subtitleConversion = $0 })
+    }
 
     var body: some View {
         List {
-            Section(L.t("externalSubtitle")) {
-                if loadedCount > 0 {
-                    Text("\(L.t("subtitleLoaded"))：\(loadedCount) \(L.t("countUnit"))")
+            Section(L.t("subtitlePrimary")) {
+                if primaryCount > 0 {
+                    Text("\(L.t("subtitleLoaded"))：\(primaryCount) \(L.t("countUnit"))")
                         .font(.headline)
                 }
-                Toggle(L.t("subtitleEnabled"), isOn: Binding(
+                Toggle(L.t("subtitleShowPrimary"), isOn: Binding(
                     get: { store.subtitleEnabled },
                     set: { store.subtitleEnabled = $0 }))
                 LabeledContent(L.t("danmakuSize")) {
@@ -531,18 +795,100 @@ struct PlayerSubtitleView: View {
                     store.subtitleFontSize = min(72, store.subtitleFontSize + 4)
                 }
                 .disabled(store.subtitleFontSize >= 72)
-            }
-            Section(L.t("subtitleUploadQR")) {
-                Text(L.t("subtitleUploadHint"))
-                    .foregroundColor(.secondary)
-                if !server.urlString.isEmpty {
-                    QRCodeView(text: server.urlString)
-                    Text(server.urlString).foregroundColor(.secondary)
-                } else if server.status.isEmpty {
-                    ProgressView()
+                LabeledContent(L.t("subtitleOffset")) {
+                    Text(String(format: "%+.1fs", store.subtitleOffset))
                 }
-                if !server.status.isEmpty {
-                    Text(server.status).foregroundColor(.secondary)
+                Button(L.t("subtitleOffsetEarlier")) {
+                    store.subtitleOffset = max(-30, store.subtitleOffset - 0.5)
+                }
+                Button(L.t("subtitleOffsetLater")) {
+                    store.subtitleOffset = min(30, store.subtitleOffset + 0.5)
+                }
+                Button(L.t("subtitleOffsetReset")) { store.subtitleOffset = 0 }
+            }
+            Section(L.t("subtitleSecondary")) {
+                if secondaryCount > 0 {
+                    Text("\(L.t("subtitleLoaded"))：\(secondaryCount) \(L.t("countUnit"))")
+                        .font(.headline)
+                }
+                Toggle(L.t("subtitleShowSecondary"), isOn: Binding(
+                    get: { store.secondarySubtitleEnabled },
+                    set: { store.secondarySubtitleEnabled = $0 }))
+                LabeledContent(L.t("danmakuSize")) {
+                    Text("\(Int(store.secondarySubtitleFontSize))")
+                }
+                Button("\(L.t("danmakuSize")) \(L.t("decrease"))") {
+                    store.secondarySubtitleFontSize =
+                        max(20, store.secondarySubtitleFontSize - 4)
+                }
+                .disabled(store.secondarySubtitleFontSize <= 20)
+                Button("\(L.t("danmakuSize")) \(L.t("increase"))") {
+                    store.secondarySubtitleFontSize =
+                        min(64, store.secondarySubtitleFontSize + 4)
+                }
+                .disabled(store.secondarySubtitleFontSize >= 64)
+                LabeledContent(L.t("subtitleOffset")) {
+                    Text(String(format: "%+.1fs", store.secondarySubtitleOffset))
+                }
+                Button(L.t("subtitleOffsetEarlier")) {
+                    store.secondarySubtitleOffset =
+                        max(-30, store.secondarySubtitleOffset - 0.5)
+                }
+                Button(L.t("subtitleOffsetLater")) {
+                    store.secondarySubtitleOffset =
+                        min(30, store.secondarySubtitleOffset + 0.5)
+                }
+                Button(L.t("subtitleOffsetReset")) {
+                    store.secondarySubtitleOffset = 0
+                }
+            }
+            Section(L.t("subtitleConversion")) {
+                Picker(L.t("subtitleConversion"), selection: conversionBinding) {
+                    Text(L.t("conversionNone")).tag(DanmakuTextConversion.none)
+                    Text(L.t("conversionToTraditional"))
+                        .tag(DanmakuTextConversion.toTraditional)
+                    Text(L.t("conversionToSimplified"))
+                        .tag(DanmakuTextConversion.toSimplified)
+                }
+                .pickerStyle(.segmented)
+            }
+            Section("ASSRT") {
+                if ASSRT.token == nil {
+                    Text(L.t("assrtNoToken")).foregroundColor(.secondary)
+                } else {
+                    Button(L.t("assrtSearch")) {
+                        Task { await searchASSRT() }
+                    }
+                    .disabled(busy)
+                    if busy { ProgressView() }
+                    ForEach(assrtEntries) { entry in
+                        Button(entry.language.isEmpty
+                               ? entry.name : "\(entry.name)（\(entry.language)）") {
+                            Task { await loadASSRTFiles(entry) }
+                        }
+                        .buttonStyle(.card)
+                        .disabled(busy)
+                    }
+                    if !assrtFiles.isEmpty {
+                        Text(L.t("assrtPickFile")).foregroundColor(.secondary)
+                    }
+                    ForEach(assrtFiles) { file in
+                        Button(file.name) {
+                            Task { await downloadASSRT(file) }
+                        }
+                        .buttonStyle(.card)
+                        .disabled(busy)
+                    }
+                    if !packFiles.isEmpty {
+                        Text(L.t("assrtPickFile")).foregroundColor(.secondary)
+                    }
+                    ForEach(Array(packFiles.enumerated()), id: \.offset) { _, pack in
+                        Button(pack.name) {
+                            load(.primary, pack.cues, pack.name)
+                        }
+                        .buttonStyle(.card)
+                        .disabled(busy)
+                    }
                 }
             }
             Section("Jimaku") {
@@ -569,9 +915,39 @@ struct PlayerSubtitleView: View {
                         .disabled(busy)
                     }
                 }
-                if !status.isEmpty {
-                    Text(status).foregroundColor(.secondary)
+            }
+            Section(L.t("subtitleUploadQR")) {
+                Picker(L.t("subtitleUploadTarget"),
+                       selection: $uploadToSecondary) {
+                    Text(L.t("subtitlePrimary")).tag(false)
+                    Text(L.t("subtitleSecondary")).tag(true)
                 }
+                .pickerStyle(.segmented)
+                Text(L.t("subtitleUploadHint"))
+                    .foregroundColor(.secondary)
+                if !server.urlString.isEmpty {
+                    QRCodeView(text: server.urlString)
+                    Text(server.urlString).foregroundColor(.secondary)
+                } else if server.status.isEmpty {
+                    ProgressView()
+                }
+                if !server.status.isEmpty {
+                    Text(server.status).foregroundColor(.secondary)
+                }
+            }
+            Section(L.t("aiSubtitle")) {
+                Toggle(L.t("aiSubtitleEnabled"), isOn: Binding(
+                    get: { store.aiSubtitleEnabled },
+                    set: { store.aiSubtitleEnabled = $0 }))
+                Text(L.t("aiSubtitleHint")).foregroundColor(.secondary)
+                if store.aiSubtitleEnabled {
+                    Text(aiStatus.isEmpty
+                         ? AISubtitles.availabilityReport() : aiStatus)
+                        .foregroundColor(.secondary)
+                }
+            }
+            if !status.isEmpty {
+                Section { Text(status).foregroundColor(.secondary) }
             }
             Section {
                 Button(L.t("close")) { dismiss() }
@@ -584,13 +960,113 @@ struct PlayerSubtitleView: View {
                 if cues.isEmpty {
                     status = L.t("subtitleParseFail")
                 } else {
-                    onLoad(cues, name)
-                    status = "\(L.t("subtitleLoaded"))：\(name)（\(cues.count) \(L.t("countUnit"))）"
+                    load(uploadToSecondary ? .secondary : .primary, cues, name)
                 }
             }
             server.start()
         }
         .onDisappear { server.stop() }
+    }
+
+    private func load(_ track: SubtitleTrack, _ cues: [SubtitleCue],
+                      _ name: String) {
+        onLoad(track, cues, name)
+        status = "\(L.t("subtitleLoaded"))：\(name)（\(cues.count) \(L.t("countUnit"))）"
+    }
+
+    // ASSRT: Chinese primary track. Title variants are tried in
+    // order (show title, simplified, Japanese) but pacing inside
+    // ASSRT.request keeps the free quota; episode number is used
+    // to rank pack files, the user still picks the exact file.
+    private func searchASSRT() async {
+        busy = true
+        defer { busy = false }
+        assrtFiles = []
+        packFiles = []
+        var (found, error) = await ASSRT.search(showTitle)
+        if found.isEmpty {
+            let simplified = TitleVariants.simplified(showTitle)
+            if simplified != showTitle {
+                (found, error) = await ASSRT.search(simplified)
+            }
+        }
+        if found.isEmpty && !japaneseTitle.isEmpty {
+            (found, error) = await ASSRT.search(japaneseTitle)
+        }
+        assrtEntries = found
+        status = found.isEmpty ? (error ?? L.t("assrtNoResult")) : ""
+    }
+
+    private func loadASSRTFiles(_ entry: ASSRT.Entry) async {
+        busy = true
+        defer { busy = false }
+        packFiles = []
+        let (found, error) = await ASSRT.files(entryId: entry.id)
+        assrtFiles = found
+        status = found.isEmpty ? (error ?? L.t("assrtNoResult")) : ""
+    }
+
+    private func downloadASSRT(_ file: ASSRT.FileItem) async {
+        busy = true
+        defer { busy = false }
+        guard let data = await ASSRT.download(file) else {
+            status = L.t("subtitleParseFail")
+            return
+        }
+        if ZipReader.isRar(data) {
+            status = L.t("assrtRarUnsupported")
+            return
+        }
+        if ZipReader.isZip(data) {
+            let subtitles = ZipReader.entries(data).filter {
+                let lower = $0.name.lowercased()
+                return lower.hasSuffix(".srt") || lower.hasSuffix(".ass")
+                    || lower.hasSuffix(".vtt") || lower.hasSuffix(".ssa")
+            }
+            let parsed: [(name: String, cues: [SubtitleCue])] =
+                subtitles.compactMap { entry in
+                    guard let text = SubtitleParser.decode(entry.data)
+                    else { return nil }
+                    let cues = SubtitleParser.parse(text)
+                    return cues.isEmpty ? nil : (entry.name, cues)
+                }
+            // Files naming this episode first.
+            packFiles = parsed.sorted {
+                episodeScore($0.name) > episodeScore($1.name)
+            }
+            if packFiles.count == 1, let only = packFiles.first {
+                load(.primary, only.cues, only.name)
+                packFiles = []
+            } else if packFiles.isEmpty {
+                status = L.t("subtitleParseFail")
+            } else {
+                status = L.t("assrtPickFile")
+            }
+            return
+        }
+        guard let text = SubtitleParser.decode(data) else {
+            status = L.t("subtitleParseFail")
+            return
+        }
+        let cues = SubtitleParser.parse(text)
+        if cues.isEmpty {
+            status = L.t("subtitleParseFail")
+        } else {
+            load(.primary, cues, file.name)
+        }
+    }
+
+    private func episodeScore(_ name: String) -> Int {
+        guard episode > 0 else { return 0 }
+        let padded = String(format: "%02d", episode)
+        var score = 0
+        if name.contains(padded) { score += 2 }
+        if name.contains("\(episode)") { score += 1 }
+        if name.contains("第\(episode)") || name.contains("\(episode)話")
+            || name.contains("\(episode)话") || name.contains("\(episode)集") {
+            score += 3
+        }
+        return score
     }
 
     private func searchJimaku() async {
@@ -623,18 +1099,24 @@ struct PlayerSubtitleView: View {
         if cues.isEmpty {
             status = L.t("subtitleParseFail")
         } else {
-            onLoad(cues, file.name)
-            status = "\(L.t("subtitleLoaded"))：\(file.name)（\(cues.count) \(L.t("countUnit"))）"
+            load(.secondary, cues, file.name)
         }
     }
 }
 
-// MARK: - Playback settings page (skip / speed / aspect / Jimaku key)
+// MARK: - Playback settings page (skip / speed / aspect / subtitles)
 
 struct PlaybackSettingsView: View {
     @EnvironmentObject var store: AppStore
     @State private var jimakuKeyInput = ""
     @State private var jimakuStatus = ""
+    @State private var assrtTokenInput = ""
+    @State private var assrtStatus = ""
+
+    private var conversionBinding: Binding<DanmakuTextConversion> {
+        Binding(get: { store.resolvedSubtitleConversion },
+                set: { store.subtitleConversion = $0 })
+    }
 
     var body: some View {
         List {
@@ -666,8 +1148,8 @@ struct PlaybackSettingsView: View {
                 }
                 .pickerStyle(.segmented)
             }
-            Section(L.t("externalSubtitle")) {
-                Toggle(L.t("subtitleEnabled"), isOn: Binding(
+            Section(L.t("subtitlePrimary")) {
+                Toggle(L.t("subtitleShowPrimary"), isOn: Binding(
                     get: { store.subtitleEnabled },
                     set: { store.subtitleEnabled = $0 }))
                 LabeledContent(L.t("danmakuSize")) {
@@ -681,6 +1163,81 @@ struct PlaybackSettingsView: View {
                     store.subtitleFontSize = min(72, store.subtitleFontSize + 4)
                 }
                 .disabled(store.subtitleFontSize >= 72)
+                LabeledContent(L.t("subtitleOffset")) {
+                    Text(String(format: "%+.1fs", store.subtitleOffset))
+                }
+                Button(L.t("subtitleOffsetEarlier")) {
+                    store.subtitleOffset = max(-30, store.subtitleOffset - 0.5)
+                }
+                Button(L.t("subtitleOffsetLater")) {
+                    store.subtitleOffset = min(30, store.subtitleOffset + 0.5)
+                }
+                Button(L.t("subtitleOffsetReset")) { store.subtitleOffset = 0 }
+            }
+            Section(L.t("subtitleSecondary")) {
+                Toggle(L.t("subtitleShowSecondary"), isOn: Binding(
+                    get: { store.secondarySubtitleEnabled },
+                    set: { store.secondarySubtitleEnabled = $0 }))
+                LabeledContent(L.t("danmakuSize")) {
+                    Text("\(Int(store.secondarySubtitleFontSize))")
+                }
+                Button("\(L.t("danmakuSize")) \(L.t("decrease"))") {
+                    store.secondarySubtitleFontSize =
+                        max(20, store.secondarySubtitleFontSize - 4)
+                }
+                .disabled(store.secondarySubtitleFontSize <= 20)
+                Button("\(L.t("danmakuSize")) \(L.t("increase"))") {
+                    store.secondarySubtitleFontSize =
+                        min(64, store.secondarySubtitleFontSize + 4)
+                }
+                .disabled(store.secondarySubtitleFontSize >= 64)
+                LabeledContent(L.t("subtitleOffset")) {
+                    Text(String(format: "%+.1fs", store.secondarySubtitleOffset))
+                }
+                Button(L.t("subtitleOffsetEarlier")) {
+                    store.secondarySubtitleOffset =
+                        max(-30, store.secondarySubtitleOffset - 0.5)
+                }
+                Button(L.t("subtitleOffsetLater")) {
+                    store.secondarySubtitleOffset =
+                        min(30, store.secondarySubtitleOffset + 0.5)
+                }
+                Button(L.t("subtitleOffsetReset")) {
+                    store.secondarySubtitleOffset = 0
+                }
+            }
+            Section(L.t("subtitleConversion")) {
+                Picker(L.t("subtitleConversion"), selection: conversionBinding) {
+                    Text(L.t("conversionNone")).tag(DanmakuTextConversion.none)
+                    Text(L.t("conversionToTraditional"))
+                        .tag(DanmakuTextConversion.toTraditional)
+                    Text(L.t("conversionToSimplified"))
+                        .tag(DanmakuTextConversion.toSimplified)
+                }
+                .pickerStyle(.segmented)
+            }
+            Section("ASSRT") {
+                Text(L.t("assrtHint")).foregroundColor(.secondary)
+                if ASSRT.token != nil {
+                    Text(L.t("ruleLoggedIn")).foregroundColor(.secondary)
+                    Button(L.t("delete"), role: .destructive) {
+                        ASSRT.token = nil
+                        assrtStatus = ""
+                    }
+                }
+                SecureField("Token", text: $assrtTokenInput)
+                Button(L.t("save")) {
+                    let value = assrtTokenInput.trimmingCharacters(in: .whitespaces)
+                    if !value.isEmpty {
+                        ASSRT.token = value
+                        assrtTokenInput = ""
+                        assrtStatus = L.t("save")
+                    }
+                }
+                .disabled(assrtTokenInput.trimmingCharacters(in: .whitespaces).isEmpty)
+                if !assrtStatus.isEmpty {
+                    Text(assrtStatus).foregroundColor(.secondary)
+                }
             }
             Section("Jimaku") {
                 Text(L.t("jimakuHint")).foregroundColor(.secondary)
@@ -703,6 +1260,16 @@ struct PlaybackSettingsView: View {
                 .disabled(jimakuKeyInput.trimmingCharacters(in: .whitespaces).isEmpty)
                 if !jimakuStatus.isEmpty {
                     Text(jimakuStatus).foregroundColor(.secondary)
+                }
+            }
+            Section(L.t("aiSubtitle")) {
+                Toggle(L.t("aiSubtitleEnabled"), isOn: Binding(
+                    get: { store.aiSubtitleEnabled },
+                    set: { store.aiSubtitleEnabled = $0 }))
+                Text(L.t("aiSubtitleHint")).foregroundColor(.secondary)
+                if store.aiSubtitleEnabled {
+                    Text(AISubtitles.availabilityReport())
+                        .foregroundColor(.secondary)
                 }
             }
         }

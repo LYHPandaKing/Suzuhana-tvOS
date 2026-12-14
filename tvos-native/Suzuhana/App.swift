@@ -333,6 +333,33 @@ final class AppStore: ObservableObject {
     @Published var subtitleFontSize: Double = 40 {
         didSet { saveSetting(subtitleFontSize, "subtitleFontSize") }
     }
+    // Dual subtitle tracks: primary (Chinese) + secondary
+    // (Japanese), each with its own switch / size / time offset.
+    @Published var secondarySubtitleEnabled = true {
+        didSet { saveSetting(secondarySubtitleEnabled, "secondarySubtitleEnabled") }
+    }
+    @Published var secondarySubtitleFontSize: Double = 32 {
+        didSet { saveSetting(secondarySubtitleFontSize, "secondarySubtitleFontSize") }
+    }
+    @Published var subtitleOffset: Double = 0 {
+        didSet { saveSetting(subtitleOffset, "subtitleOffset") }
+    }
+    @Published var secondarySubtitleOffset: Double = 0 {
+        didSet { saveSetting(secondarySubtitleOffset, "secondarySubtitleOffset") }
+    }
+    /// Subtitle Simplified/Traditional conversion, same options as
+    /// danmaku; nil = not chosen yet, follows the app language.
+    @Published var subtitleConversion: DanmakuTextConversion? = nil {
+        didSet { saveSetting(subtitleConversion?.rawValue ?? "", "subtitleConversion") }
+    }
+    var resolvedSubtitleConversion: DanmakuTextConversion {
+        subtitleConversion ?? DanmakuTextConversion.defaultFor(language)
+    }
+    /// Experimental on-device AI live subtitles (audio extraction
+    /// + recognition availability check). Off by default.
+    @Published var aiSubtitleEnabled = false {
+        didSet { saveSetting(aiSubtitleEnabled, "aiSubtitleEnabled") }
+    }
     @Published var language: AppLanguage = .zhHant {
         didSet { L.lang = language; saveSetting(language.rawValue, "language") }
     }
@@ -382,6 +409,18 @@ final class AppStore: ObservableObject {
         if defaults.object(forKey: "subtitleFontSize") != nil {
             subtitleFontSize = defaults.double(forKey: "subtitleFontSize")
         }
+        if defaults.object(forKey: "secondarySubtitleEnabled") != nil {
+            secondarySubtitleEnabled = defaults.bool(forKey: "secondarySubtitleEnabled")
+        }
+        if defaults.object(forKey: "secondarySubtitleFontSize") != nil {
+            secondarySubtitleFontSize = defaults.double(forKey: "secondarySubtitleFontSize")
+        }
+        subtitleOffset = defaults.double(forKey: "subtitleOffset")
+        secondarySubtitleOffset = defaults.double(forKey: "secondarySubtitleOffset")
+        if let v = defaults.string(forKey: "subtitleConversion"), !v.isEmpty {
+            subtitleConversion = DanmakuTextConversion(rawValue: v)
+        }
+        aiSubtitleEnabled = defaults.bool(forKey: "aiSubtitleEnabled")
         if let v = defaults.string(forKey: "language"),
            let lang = AppLanguage(rawValue: v) { language = lang }
         L.lang = language

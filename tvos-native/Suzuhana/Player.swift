@@ -391,6 +391,20 @@ struct PlayerView: View {
     @State private var skipIntervals: [SkipInterval] = []
     @State private var subtitleCues: [SubtitleCue] = []
     @State private var subtitleName = ""
+    @State private var secondaryCues: [SubtitleCue] = []
+    @State private var secondaryName = ""
+    @State private var aiStatus = ""
+
+    /// Conversion is applied from the original cues, so changing
+    /// the setting re-converts both tracks immediately.
+    private func converted(_ cues: [SubtitleCue]) -> [SubtitleCue] {
+        let conversion = store.resolvedSubtitleConversion
+        guard conversion != .none else { return cues }
+        return cues.map {
+            SubtitleCue(start: $0.start, end: $0.end,
+                        text: conversion.convert($0.text))
+        }
+    }
 
     enum PlayerSheet: Int, Identifiable {
         case info, danmaku, downloads, subtitle
@@ -404,9 +418,16 @@ struct PlayerView: View {
                 danmaku: danmaku,
                 settings: store.resolvedDanmakuSettings,
                 skipIntervals: store.skipEnabled ? skipIntervals : [],
-                subtitleCues: subtitleCues,
+                subtitleCues: converted(subtitleCues),
                 subtitleEnabled: store.subtitleEnabled,
                 subtitleFontSize: store.subtitleFontSize,
+                subtitleOffset: store.subtitleOffset,
+                secondaryCues: converted(secondaryCues),
+                secondaryEnabled: store.secondarySubtitleEnabled,
+                secondaryFontSize: store.secondarySubtitleFontSize,
+                secondaryOffset: store.secondarySubtitleOffset,
+                aiEnabled: store.aiSubtitleEnabled,
+                onAIStatus: { aiStatus = $0 },
                 playbackRate: store.playbackRate,
                 videoGravity: store.videoGravity,
                 onInfo: { sheet = .info },
@@ -455,8 +476,8 @@ struct PlayerView: View {
                         .font(.headline).foregroundColor(.white)
                         .shadow(color: .black, radius: 2)
                 }
-                if !subtitleName.isEmpty {
-                    Text("\(L.t("externalSubtitle"))：\(subtitleName)")
+                if !subtitleName.isEmpty || !secondaryName.isEmpty {
+                    Text("\(L.t("externalSubtitle"))：\([subtitleName, secondaryName].filter { !$0.isEmpty }.joined(separator: " + "))")
                         .font(.headline).foregroundColor(.white)
                         .shadow(color: .black, radius: 2)
                 }
@@ -501,10 +522,19 @@ struct PlayerView: View {
                     showTitle: request.showTitle,
                     japaneseTitle: request.japaneseTitle,
                     episode: request.episode,
-                    loadedCount: subtitleCues.count) { cues, name in
-                    subtitleCues = cues
-                    subtitleName = name
-                    store.subtitleEnabled = true
+                    primaryCount: subtitleCues.count,
+                    secondaryCount: secondaryCues.count,
+                    aiStatus: aiStatus) { track, cues, name in
+                    switch track {
+                    case .primary:
+                        subtitleCues = cues
+                        subtitleName = name
+                        store.subtitleEnabled = true
+                    case .secondary:
+                        secondaryCues = cues
+                        secondaryName = name
+                        store.secondarySubtitleEnabled = true
+                    }
                 }
                 .environmentObject(store)
             }
@@ -594,6 +624,13 @@ struct PlayerControllerView: UIViewControllerRepresentable {
     let subtitleCues: [SubtitleCue]
     let subtitleEnabled: Bool
     let subtitleFontSize: Double
+    let subtitleOffset: Double
+    let secondaryCues: [SubtitleCue]
+    let secondaryEnabled: Bool
+    let secondaryFontSize: Double
+    let secondaryOffset: Double
+    let aiEnabled: Bool
+    let onAIStatus: (String) -> Void
     let playbackRate: Double
     let videoGravity: String
     let onInfo: () -> Void
@@ -621,6 +658,10 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         var player: AVPlayer?
         var overlay: DanmakuOverlayView?
         var subtitleLabel: UILabel?
+        var secondaryLabel: UILabel?
+        var aiLabel: UILabel?
+        var aiExtractor: AIAudioExtractor?
+        var aiEnabled = false
         var timeObserver: Any?
         weak var viewController: SuzuhanaPlayerViewController?
 
@@ -628,6 +669,12 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         var subtitleCues: [SubtitleCue] = []
         var subtitleEnabled = true
         var subtitleFontSize: Double = 40
+        var subtitleOffset: Double = 0
+        var secondaryCues: [SubtitleCue] = []
+        var secondaryEnabled = true
+        var secondaryFontSize: Double = 32
+        var secondaryOffset: Double = 0
+        var onAIStatus: (String) -> Void = { _ in }
         var playbackRate: Double = 1.0
         var videoGravity = "aspect"
         var currentSkip: SkipInterval?
@@ -654,6 +701,41 @@ struct PlayerControllerView: UIViewControllerRepresentable {
             subtitleLabel?.font = .boldSystemFont(
                 ofSize: CGFloat(subtitleFontSize))
             if !subtitleEnabled { subtitleLabel?.text = nil }
+            secondaryLabel?.font = .boldSystemFont(
+                ofSize: CGFloat(secondaryFontSize))
+            if !secondaryEnabled { secondaryLabel?.text = nil }
+            aiLabel?.isHidden = !aiEnabled
+            // AI experiment: attach/detach audio extraction with
+            // the toggle; failures only change the status text.
+            if aiEnabled, aiExtractor == nil, let player {
+                let extractor = AIAudioExtractor()
+                extractor.onStatus = { [weak self] status in
+                    self?.aiLabel?.text = status
+                    self?.onAIStatus(status)
+                }
+                extractor.attach(to: player)
+                aiExtractor = extractor
+            } else if !aiEnabled, let extractor = aiExtractor {
+                extractor.detach()
+                aiExtractor = nil
+                aiLabel?.text = nil
+            }
+        }
+
+        private func updateLabel(_ label: UILabel?, cues: [SubtitleCue],
+                                 enabled: Bool, offset: Double,
+                                 seconds: Double) {
+            guard let label else { return }
+            if enabled, !cues.isEmpty {
+                // Positive offset delays subtitles.
+                let effective = seconds - offset
+                let cue = cues.last {
+                    effective >= $0.start && effective <= $0.end
+                }
+                if label.text != cue?.text { label.text = cue?.text }
+            } else if label.text != nil {
+                label.text = nil
+            }
         }
 
         func rebuildTransportItems() {
@@ -776,17 +858,14 @@ struct PlayerControllerView: UIViewControllerRepresentable {
                 currentSkip = active
                 rebuildTransportItems()
             }
-            // External subtitle line (UIKit label overlay).
-            if subtitleEnabled, !subtitleCues.isEmpty {
-                let cue = subtitleCues.last {
-                    seconds >= $0.start && seconds <= $0.end
-                }
-                if subtitleLabel?.text != cue?.text {
-                    subtitleLabel?.text = cue?.text
-                }
-            } else if subtitleLabel?.text != nil {
-                subtitleLabel?.text = nil
-            }
+            // Dual external subtitle lines (UIKit label overlays,
+            // primary Chinese below, secondary Japanese above).
+            updateLabel(subtitleLabel, cues: subtitleCues,
+                        enabled: subtitleEnabled,
+                        offset: subtitleOffset, seconds: seconds)
+            updateLabel(secondaryLabel, cues: secondaryCues,
+                        enabled: secondaryEnabled,
+                        offset: secondaryOffset, seconds: seconds)
         }
     }
 
@@ -807,6 +886,13 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         coordinator.subtitleCues = subtitleCues
         coordinator.subtitleEnabled = subtitleEnabled
         coordinator.subtitleFontSize = subtitleFontSize
+        coordinator.subtitleOffset = subtitleOffset
+        coordinator.secondaryCues = secondaryCues
+        coordinator.secondaryEnabled = secondaryEnabled
+        coordinator.secondaryFontSize = secondaryFontSize
+        coordinator.secondaryOffset = secondaryOffset
+        coordinator.aiEnabled = aiEnabled
+        coordinator.onAIStatus = onAIStatus
         coordinator.playbackRate = playbackRate
         coordinator.videoGravity = videoGravity
         coordinator.onInfo = onInfo
@@ -854,6 +940,40 @@ struct PlayerControllerView: UIViewControllerRepresentable {
                     equalTo: host.bottomAnchor, constant: -70),
             ])
             coordinator.subtitleLabel = label
+
+            // Secondary (Japanese) line above the primary line,
+            // AI experiment status above that. All UIKit labels
+            // in the same content overlay as danmaku/subtitles.
+            func makeLabel(size: Double, color: UIColor) -> UILabel {
+                let l = UILabel()
+                l.numberOfLines = 0
+                l.textAlignment = .center
+                l.textColor = color
+                l.font = .boldSystemFont(ofSize: CGFloat(size))
+                l.shadowColor = .black
+                l.shadowOffset = CGSize(width: 2, height: 2)
+                l.translatesAutoresizingMaskIntoConstraints = false
+                host.addSubview(l)
+                NSLayoutConstraint.activate([
+                    l.leadingAnchor.constraint(
+                        equalTo: host.leadingAnchor, constant: 120),
+                    l.trailingAnchor.constraint(
+                        equalTo: host.trailingAnchor, constant: -120),
+                ])
+                return l
+            }
+            let secondary = makeLabel(size: secondaryFontSize,
+                                      color: UIColor(white: 1, alpha: 0.92))
+            secondary.bottomAnchor.constraint(
+                equalTo: label.topAnchor, constant: -8).isActive = true
+            coordinator.secondaryLabel = secondary
+            let ai = makeLabel(size: 26,
+                               color: UIColor(red: 1, green: 0.85,
+                                              blue: 0.6, alpha: 0.95))
+            ai.bottomAnchor.constraint(
+                equalTo: secondary.topAnchor, constant: -8).isActive = true
+            ai.isHidden = !aiEnabled
+            coordinator.aiLabel = ai
         }
         coordinator.overlay = overlay
 
@@ -887,6 +1007,13 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         coordinator.subtitleCues = subtitleCues
         coordinator.subtitleEnabled = subtitleEnabled
         coordinator.subtitleFontSize = subtitleFontSize
+        coordinator.subtitleOffset = subtitleOffset
+        coordinator.secondaryCues = secondaryCues
+        coordinator.secondaryEnabled = secondaryEnabled
+        coordinator.secondaryFontSize = secondaryFontSize
+        coordinator.secondaryOffset = secondaryOffset
+        coordinator.aiEnabled = aiEnabled
+        coordinator.onAIStatus = onAIStatus
         coordinator.onInfo = onInfo
         coordinator.onDanmakuSettings = onDanmakuSettings
         coordinator.onSubtitle = onSubtitle
@@ -913,6 +1040,7 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         if let observer = coordinator.timeObserver {
             coordinator.player?.removeTimeObserver(observer)
         }
+        coordinator.aiExtractor?.detach()
         coordinator.player?.pause()
     }
 }
