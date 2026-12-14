@@ -252,6 +252,12 @@ final class AppStore: ObservableObject {
     @Published var recentHasMore = true
     @Published var searchShown = 18
     @Published var searchHasMore = false
+    @Published var popularItems: [BangumiItem] = []
+    @Published var popularHasMore = false
+    private var popularOffset = 0
+    /// Latest aired episode per favourite (Bangumi id -> episode
+    /// number), for the new-episode badge / update list.
+    @Published var favouriteUpdates: [Int: Int] = [:]
     private var seasonOffset = 0
     private var prevSeasonOffset = 0
     private var recentOffset = 0
@@ -312,6 +318,21 @@ final class AppStore: ObservableObject {
             ? Array(1...episodeNumber) : []
     }
     @Published var defaultPlayer = "ask" { didSet { saveSetting(defaultPlayer, "defaultPlayer") } }
+    @Published var playbackRate: Double = 1.0 {
+        didSet { saveSetting(playbackRate, "playbackRate") }
+    }
+    @Published var videoGravity = "aspect" {
+        didSet { saveSetting(videoGravity, "videoGravity") }
+    }
+    @Published var skipEnabled = true {
+        didSet { saveSetting(skipEnabled, "skipEnabled") }
+    }
+    @Published var subtitleEnabled = true {
+        didSet { saveSetting(subtitleEnabled, "subtitleEnabled") }
+    }
+    @Published var subtitleFontSize: Double = 40 {
+        didSet { saveSetting(subtitleFontSize, "subtitleFontSize") }
+    }
     @Published var language: AppLanguage = .zhHant {
         didSet { L.lang = language; saveSetting(language.rawValue, "language") }
     }
@@ -348,6 +369,19 @@ final class AppStore: ObservableObject {
         if let data = defaults.data(forKey: "progress"),
            let v = try? JSONDecoder().decode([String: Double].self, from: data) { progress = v }
         if let v = defaults.string(forKey: "defaultPlayer") { defaultPlayer = v }
+        if defaults.object(forKey: "playbackRate") != nil {
+            playbackRate = defaults.double(forKey: "playbackRate")
+        }
+        if let v = defaults.string(forKey: "videoGravity") { videoGravity = v }
+        if defaults.object(forKey: "skipEnabled") != nil {
+            skipEnabled = defaults.bool(forKey: "skipEnabled")
+        }
+        if defaults.object(forKey: "subtitleEnabled") != nil {
+            subtitleEnabled = defaults.bool(forKey: "subtitleEnabled")
+        }
+        if defaults.object(forKey: "subtitleFontSize") != nil {
+            subtitleFontSize = defaults.double(forKey: "subtitleFontSize")
+        }
         if let v = defaults.string(forKey: "language"),
            let lang = AppLanguage(rawValue: v) { language = lang }
         L.lang = language
@@ -547,6 +581,74 @@ final class AppStore: ObservableObject {
             seasonItems += page.filter { !known.contains($0.id) }
             seasonHasMore = page.count >= 30
         }
+    }
+
+    /// This season popular: Japanese anime of the current season
+    /// sorted by heat (bangumiBrowse sorts by heat), first 30,
+    /// Load more adds 30, same mechanism as recent updates.
+    func loadPopular() async {
+        guard popularItems.isEmpty else { return }
+        let range = Self.seasonRange(offset: 0)
+        popularItems = await Self.bangumiBrowse(
+            keyword: "", from: range.0, to: range.1,
+            tags: ["日本"], limit: 30, offset: 0)
+        popularOffset = popularItems.count
+        popularHasMore = popularItems.count >= 30
+    }
+    func loadMorePopular() async {
+        let range = Self.seasonRange(offset: 0)
+        let page = await Self.bangumiBrowse(
+            keyword: "", from: range.0, to: range.1,
+            tags: ["日本"], limit: 30, offset: popularOffset)
+        popularOffset += 30
+        let known = Set(popularItems.map(\.id))
+        popularItems += page.filter { !known.contains($0.id) }
+        popularHasMore = page.count >= 30
+    }
+
+    /// New-episode check for favourites: latest episode whose
+    /// Bangumi airdate is today or earlier, vs watched progress.
+    func refreshFavouriteUpdates() async {
+        let targets = favourites.filter { $0.id > 0 }.prefix(30)
+        guard !targets.isEmpty else { favouriteUpdates = [:]; return }
+        let today = Self.dateString(daysAgo: 0)
+        var updates: [Int: Int] = [:]
+        await withTaskGroup(of: (Int, Int?).self) { group in
+            for item in targets {
+                group.addTask {
+                    var latest: Int?
+                    var offset = 0
+                    // Page through episodes (long shows included).
+                    for _ in 0..<4 {
+                        guard let obj = await Net.json(
+                            "https://api.bgm.tv/v0/episodes?subject_id=\(item.id)&type=0&limit=100&offset=\(offset)",
+                            headers: ["User-Agent": "Suzuhana/1.0"])
+                            as? [String: Any],
+                              let list = obj["data"] as? [[String: Any]],
+                              !list.isEmpty else { break }
+                        for ep in list {
+                            let airdate = ep["airdate"] as? String ?? ""
+                            let sort = (ep["sort"] as? NSNumber)?.intValue ?? 0
+                            if sort > 0, !airdate.isEmpty, airdate <= today {
+                                latest = max(latest ?? 0, sort)
+                            }
+                        }
+                        if list.count < 100 { break }
+                        offset += 100
+                    }
+                    return (item.id, latest)
+                }
+            }
+            for await (id, latest) in group {
+                if let latest, latest > watchedMax(bgmId: id) {
+                    updates[id] = latest
+                }
+            }
+        }
+        favouriteUpdates = updates
+    }
+    var favouritesWithUpdates: [BangumiItem] {
+        favourites.filter { favouriteUpdates[$0.id] != nil }
     }
 
     /// Bangumi v0 subject search with air-date range + meta tags
@@ -1121,6 +1223,7 @@ struct MarqueeText: View {
 
 struct CoverCard: View {
     let item: BangumiItem
+    @EnvironmentObject var store: AppStore
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             AsyncImage(url: item.cover) { image in
@@ -1135,6 +1238,17 @@ struct CoverCard: View {
             .clipped()
             .cornerRadius(14)
             .shadow(color: .black.opacity(0.5), radius: 10, y: 5)
+            .overlay(alignment: .topLeading) {
+                if let latest = store.favouriteUpdates[item.id] {
+                    Text("\(L.t("newEpisode")) \(latest) \(L.t("episodes"))")
+                        .font(.subheadline.bold())
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .background(Color.red)
+                        .cornerRadius(10)
+                        .padding(10)
+                }
+            }
             MarqueeText(text: item.title)
                 .frame(width: 220, alignment: .leading)
             if let score = item.ratingScore, score > 0 {
@@ -1197,6 +1311,7 @@ struct PlayRequest: Identifiable {
     var episodeName: String = ""
     var episodeTitle: String = ""
     var resumeTime: Double = 0
+    var japaneseTitle: String = ""
 }
 
 // MARK: - Detail
@@ -1746,7 +1861,8 @@ struct EpisodeListView: View {
                               stream: choice.stream, referer: choice.referer,
                               episodeName: choice.episode.name,
                               episodeTitle: source.title,
-                              resumeTime: pendingResume)
+                              resumeTime: pendingResume,
+                              japaneseTitle: item.name)
     }
 }
 
@@ -1802,9 +1918,14 @@ struct RecommendView: View {
                     Picker("", selection: $tab) {
                         Text(L.t("thisSeason")).tag(0)
                         Text(L.t("recentUpdates")).tag(1)
+                        Text(L.t("seasonPopular")).tag(2)
                     }
                     .pickerStyle(.segmented)
-                    .frame(maxWidth: 720)
+                    .frame(maxWidth: 1080)
+                    if !store.favouritesWithUpdates.isEmpty {
+                        Text(L.t("favouriteUpdates")).font(.title2.bold())
+                        ItemGrid(items: store.favouritesWithUpdates)
+                    }
                     if store.loading && store.days.isEmpty { ProgressView(L.t("loading")) }
                     if !store.message.isEmpty && store.days.isEmpty && tab == 1 {
                         Text(store.message).foregroundColor(.secondary)
@@ -1821,12 +1942,18 @@ struct RecommendView: View {
                         if store.prevSeasonHasMore {
                             LoadMoreButton { await store.loadMoreSeason(previous: true) }
                         }
-                    } else {
+                    } else if tab == 1 {
                         Text(L.t("recentUpdates")).font(.largeTitle.bold())
                         ItemGrid(items: Array(store.recentItems.prefix(store.recentShown)))
                         if store.recentShown < store.recentItems.count
                             || store.recentHasMore {
                             LoadMoreButton { await store.loadMoreRecent() }
+                        }
+                    } else {
+                        Text(L.t("seasonPopular")).font(.largeTitle.bold())
+                        ItemGrid(items: store.popularItems)
+                        if store.popularHasMore {
+                            LoadMoreButton { await store.loadMorePopular() }
                         }
                     }
                 }
@@ -1838,6 +1965,8 @@ struct RecommendView: View {
         .task {
             await store.loadCalendar()
             await store.loadSeason()
+            await store.loadPopular()
+            await store.refreshFavouriteUpdates()
         }
     }
 }
@@ -1993,6 +2122,10 @@ struct CollectView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 28) {
                     Text(L.t("collect")).font(.largeTitle.bold())
+                    if !store.favouritesWithUpdates.isEmpty {
+                        Text(L.t("favouriteUpdates")).font(.title2.bold())
+                        ItemGrid(items: store.favouritesWithUpdates)
+                    }
                     if store.favourites.isEmpty {
                         Text(L.t("noFav"))
                             .foregroundColor(.secondary)
@@ -2039,6 +2172,7 @@ struct CollectView: View {
             .modifier(RootExitWarning())
             .navigationDestination(for: BangumiItem.self) { DetailView(item: $0) }
         }
+        .task { await store.refreshFavouriteUpdates() }
     }
 }
 
@@ -2062,6 +2196,10 @@ struct MyView: View {
                 Section(L.t("playback")) {
                     NavigationLink(value: "danmaku") {
                         Label(L.t("danmakuSettings"), systemImage: "text.bubble")
+                    }
+                    NavigationLink(value: "playbackSettings") {
+                        Label(L.t("playbackSettings"),
+                              systemImage: "play.rectangle.on.rectangle")
                     }
                     Picker(L.t("defaultPlayer"), selection: Binding(
                         get: { store.defaultPlayer },
@@ -2092,6 +2230,10 @@ struct MyView: View {
                     }
                 }
                 Section(L.t("data")) {
+                    NavigationLink(value: "exportImport") {
+                        Label(L.t("exportImport"),
+                              systemImage: "square.and.arrow.up.on.square")
+                    }
                     Button(L.t("clearHistory"), role: .destructive) { store.history = [] }
                     Button(L.t("clearFav"), role: .destructive) { store.favourites = [] }
                 }
@@ -2104,6 +2246,8 @@ struct MyView: View {
                 case "uploads": UploadsView()
                 case "danmaku": DanmakuSettingsView()
                 case "bangumi": BangumiAccountView()
+                case "playbackSettings": PlaybackSettingsView()
+                case "exportImport": ExportImportView()
                 default: RulesView()
                 }
             }

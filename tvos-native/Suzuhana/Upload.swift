@@ -135,6 +135,21 @@ final class UploadStore: ObservableObject {
         enqueue(stream: stream, title: title, referer: referer)
     }
 
+    /// Upload small data (e.g. backup JSON) to Storage.to and
+    /// return its record; used by export/import.
+    func uploadData(_ data: Data, filename: String,
+                    title: String) async throws -> UploadRecord {
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent(filename)
+        try data.write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let record = try await Self.upload(
+            file: file, filename: filename,
+            contentType: "application/json", title: title)
+        records.insert(record, at: 0)
+        return record
+    }
+
     func cancel(_ id: String) {
         running[id]?.cancel()
         running[id] = nil

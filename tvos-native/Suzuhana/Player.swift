@@ -388,9 +388,12 @@ struct PlayerView: View {
     @State private var controlsVisible = true
     @State private var sheet: PlayerSheet?
     @State private var playerRef: AVPlayer?
+    @State private var skipIntervals: [SkipInterval] = []
+    @State private var subtitleCues: [SubtitleCue] = []
+    @State private var subtitleName = ""
 
     enum PlayerSheet: Int, Identifiable {
-        case info, danmaku, downloads
+        case info, danmaku, downloads, subtitle
         var id: Int { rawValue }
     }
 
@@ -400,8 +403,17 @@ struct PlayerView: View {
                 request: request,
                 danmaku: danmaku,
                 settings: store.resolvedDanmakuSettings,
+                skipIntervals: store.skipEnabled ? skipIntervals : [],
+                subtitleCues: subtitleCues,
+                subtitleEnabled: store.subtitleEnabled,
+                subtitleFontSize: store.subtitleFontSize,
+                playbackRate: store.playbackRate,
+                videoGravity: store.videoGravity,
                 onInfo: { sheet = .info },
                 onDanmakuSettings: { sheet = .danmaku },
+                onSubtitle: { sheet = .subtitle },
+                onRateChange: { store.playbackRate = $0 },
+                onGravityChange: { store.videoGravity = $0 },
                 onDownloadCurrent: {
                     uploads.enqueue(stream: request.stream,
                                     title: "\(request.showTitle) \(request.episodeName)",
@@ -443,6 +455,11 @@ struct PlayerView: View {
                         .font(.headline).foregroundColor(.white)
                         .shadow(color: .black, radius: 2)
                 }
+                if !subtitleName.isEmpty {
+                    Text("\(L.t("externalSubtitle"))：\(subtitleName)")
+                        .font(.headline).foregroundColor(.white)
+                        .shadow(color: .black, radius: 2)
+                }
                 if request.resumeTime > 5 {
                     Text("\(L.t("resumeAt")) \(EpisodeListView.mmss(request.resumeTime))")
                         .font(.headline).foregroundColor(.white)
@@ -479,12 +496,30 @@ struct PlayerView: View {
                 .environmentObject(store)
             case .downloads:
                 DownloadTasksView(inSheet: true).environmentObject(uploads)
+            case .subtitle:
+                PlayerSubtitleView(
+                    showTitle: request.showTitle,
+                    japaneseTitle: request.japaneseTitle,
+                    episode: request.episode,
+                    loadedCount: subtitleCues.count) { cues, name in
+                    subtitleCues = cues
+                    subtitleName = name
+                    store.subtitleEnabled = true
+                }
+                .environmentObject(store)
             }
         }
         .task {
             if store.danmakuOn {
                 danmaku = await Danmaku.fetch(title: request.showTitle,
                                               episode: request.episode)
+            }
+            if store.skipEnabled {
+                skipIntervals = await AniSkip.fetch(
+                    bgmId: request.bgmId,
+                    japaneseTitle: request.japaneseTitle,
+                    showTitle: request.showTitle,
+                    episode: request.episode)
             }
         }
     }
@@ -555,8 +590,17 @@ struct PlayerControllerView: UIViewControllerRepresentable {
     let request: PlayRequest
     let danmaku: [DanmakuItem]
     let settings: DanmakuSettings
+    let skipIntervals: [SkipInterval]
+    let subtitleCues: [SubtitleCue]
+    let subtitleEnabled: Bool
+    let subtitleFontSize: Double
+    let playbackRate: Double
+    let videoGravity: String
     let onInfo: () -> Void
     let onDanmakuSettings: () -> Void
+    let onSubtitle: () -> Void
+    let onRateChange: (Double) -> Void
+    let onGravityChange: (String) -> Void
     let onDownloadCurrent: () -> Void
     let onUpload: () -> Void
     let onMenuExit: () -> Void
@@ -566,10 +610,184 @@ struct PlayerControllerView: UIViewControllerRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
+    /// All player buttons live in the UIKit transport bar
+    /// (transportBarCustomMenuItems), same row / same architecture
+    /// as media info, danmaku and downloads, appearing and
+    /// disappearing with the floating system UI. No SwiftUI
+    /// floating layer is added for skip / subtitle / speed /
+    /// aspect; the subtitle text itself is a UIKit label in the
+    /// content overlay, like the danmaku overlay.
     final class Coordinator {
         var player: AVPlayer?
         var overlay: DanmakuOverlayView?
+        var subtitleLabel: UILabel?
         var timeObserver: Any?
+        weak var viewController: SuzuhanaPlayerViewController?
+
+        var skipIntervals: [SkipInterval] = []
+        var subtitleCues: [SubtitleCue] = []
+        var subtitleEnabled = true
+        var subtitleFontSize: Double = 40
+        var playbackRate: Double = 1.0
+        var videoGravity = "aspect"
+        var currentSkip: SkipInterval?
+        private var tickCount = 0
+
+        var onInfo: () -> Void = {}
+        var onDanmakuSettings: () -> Void = {}
+        var onSubtitle: () -> Void = {}
+        var onRateChange: (Double) -> Void = { _ in }
+        var onGravityChange: (String) -> Void = { _ in }
+        var onDownloadCurrent: () -> Void = {}
+        var onUpload: () -> Void = {}
+        var onProgress: (Double, Double) -> Void = { _, _ in }
+
+        func applyPlaybackSettings() {
+            guard let player, let vc = viewController else { return }
+            player.defaultRate = Float(playbackRate)
+            if player.rate > 0 { player.rate = Float(playbackRate) }
+            switch videoGravity {
+            case "fill": vc.videoGravity = .resizeAspectFill
+            case "stretch": vc.videoGravity = .resize
+            default: vc.videoGravity = .resizeAspect
+            }
+            subtitleLabel?.font = .boldSystemFont(
+                ofSize: CGFloat(subtitleFontSize))
+            if !subtitleEnabled { subtitleLabel?.text = nil }
+        }
+
+        func rebuildTransportItems() {
+            guard let vc = viewController else { return }
+            var items: [UIMenuElement] = []
+            // Skip opening/ending: only present inside the
+            // AniSkip interval, in the same transport-bar row.
+            if let skip = currentSkip {
+                items.append(UIAction(
+                    title: L.t(skip.isOpening ? "skipOpening" : "skipEnding"),
+                    image: UIImage(systemName: "forward.end.fill")) { [weak self] _ in
+                    guard let self, let player = self.player else { return }
+                    let target = self.adjustedEnd(skip)
+                    player.seek(to: CMTime(seconds: target + 0.5,
+                                           preferredTimescale: 600),
+                                toleranceBefore: .zero, toleranceAfter: .zero)
+                    self.currentSkip = nil
+                    self.rebuildTransportItems()
+                })
+            }
+            items.append(UIAction(title: L.t("mediaInfo"),
+                                  image: UIImage(systemName: "info.circle")) { [weak self] _ in
+                self?.onInfo()
+            })
+            items.append(UIAction(title: L.t("danmakuSettings"),
+                                  image: UIImage(systemName: "text.bubble")) { [weak self] _ in
+                self?.onDanmakuSettings()
+            })
+            items.append(UIAction(title: L.t("externalSubtitle"),
+                                  image: UIImage(systemName: "captions.bubble")) { [weak self] _ in
+                self?.onSubtitle()
+            })
+            let rates: [Double] = [0.75, 1.0, 1.25, 1.5, 2.0]
+            items.append(UIMenu(
+                title: "\(L.t("playbackSpeed")) \(rateLabel(playbackRate))",
+                image: UIImage(systemName: "gauge.with.dots.needle.50percent"),
+                children: rates.map { rate in
+                    UIAction(title: rateLabel(rate),
+                             state: rate == playbackRate ? .on : .off) { [weak self] _ in
+                        guard let self else { return }
+                        self.playbackRate = rate
+                        self.onRateChange(rate)
+                        self.applyPlaybackSettings()
+                        self.rebuildTransportItems()
+                    }
+                }))
+            let gravities: [(String, String)] = [
+                ("aspect", L.t("aspectOriginal")),
+                ("fill", L.t("aspectFill")),
+                ("stretch", L.t("aspectStretch")),
+            ]
+            items.append(UIMenu(
+                title: L.t("aspectRatio"),
+                image: UIImage(systemName: "aspectratio"),
+                children: gravities.map { value, label in
+                    UIAction(title: label,
+                             state: value == videoGravity ? .on : .off) { [weak self] _ in
+                        guard let self else { return }
+                        self.videoGravity = value
+                        self.onGravityChange(value)
+                        self.applyPlaybackSettings()
+                        self.rebuildTransportItems()
+                    }
+                }))
+            // Select downloads the current episode immediately.
+            // The system transport bar cannot report a long press
+            // on a custom item, so task management is its own
+            // item in the same row.
+            items.append(UIAction(title: L.t("downloadCurrent"),
+                                  image: UIImage(systemName: "arrow.down.circle")) { [weak self] _ in
+                self?.onDownloadCurrent()
+            })
+            items.append(UIAction(title: L.t("downloadTasks"),
+                                  image: UIImage(systemName: "list.bullet.rectangle")) { [weak self] _ in
+                self?.onUpload()
+            })
+            vc.transportBarCustomMenuItems = items
+        }
+
+        private func rateLabel(_ rate: Double) -> String {
+            rate == 1.0 ? "1×" : String(format: "%.2g×", rate)
+        }
+
+        /// Episode-length correction: sources cut differently, so
+        /// shift the ending interval by the length difference
+        /// (opening stays anchored at the start).
+        private func adjusted(_ skip: SkipInterval) -> SkipInterval {
+            guard !skip.isOpening, skip.episodeLength > 0,
+                  let duration = player?.currentItem?.duration,
+                  duration.isNumeric else { return skip }
+            let seconds = CMTimeGetSeconds(duration)
+            guard seconds.isFinite, seconds > 0 else { return skip }
+            let diff = seconds - skip.episodeLength
+            guard abs(diff) < 180 else { return skip }
+            return SkipInterval(start: skip.start + diff,
+                                end: skip.end + diff,
+                                isOpening: skip.isOpening,
+                                episodeLength: skip.episodeLength)
+        }
+        private func adjustedEnd(_ skip: SkipInterval) -> Double {
+            adjusted(skip).end
+        }
+
+        func tick(_ time: CMTime) {
+            guard let player else { return }
+            let seconds = CMTimeGetSeconds(time)
+            guard seconds.isFinite else { return }
+            // Progress saving every 5 seconds (10 x 0.5s ticks).
+            tickCount += 1
+            if tickCount % 10 == 0 {
+                let duration = CMTimeGetSeconds(
+                    player.currentItem?.duration ?? .zero)
+                onProgress(seconds, duration.isFinite ? duration : 0)
+            }
+            // Skip button appears/disappears with the interval.
+            let active = skipIntervals.map(adjusted).first {
+                seconds >= $0.start && seconds < $0.end - 1
+            }
+            if active != currentSkip {
+                currentSkip = active
+                rebuildTransportItems()
+            }
+            // External subtitle line (UIKit label overlay).
+            if subtitleEnabled, !subtitleCues.isEmpty {
+                let cue = subtitleCues.last {
+                    seconds >= $0.start && seconds <= $0.end
+                }
+                if subtitleLabel?.text != cue?.text {
+                    subtitleLabel?.text = cue?.text
+                }
+            } else if subtitleLabel?.text != nil {
+                subtitleLabel?.text = nil
+            }
+        }
     }
 
     func makeUIViewController(context: Context) -> AVPlayerViewController {
@@ -583,34 +801,31 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         subtitleMeta.value = request.episodeName as NSString
         item.externalMetadata = [titleMeta, subtitleMeta]
         let player = AVPlayer(playerItem: item)
-        context.coordinator.player = player
+        let coordinator = context.coordinator
+        coordinator.player = player
+        coordinator.skipIntervals = skipIntervals
+        coordinator.subtitleCues = subtitleCues
+        coordinator.subtitleEnabled = subtitleEnabled
+        coordinator.subtitleFontSize = subtitleFontSize
+        coordinator.playbackRate = playbackRate
+        coordinator.videoGravity = videoGravity
+        coordinator.onInfo = onInfo
+        coordinator.onDanmakuSettings = onDanmakuSettings
+        coordinator.onSubtitle = onSubtitle
+        coordinator.onRateChange = onRateChange
+        coordinator.onGravityChange = onGravityChange
+        coordinator.onDownloadCurrent = onDownloadCurrent
+        coordinator.onUpload = onUpload
+        coordinator.onProgress = onProgress
+
         let vc = SuzuhanaPlayerViewController()
         vc.onMenuExit = onMenuExit
         vc.onControlsVisibility = onControlsVisibility
         vc.player = player
         vc.showsPlaybackControls = true
-
-        // Custom buttons in the system transport bar, same row and
-        // style as the CC / audio-track buttons.
-        let info = UIAction(title: L.t("mediaInfo"),
-                            image: UIImage(systemName: "info.circle")) { _ in onInfo() }
-        let danmakuAction = UIAction(title: L.t("danmakuSettings"),
-                                     image: UIImage(systemName: "text.bubble")) { _ in
-            onDanmakuSettings()
-        }
-        // Select downloads the current episode immediately.
-        // The system transport bar cannot report a long press on
-        // a custom item, so task management is its own item in
-        // the same row.
-        let downloadCurrent = UIAction(title: L.t("downloadCurrent"),
-                              image: UIImage(systemName: "arrow.down.circle")) { _ in
-            onDownloadCurrent()
-        }
-        let upload = UIAction(title: L.t("downloadTasks"),
-                              image: UIImage(systemName: "list.bullet.rectangle")) { _ in
-            onUpload()
-        }
-        vc.transportBarCustomMenuItems = [info, danmakuAction, downloadCurrent, upload]
+        coordinator.viewController = vc
+        coordinator.rebuildTransportItems()
+        coordinator.applyPlaybackSettings()
 
         let overlay = DanmakuOverlayView()
         overlay.player = player
@@ -620,8 +835,27 @@ struct PlayerControllerView: UIViewControllerRepresentable {
             overlay.frame = host.bounds
             overlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
             host.addSubview(overlay)
+
+            let label = UILabel()
+            label.numberOfLines = 0
+            label.textAlignment = .center
+            label.textColor = .white
+            label.font = .boldSystemFont(ofSize: CGFloat(subtitleFontSize))
+            label.shadowColor = .black
+            label.shadowOffset = CGSize(width: 2, height: 2)
+            label.translatesAutoresizingMaskIntoConstraints = false
+            host.addSubview(label)
+            NSLayoutConstraint.activate([
+                label.leadingAnchor.constraint(
+                    equalTo: host.leadingAnchor, constant: 120),
+                label.trailingAnchor.constraint(
+                    equalTo: host.trailingAnchor, constant: -120),
+                label.bottomAnchor.constraint(
+                    equalTo: host.bottomAnchor, constant: -70),
+            ])
+            coordinator.subtitleLabel = label
         }
-        context.coordinator.overlay = overlay
+        coordinator.overlay = overlay
 
         // Resume where the user left off.
         if request.resumeTime > 5 {
@@ -634,25 +868,40 @@ struct PlayerControllerView: UIViewControllerRepresentable {
                 }
             }
         }
-        // Save progress every 5 seconds.
-        let progress = onProgress
-        context.coordinator.timeObserver = player.addPeriodicTimeObserver(
-            forInterval: CMTime(seconds: 5, preferredTimescale: 600),
-            queue: .main) { time in
-            let seconds = CMTimeGetSeconds(time)
-            let duration = CMTimeGetSeconds(player.currentItem?.duration ?? .zero)
-            if seconds.isFinite {
-                progress(seconds, duration.isFinite ? duration : 0)
-            }
+        coordinator.timeObserver = player.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: 0.5, preferredTimescale: 600),
+            queue: .main) { [weak coordinator] time in
+            coordinator?.tick(time)
         }
         onPlayerReady(player)
         player.play()
+        coordinator.applyPlaybackSettings()
         return vc
     }
 
     func updateUIViewController(_ vc: AVPlayerViewController, context: Context) {
-        context.coordinator.overlay?.settings = settings
-        context.coordinator.overlay?.items = danmaku
+        let coordinator = context.coordinator
+        coordinator.overlay?.settings = settings
+        coordinator.overlay?.items = danmaku
+        coordinator.skipIntervals = skipIntervals
+        coordinator.subtitleCues = subtitleCues
+        coordinator.subtitleEnabled = subtitleEnabled
+        coordinator.subtitleFontSize = subtitleFontSize
+        coordinator.onInfo = onInfo
+        coordinator.onDanmakuSettings = onDanmakuSettings
+        coordinator.onSubtitle = onSubtitle
+        coordinator.onRateChange = onRateChange
+        coordinator.onGravityChange = onGravityChange
+        coordinator.onDownloadCurrent = onDownloadCurrent
+        coordinator.onUpload = onUpload
+        coordinator.onProgress = onProgress
+        if coordinator.playbackRate != playbackRate
+            || coordinator.videoGravity != videoGravity {
+            coordinator.playbackRate = playbackRate
+            coordinator.videoGravity = videoGravity
+            coordinator.rebuildTransportItems()
+        }
+        coordinator.applyPlaybackSettings()
         if let vc = vc as? SuzuhanaPlayerViewController {
             vc.onMenuExit = onMenuExit
             vc.onControlsVisibility = onControlsVisibility
