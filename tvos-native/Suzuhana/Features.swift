@@ -364,7 +364,7 @@ final class SubtitleUploadServer: ObservableObject {
         return address
     }
 
-    private func handle(_ connection: NWConnection) {
+    nonisolated private func handle(_ connection: NWConnection) {
         connection.start(queue: .main)
         var buffer = Data()
         func receiveMore() {
@@ -382,7 +382,7 @@ final class SubtitleUploadServer: ObservableObject {
         receiveMore()
     }
 
-    private func isCompleteRequest(_ data: Data) -> Bool {
+    nonisolated private func isCompleteRequest(_ data: Data) -> Bool {
         guard let headerEnd = data.range(of: Data("\r\n\r\n".utf8)) else {
             return false
         }
@@ -399,7 +399,7 @@ final class SubtitleUploadServer: ObservableObject {
         return true
     }
 
-    private func respond(_ connection: NWConnection, request: Data) {
+    nonisolated private func respond(_ connection: NWConnection, request: Data) {
         let headerEnd = request.range(of: Data("\r\n\r\n".utf8))
         let header = headerEnd.map {
             String(data: request[..<$0.lowerBound], encoding: .utf8) ?? ""
@@ -409,8 +409,10 @@ final class SubtitleUploadServer: ObservableObject {
             let body = request[headerEnd.upperBound...]
             if let (name, text) = Self.parseUpload(header: header, body: Data(body)),
                !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                onReceive?(name, text)
-                status = "\(L.t("subtitleLoaded"))：\(name)"
+                Task { @MainActor in
+                    self.onReceive?(name, text)
+                    self.status = "\(L.t("subtitleLoaded"))：\(name)"
+                }
                 page = Self.donePage
             }
         }
