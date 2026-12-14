@@ -17,7 +17,7 @@ env:
 jobs:
   flutter-build-tvos:
     name: "Release for tvOS"
-    runs-on: "macos-14"  # xcode-27/macos-15 runners not acquired 2026-12-14
+    runs-on: "macos-15"  # xcode-27 runner not acquired 2026-12-14 (GitHub macOS capacity)
     permissions:
       contents: read
     steps:
