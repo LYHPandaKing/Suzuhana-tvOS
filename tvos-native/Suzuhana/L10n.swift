@@ -207,8 +207,6 @@ enum L {
         "ruleLoginFail": [.zhHant: "登入失敗", .zhHans: "登录失败", .en: "Sign-in failed", .ja: "ログイン失敗"],
         "ruleLoginHint": [.zhHant: "此來源需要登入帳號才可使用。密碼只儲存在這部 Apple TV 的 Keychain。", .zhHans: "此来源需要登录账号才可使用。密码只存在这台 Apple TV 的 Keychain。", .en: "This source needs an account sign-in. The password is stored only in this Apple TV Keychain.", .ja: "このソースはアカウントログインが必要です。パスワードはこの Apple TV の Keychain にのみ保存されます。"],
         "seasonPopular": [.zhHant: "本季熱門", .zhHans: "本季热门", .en: "Popular This Season", .ja: "今期人気"],
-        "favouriteUpdates": [.zhHant: "追番更新", .zhHans: "追番更新", .en: "New episodes", .ja: "新着エピソード"],
-        "newEpisode": [.zhHant: "新", .zhHans: "新", .en: "New", .ja: "新着"],
         "skipOpening": [.zhHant: "跳過片頭", .zhHans: "跳过片头", .en: "Skip opening", .ja: "オープニングをスキップ"],
         "skipEnding": [.zhHant: "跳過片尾", .zhHans: "跳过片尾", .en: "Skip ending", .ja: "エンディングをスキップ"],
         "skipOpeningEnding": [.zhHant: "片頭／片尾跳過", .zhHans: "片头／片尾跳过", .en: "Skip opening / ending", .ja: "OP／ED スキップ"],

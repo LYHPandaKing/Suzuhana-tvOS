@@ -278,9 +278,6 @@ final class AppStore: ObservableObject {
     @Published var popularItems: [BangumiItem] = []
     @Published var popularHasMore = false
     private var popularOffset = 0
-    /// Latest aired episode per favourite (Bangumi id -> episode
-    /// number), for the new-episode badge / update list.
-    @Published var favouriteUpdates: [Int: Int] = [:]
     private var seasonOffset = 0
     private var prevSeasonOffset = 0
     private var recentOffset = 0
@@ -738,54 +735,6 @@ final class AppStore: ObservableObject {
         let known = Set(popularItems.map(\.id))
         popularItems += page.filter { !known.contains($0.id) }
         popularHasMore = page.count >= 30
-    }
-
-    /// New-episode check for favourites: latest episode whose
-    /// Bangumi airdate is today or earlier, vs watched progress.
-    func refreshFavouriteUpdates() async {
-        let targets = favourites.filter { $0.id > 0 }.prefix(30)
-        guard !targets.isEmpty else { favouriteUpdates = [:]; return }
-        let today = Self.dateString(daysAgo: 0)
-        var updates: [Int: Int] = [:]
-        await withTaskGroup(of: (Int, Int?).self) { group in
-            for item in targets {
-                group.addTask {
-                    var latest: Int?
-                    var offset = 0
-                    // Page through episodes (long shows included).
-                    for _ in 0..<4 {
-                        guard let obj = await Net.json(
-                            "https://api.bgm.tv/v0/episodes?subject_id=\(item.id)&type=0&limit=100&offset=\(offset)",
-                            headers: ["User-Agent": "Suzuhana/1.0"])
-                            as? [String: Any],
-                              let list = obj["data"] as? [[String: Any]],
-                              !list.isEmpty else { break }
-                        for ep in list {
-                            let airdate = ep["airdate"] as? String ?? ""
-                            let sort = (ep["sort"] as? NSNumber)?.intValue ?? 0
-                            if sort > 0, !airdate.isEmpty, airdate <= today {
-                                latest = max(latest ?? 0, sort)
-                            }
-                        }
-                        if list.count < 100 { break }
-                        offset += 100
-                    }
-                    return (item.id, latest)
-                }
-            }
-            for await (id, latest) in group {
-                // Remaining unwatched episodes up to the latest
-                // aired one; the badge shows this as "X集".
-                let remaining = (latest ?? 0) - watchedMax(bgmId: id)
-                if latest != nil, remaining > 0 {
-                    updates[id] = remaining
-                }
-            }
-        }
-        favouriteUpdates = updates
-    }
-    var favouritesWithUpdates: [BangumiItem] {
-        favourites.filter { favouriteUpdates[$0.id] != nil }
     }
 
     /// Bangumi v0 subject search with air-date range + meta tags
@@ -1375,17 +1324,6 @@ struct CoverCard: View {
             .clipped()
             .cornerRadius(14)
             .shadow(color: .black.opacity(0.5), radius: 10, y: 5)
-            .overlay(alignment: .topLeading) {
-                if let remaining = store.favouriteUpdates[item.id] {
-                    Text("\(remaining) \(L.t("episodes"))")
-                        .font(.subheadline.bold())
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 12).padding(.vertical, 6)
-                        .background(Color.red)
-                        .cornerRadius(10)
-                        .padding(10)
-                }
-            }
             MarqueeText(text: item.title)
                 .frame(width: 220, alignment: .leading)
             if let score = item.ratingScore, score > 0 {
@@ -2444,7 +2382,6 @@ struct RecommendView: View {
         .task {
             await store.loadCalendar()
             await store.loadSeason()
-            await store.refreshFavouriteUpdates()
         }
     }
 }
@@ -2609,10 +2546,6 @@ struct CollectView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 28) {
                     Text(L.t("collect")).font(.largeTitle.bold())
-                    if !store.favouritesWithUpdates.isEmpty {
-                        Text(L.t("favouriteUpdates")).font(.title2.bold())
-                        ItemGrid(items: store.favouritesWithUpdates)
-                    }
                     if store.favourites.isEmpty {
                         Text(L.t("noFav"))
                             .foregroundColor(.secondary)
@@ -2659,7 +2592,6 @@ struct CollectView: View {
             .modifier(RootExitWarning())
             .navigationDestination(for: BangumiItem.self) { DetailView(item: $0) }
         }
-        .task { await store.refreshFavouriteUpdates() }
     }
 }
 
