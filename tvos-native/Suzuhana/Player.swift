@@ -530,7 +530,6 @@ struct PlayerView: View {
     /// position and download progress fade in/out together with
     /// the built-in floating UI, same animation, no abrupt cut.
     @State private var controlsVisible = true
-    @State private var sheet: PlayerSheet?
     @State private var playerRef: AVPlayer?
     @State private var skipIntervals: [SkipInterval] = []
     @State private var subtitleCues: [SubtitleCue] = []
@@ -583,10 +582,7 @@ struct PlayerView: View {
                 onAIStatus: { aiStatus = $0 },
                 playbackRate: store.playbackRate,
                 videoGravity: store.videoGravity,
-                onInfo: { sheet = .info },
-                onEpisodes: { sheet = .episodes },
-                onDanmakuSettings: { sheet = .danmaku },
-                onSubtitle: { sheet = .subtitle },
+                sheetContent: { which in AnyView(sheetView(which)) },
                 onRateChange: { store.playbackRate = $0 },
                 onGravityChange: { store.videoGravity = $0 },
                 onDownloadCurrent: {
@@ -602,7 +598,6 @@ struct PlayerView: View {
                                     englishTitle: req.englishTitle,
                                     japaneseTitle: req.japaneseTitle)
                 },
-                onUpload: { sheet = .downloads },
                 onMenuExit: {
                     // Controls already hidden: this Menu press exits
                     // playback only (back to the episode list), so no
@@ -671,14 +666,46 @@ struct PlayerView: View {
             .opacity(controlsVisible ? 1 : 0)
             .animation(.easeInOut(duration: 0.35), value: controlsVisible)
         }
-        .sheet(item: $sheet) { which in
-            switch which {
+        .onChange(of: store.subtitleConversion) { _ in reconvert() }
+        .task(id: req.id) {
+            danmaku = []
+            skipIntervals = []
+            if store.danmakuOn {
+                // Saved wording for this anime wins.
+                let keyword = store.playerSearchName(
+                    bgmId: req.bgmId, kind: "danmaku") ?? req.showTitle
+                danmaku = await Danmaku.fetch(title: keyword,
+                                              episode: req.episode)
+                if danmaku.isEmpty, keyword != req.showTitle {
+                    danmaku = await Danmaku.fetch(title: req.showTitle,
+                                                  episode: req.episode)
+                }
+            }
+            if store.skipEnabled {
+                skipIntervals = await AniSkip.fetch(
+                    bgmId: req.bgmId,
+                    japaneseTitle: req.japaneseTitle,
+                    showTitle: req.showTitle,
+                    episode: req.episode)
+            }
+        }
+    }
+
+    /// Player sheets are presented by UIKit from the player
+    /// view controller itself (see Coordinator.presentSheet).
+    /// SwiftUI .sheet over the AVPlayerViewController stacked
+    /// translucent copies of previous sheets on tvOS (episode
+    /// rows under media info, duplicated lists), so it is not
+    /// used here.
+    @ViewBuilder
+    private func sheetView(_ which: PlayerSheet) -> some View {
+        switch which {
+
             case .info:
                 MediaInfoView(title: req.title, player: playerRef,
                               streamURL: req.url)
             case .episodes:
                 PlayerEpisodeListView(request: req) { episode in
-                    sheet = nil
                     Task { await switchEpisode(episode) }
                 }
                 .environmentObject(store)
@@ -716,30 +743,6 @@ struct PlayerView: View {
                     reconvert()
                 }
                 .environmentObject(store)
-            }
-        }
-        .onChange(of: store.subtitleConversion) { _ in reconvert() }
-        .task(id: req.id) {
-            danmaku = []
-            skipIntervals = []
-            if store.danmakuOn {
-                // Saved wording for this anime wins.
-                let keyword = store.playerSearchName(
-                    bgmId: req.bgmId, kind: "danmaku") ?? req.showTitle
-                danmaku = await Danmaku.fetch(title: keyword,
-                                              episode: req.episode)
-                if danmaku.isEmpty, keyword != req.showTitle {
-                    danmaku = await Danmaku.fetch(title: req.showTitle,
-                                                  episode: req.episode)
-                }
-            }
-            if store.skipEnabled {
-                skipIntervals = await AniSkip.fetch(
-                    bgmId: req.bgmId,
-                    japaneseTitle: req.japaneseTitle,
-                    showTitle: req.showTitle,
-                    episode: req.episode)
-            }
         }
     }
 
@@ -809,6 +812,7 @@ struct PlayerEpisodeListView: View {
                 ForEach(sortedEpisodes) { ep in
                     Button {
                         resolvingName = ep.name
+                        dismiss()
                         onPick(ep)
                     } label: {
                         HStack(spacing: 16) {
@@ -1029,14 +1033,10 @@ struct PlayerControllerView: UIViewControllerRepresentable {
     let onAIStatus: (String) -> Void
     let playbackRate: Double
     let videoGravity: String
-    let onInfo: () -> Void
-    let onEpisodes: () -> Void
-    let onDanmakuSettings: () -> Void
-    let onSubtitle: () -> Void
+    let sheetContent: (PlayerView.PlayerSheet) -> AnyView
     let onRateChange: (Double) -> Void
     let onGravityChange: (String) -> Void
     let onDownloadCurrent: () -> Void
-    let onUpload: () -> Void
     let onMenuExit: () -> Void
     let onControlsVisibility: (Bool) -> Void
     let onPlayerReady: (AVPlayer) -> Void
@@ -1065,11 +1065,11 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         var skipIntervals: [SkipInterval] = []
         var episodes: [Episode] = []
         var subtitleCues: [SubtitleCue] = []
-        var subtitleEnabled = true
+        var subtitleEnabled = false
         var subtitleFontSize: Double = 40
         var subtitleOffset: Double = 0
         var secondaryCues: [SubtitleCue] = []
-        var secondaryEnabled = true
+        var secondaryEnabled = false
         var secondaryFontSize: Double = 32
         var secondaryOffset: Double = 0
         var onAIStatus: (String) -> Void = { _ in }
@@ -1078,14 +1078,41 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         var currentSkip: SkipInterval?
         private var tickCount = 0
 
-        var onInfo: () -> Void = {}
-        var onEpisodes: () -> Void = {}
-        var onDanmakuSettings: () -> Void = {}
-        var onSubtitle: () -> Void = {}
+        var sheetContent: ((PlayerView.PlayerSheet) -> AnyView)?
+        private var presentingSheet = false
+
+        /// Present exactly one opaque full-screen sheet from
+        /// the player VC. Any existing sheet is dismissed
+        /// first; repeated taps while presenting are ignored,
+        /// so sheets can never stack or show through each
+        /// other.
+        func presentSheet(_ which: PlayerView.PlayerSheet) {
+            guard let vc = viewController, !presentingSheet,
+                  let content = sheetContent else { return }
+            if let presented = vc.presentedViewController {
+                presentingSheet = true
+                presented.dismiss(animated: false) { [weak self] in
+                    self?.presentingSheet = false
+                    self?.presentSheet(which)
+                }
+                return
+            }
+            presentingSheet = true
+            let host = PlayerSheetHostingController(
+                rootView: AnyView(
+                    content(which)
+                        .frame(maxWidth: .infinity,
+                               maxHeight: .infinity)
+                        .background(Color.black)))
+            host.modalPresentationStyle = .fullScreen
+            host.view.backgroundColor = .black
+            vc.present(host, animated: true) { [weak self] in
+                self?.presentingSheet = false
+            }
+        }
         var onRateChange: (Double) -> Void = { _ in }
         var onGravityChange: (String) -> Void = { _ in }
         var onDownloadCurrent: () -> Void = {}
-        var onUpload: () -> Void = {}
         var onProgress: (Double, Double) -> Void = { _, _ in }
 
         func applyPlaybackSettings() {
@@ -1172,20 +1199,20 @@ struct PlayerControllerView: UIViewControllerRepresentable {
             if !episodes.isEmpty {
                 items.append(UIAction(title: L.t("episodeList"),
                                       image: UIImage(systemName: "list.bullet")) { [weak self] _ in
-                    self?.onEpisodes()
+                    self?.presentSheet(.episodes)
                 })
             }
             items.append(UIAction(title: L.t("mediaInfo"),
                                   image: UIImage(systemName: "info.circle")) { [weak self] _ in
-                self?.onInfo()
+                self?.presentSheet(.info)
             })
             items.append(UIAction(title: L.t("danmakuSettings"),
                                   image: UIImage(systemName: "text.bubble")) { [weak self] _ in
-                self?.onDanmakuSettings()
+                self?.presentSheet(.danmaku)
             })
             items.append(UIAction(title: L.t("externalSubtitle"),
                                   image: UIImage(systemName: "captions.bubble")) { [weak self] _ in
-                self?.onSubtitle()
+                self?.presentSheet(.subtitle)
             })
             let rates: [Double] = [0.75, 1.0, 1.25, 1.5, 2.0]
             items.append(UIMenu(
@@ -1229,7 +1256,7 @@ struct PlayerControllerView: UIViewControllerRepresentable {
             })
             items.append(UIAction(title: L.t("downloadTasks"),
                                   image: UIImage(systemName: "list.bullet.rectangle")) { [weak self] _ in
-                self?.onUpload()
+                self?.presentSheet(.downloads)
             })
             vc.transportBarCustomMenuItems = items
         }
@@ -1290,14 +1317,6 @@ struct PlayerControllerView: UIViewControllerRepresentable {
 
     func makeUIViewController(context: Context) -> AVPlayerViewController {
         let item = AVPlayerItem(url: request.url)
-        let titleMeta = AVMutableMetadataItem()
-        titleMeta.identifier = .commonIdentifierTitle
-        titleMeta.value = (request.showTitle.isEmpty
-            ? request.title : request.showTitle) as NSString
-        let subtitleMeta = AVMutableMetadataItem()
-        subtitleMeta.identifier = .iTunesMetadataTrackSubTitle
-        subtitleMeta.value = request.episodeName as NSString
-        item.externalMetadata = [titleMeta, subtitleMeta]
         let player = AVPlayer(playerItem: item)
         let coordinator = context.coordinator
         coordinator.player = player
@@ -1314,15 +1333,11 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         coordinator.onAIStatus = onAIStatus
         coordinator.playbackRate = playbackRate
         coordinator.videoGravity = videoGravity
-        coordinator.onInfo = onInfo
-        coordinator.onEpisodes = onEpisodes
+        coordinator.sheetContent = sheetContent
         coordinator.episodes = request.episodes
-        coordinator.onDanmakuSettings = onDanmakuSettings
-        coordinator.onSubtitle = onSubtitle
         coordinator.onRateChange = onRateChange
         coordinator.onGravityChange = onGravityChange
         coordinator.onDownloadCurrent = onDownloadCurrent
-        coordinator.onUpload = onUpload
         coordinator.onProgress = onProgress
 
         let vc = SuzuhanaPlayerViewController()
@@ -1435,15 +1450,11 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         coordinator.secondaryOffset = secondaryOffset
         coordinator.aiEnabled = aiEnabled
         coordinator.onAIStatus = onAIStatus
-        coordinator.onInfo = onInfo
-        coordinator.onEpisodes = onEpisodes
+        coordinator.sheetContent = sheetContent
         coordinator.episodes = request.episodes
-        coordinator.onDanmakuSettings = onDanmakuSettings
-        coordinator.onSubtitle = onSubtitle
         coordinator.onRateChange = onRateChange
         coordinator.onGravityChange = onGravityChange
         coordinator.onDownloadCurrent = onDownloadCurrent
-        coordinator.onUpload = onUpload
         coordinator.onProgress = onProgress
         if coordinator.playbackRate != playbackRate
             || coordinator.videoGravity != videoGravity {
@@ -1509,6 +1520,12 @@ final class SuzuhanaPlayerViewController: AVPlayerViewController {
     }
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        // A sheet is presented above the player: Menu belongs
+        // to that sheet (one layer back), never to playback.
+        if presentedViewController != nil {
+            super.pressesBegan(presses, with: event)
+            return
+        }
         for press in presses where press.type == .menu {
             if controlsVisible {
                 // First Menu press: only collapse the floating UI.
@@ -1528,5 +1545,20 @@ final class SuzuhanaPlayerViewController: AVPlayerViewController {
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         noteInteraction()
         super.touchesBegan(touches, with: event)
+    }
+}
+
+/// Opaque full-screen host for player sheets. Menu dismisses
+/// exactly this layer and returns to playback; inner sheets
+/// presented by the content receive Menu first.
+final class PlayerSheetHostingController: UIHostingController<AnyView> {
+    override func pressesBegan(_ presses: Set<UIPress>,
+                               with event: UIPressesEvent?) {
+        if presentedViewController == nil,
+           presses.contains(where: { $0.type == .menu }) {
+            dismiss(animated: true)
+            return
+        }
+        super.pressesBegan(presses, with: event)
     }
 }

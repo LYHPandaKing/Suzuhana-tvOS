@@ -350,7 +350,9 @@ final class AppStore: ObservableObject {
     @Published var skipEnabled = true {
         didSet { saveSetting(skipEnabled, "skipEnabled") }
     }
-    @Published var subtitleEnabled = true {
+    /// External subtitles are off by default; picking a
+    /// subtitle in the player turns the track on explicitly.
+    @Published var subtitleEnabled = false {
         didSet { saveSetting(subtitleEnabled, "subtitleEnabled") }
     }
     @Published var subtitleFontSize: Double = 40 {
@@ -358,7 +360,7 @@ final class AppStore: ObservableObject {
     }
     // Dual subtitle tracks: primary (Chinese) + secondary
     // (Japanese), each with its own switch / size / time offset.
-    @Published var secondarySubtitleEnabled = true {
+    @Published var secondarySubtitleEnabled = false {
         didSet { saveSetting(secondarySubtitleEnabled, "secondarySubtitleEnabled") }
     }
     @Published var secondarySubtitleFontSize: Double = 32 {
@@ -475,6 +477,13 @@ final class AppStore: ObservableObject {
         }
         if defaults.object(forKey: "secondarySubtitleEnabled") != nil {
             secondarySubtitleEnabled = defaults.bool(forKey: "secondarySubtitleEnabled")
+        }
+        // One-time: external subtitles default to off, including
+        // installs that saved the old on-by-default value.
+        if !defaults.bool(forKey: "subtitleDefaultOffV1") {
+            subtitleEnabled = false
+            secondarySubtitleEnabled = false
+            defaults.set(true, forKey: "subtitleDefaultOffV1")
         }
         if defaults.object(forKey: "secondarySubtitleFontSize") != nil {
             secondarySubtitleFontSize = defaults.double(forKey: "secondarySubtitleFontSize")
