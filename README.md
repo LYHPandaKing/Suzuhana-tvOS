@@ -1,212 +1,90 @@
 <div align=center>
 
-<h1>Kazumi</h1>
+<h1>Suzuhana</h1>
 
-<img src="assets/images/logo/logo_rounded.png" width=200></img>
+<img src="tvos-native/Suzuhana/Assets.xcassets/AppIcon.brandassets/App%20Icon%20-%20App%20Store.imagestack/Front.imagestacklayer/Content.imageset/image.png" width=200></img>
 
-<a href="https://t.me/kazumi_app"><img src="https://img.shields.io/badge/Telegram-2CA5E0?style=for-the-badge&logo=telegram&logoColor=white"></img></a>
+<img src="https://img.shields.io/badge/tvOS-16%2B-black?style=for-the-badge&logo=apple"></img>
+<img src="https://img.shields.io/badge/Swift-SwiftUI%20%2F%20UIKit-F05138?style=for-the-badge&logo=swift&logoColor=white"></img>
 
-<img src="https://img.shields.io/badge/Flutter-03A9F4?style=for-the-badge&logo=flutter&logoColor=white"></img>
-<img src="https://img.shields.io/badge/Dart-00B4AB?style=for-the-badge&logo=Dart&logoColor=white"></img>
-
-<a href="https://trendshift.io/repositories/11432"><img src="https://trendshift.io/api/badge/trendshift/repositories/11432/yearly?language=Dart"></img></a>
-<a href="https://hellogithub.com/repository/Predidit/Kazumi" target="_blank"><img src="https://abroad.hellogithub.com/v1/widgets/recommend.svg?rid=68d824ea55ee4b07aba6fe1dd61ac939&claim_uid=J9Qu6aDd8LT1nU0"/></img></a>
-
-<p>使用 Flutter 开发的基于自定义规则的番剧采集与在线观看程序。使用最多五行基于 <code>Xpath</code> 语法的选择器构建自己的规则。支持规则导入与规则分享。支持基于 <code>Anime4K</code> 的实时超分辨率。绝赞开发中 (～￣▽￣)～</p>
+<p>為 Apple TV 而設的原生動畫觀看應用程式。基於自訂規則搜尋多個播放來源，在電視上以遙控器完成搜尋、選集與播放，並支援彈幕、外掛字幕與追番同步。絕贊開發中 (～￣▽￣)～</p>
 </div>
 
 ## 支持平台
 
-- Android 10 及以上
-- Windows 10 及以上
-- MacOS 10.15 及以上
-- Linux (实验性)
-- iOS 13 及以上 (需要 [侧载](https://kazumi.app/docs/misc/how-to-install-in-ios))
-- HarmonyOS 5.0 及以上 (位于 [分支仓库](https://github.com/ErBWs/Kazumi/releases/latest)，需要 [侧载](https://kazumi.app/docs/misc/how-to-install-in-ohos))
-- Web 浏览器 (位于 [分支仓库](https://github.com/0Chencc/KazumiWeb/releases/latest)，需要在 Windows / Linux / MacOS 电脑或通过 Docker 运行服务端，同一局域网内的设备通过浏览器访问)
+- Apple TV 4K 及其他支援 tvOS 16 或以上的 Apple TV（需要自行簽名側載）
 
-## 屏幕截图
+## 功能 / 開發計劃
 
-<table>
-  <tr>
-    <td><img alt="homepage" src="static/screenshot/img_1.png"></td>
-    <td><img alt="timetable" src="static/screenshot/img_2.png"></td>
-    <td><img alt="details" src="static/screenshot/img_3.png"></td>
-  <tr>
-  <tr>
-    <td><img alt="selection-page" src="static/screenshot/img_4.png"></td>
-    <td><img alt="rules-mange" src="static/screenshot/img_5.png"></td>
-    <td><img alt="rules-edit" src="static/screenshot/img_6.png"></td>
-  <tr>
-</table>
+- [X] 本季新番與最近更新
+- [X] 動畫時間表
+- [X] 動畫搜尋（分類 / 年份 / 國家篩選，繁簡英多語言搜尋）
+- [X] 多播放來源平行搜尋（內置 89 條規則，可逐條開關及更新）
+- [X] 來源 / 線路 / 集數分層選擇
+- [X] 內置播放器（續播、播放速度、畫面比例、集數切換）
+- [X] AniSkip 片頭 / 片尾跳過
+- [X] 彈幕顯示與設定（簡繁轉換、合併重複彈幕）
+- [X] 外掛字幕雙軌（預設關閉，支援搜尋及 QR 上傳）
+- [X] 追番列表與歷史紀錄（匯出 / 匯入）
+- [X] Bangumi 帳戶同步
+- [X] 下載本集並上傳，QR code 取回檔案
+- [X] 繁體中文 / 简体中文 / English / 日本語介面
+- [ ] AI 即時字幕（實驗中）
+- [ ] 還有更多 (/・ω・＼)
 
-## 功能 / 开发计划
+## 下載
 
-- [X]  规则编辑器
-- [X]  番剧目录
-- [X]  番剧搜索
-- [X]  番剧时间表
-- [X]  番剧字幕
-- [X]  分集播放
-- [X]  视频播放器
-- [X]  多视频源支持
-- [X]  规则分享
-- [X]  硬件加速
-- [X]  高刷适配
-- [X]  追番列表
-- [X]  番剧弹幕
-- [X]  在线更新
-- [X]  历史记录
-- [X]  倍速播放
-- [X]  配色方案
-- [X]  跨设备同步
-- [X]  无线投屏 (DLNA)
-- [X]  外部播放器播放
-- [X]  超分辨率
-- [X]  一起看
-- [X]  番剧下载
-- [ ]  番剧更新提醒
-- [ ]  还有更多 (/・ω・＼)
+通過本頁面 [Releases](https://github.com/LYHPandaKing/port-tv-ipa/releases) 選項卡下載未簽名 IPA，安裝前需自行簽名：
 
-## 下载
-
-通过本页面 [Releases](https://github.com/Predidit/Kazumi/releases/latest) 选项卡下载：
-
-<a href="https://github.com/Predidit/Kazumi/releases">
+<a href="https://github.com/LYHPandaKing/port-tv-ipa/releases">
   <img src="static/svg/get_it_on_github.svg" alt="Get it on Github" width="200"/>
 </a>
 
-### Android
+## 使用說明
 
-<a href="https://f-droid.org/packages/com.predidit.kazumi">
-  <img src="https://fdroid.gitlab.io/artwork/badge/get-it-on-zh-hans.svg"
-  alt="Get it on F-Droid" width="200">
-</a>
-
-### GNU/Linux
-
-<a href="https://flathub.org/apps/io.github.Predidit.Kazumi">
-  <img src="https://flathub.org/api/badge?svg&locale=zh-Hans" alt="Get it on Flathub" width="175"/>
-</a>
-
-#### Arch Linux
-
-可以从 [AUR](http://aur.archlinux.org) 安装。
-
-##### AUR
-
-```bash
-[yay/paru] -S kazumi # 从源码构建
-[yay/paru] -S kazumi-bin # 二进制包
-```
-
-## 贡献
-
-欢迎向我们的 [规则仓库](https://github.com/Predidit/KazumiRules) 提交您的自定义规则。您可以自由选择是否在规则中留下您的ID。详细的规则编写教程可以参考 [规则开发文档](https://kazumi.app/docs/rules/develop-rules)
+- 所有操作均可使用 Apple TV 遙控器完成，逐層返回，回到主畫面再按返回才會退出至桌面。
+- 播放流程：選擇來源 → 線路 / 分類 → 集數 → 內置或外部播放選項，不會自動播放。
+- 播放來源規則可在「我的 → 播放來源規則」逐條開關，亦可由 GitHub 更新或以 URL 匯入。
+- Bangumi 同步：在「我的 → Bangumi 帳戶」貼上個人 Access Token，追番與觀看進度會自動同步。
+- 外掛字幕預設關閉，在播放器內選擇字幕後才會開啟相應軌道。
 
 ## Q&A
 
 <details>
 <summary>使用者 Q&A</summary>
 
-#### Q: 为什么少数番剧中有广告？
+#### Q: 為甚麼部分播放來源無法播放？
 
-A: 本项目未插入任何广告。广告来自视频源, 请不要相信广告中的任何内容, 并尽量选择没有广告的视频源观看。
+A: 部分來源使用了加密解析或驗證碼，現時未必能夠取得串流。可嘗試其他來源，或在來源清單長按該來源修改搜尋字眼後重新搜尋。
 
-#### Q: 为什么我启用超分辨率功能后播放卡顿？
+#### Q: 為甚麼安裝 IPA 失敗？
 
-A: 超分辨率功能对 GPU 性能要求较高, 如果没有在高性能独立显卡上运行 Kazumi, 尽量选择效率档而非质量档。对低分辨率视频源而非高分辨率视频源使用超分也可以降低性能消耗。
+A: Release 提供的 IPA 未經簽名，必須先以自己的證書簽名才可安裝到 Apple TV。
 
-#### Q: 为什么播放视频时内存占用较高？
+#### Q: 彈幕或字幕搜尋不到正確集數怎麼辦？
 
-A: 本程序在视频播放时, 会尽可能多地缓存视频到内存, 以提供较好的观看体验。如果您的内存较为紧张, 可以在播放设置选项卡启用低内存模式, 这将限制缓存。
-
-#### Q: 为什么少数番剧无法通过外部播放器观看？
-
-A: 部分视频源的番剧使用了反盗链措施, 这可以被 Kazumi 解决, 但无法被外部播放器解决。
-
-#### Q: 为什么下载的 Linux 版本缺少图标？
-
-A: 使用 .deb 版本进行安装, tar.gz 版本仅为方便二次打包, 这一格式先天缺乏图标支持。
+A: 可在播放器內手動修改搜尋名稱重新配對，修改會按動畫儲存，下次播放自動沿用。
 
 </details>
 
-<details>
-<summary>规则编写者 Q&A</summary>
+## 開發
 
-#### Q: 为什么我的自定义规则无法实现检索？
+原生版源碼位於 `tvos-native/Suzuhana/`，以 XcodeGen 產生 Xcode 專案，deployment target 為 tvOS 16。GitHub Actions 的「tvOS build」workflow 只編譯原生版 IPA。
 
-A: 目前我们对 `Xpath` 语法的支持并不完整, 我们目前只支持以 `//` 开头的选择器。建议参照我们给出的示例规则构建自定义规则。
+## 免責聲明
 
-#### Q: 为什么我的自定义规则可以实现检索, 但不能实现观看？
+本項目基於 GNU 通用公共許可證第 3 版（GPL-3.0）授權。我們不對其適用性、可靠性或準確性作出任何明示或暗示的保證。在法律允許的最大範圍內，作者和貢獻者不承擔任何因使用本軟件而產生的直接、間接、偶然、特殊或後果性的損害賠償責任。
 
-A: 尝试关闭自定义规则的使用内置播放器选项, 这将尝试使用 `webview` 进行播放, 提高兼容性。但在内置播放器可用时, 建议启用内置播放器, 以获得更加流畅并带有弹幕的观看体验。
+使用本項目需遵守所在地法律法規，不得進行任何侵犯第三方知識產權的行為。因使用本項目而產生的數據和緩存應在 24 小時內清除，超出 24 小時的數據使用需獲得相關權利人的授權。
 
-</details>
+## 隱私政策
 
-<details>
-<summary>开发者 Q&A</summary>
+我們不收集任何用戶數據，不使用任何遙測組件。帳戶 Token 與密碼只儲存在裝置的 Keychain 內。
 
-#### Q: 我在尝试自行编译该项目, 但编译没有成功。
+## 致謝
 
-A: 本项目编译需要良好的网络环境, 除了由 Google 托管的 Flutter 相关依赖外, 本项目同样依赖托管在 MavenCentral/Github/SourceForge 上的资源。如果您位于中国大陆, 可能需要设置恰当的镜像地址。
+特別感謝 [Kazumi](https://github.com/Predidit/Kazumi) 及其[規則倉庫](https://github.com/Predidit/KazumiRules)，本項目源於 Kazumi 的規則生態。
 
-</details>
+特別感謝 [彈彈play](https://www.dandanplay.com/)，本項目使用了彈彈play開放平台以提供彈幕交互。
 
-## 开发
-
-欢迎您提交 PR！在开始之前, 请阅读 [贡献指引](static/doc/CONTRIBUTING.md) 以了解我们对 PR 和 AI 参与辅助开发的规定。
-
-## 美术资源
-
-本项目图标来自 [Yuquanaaa](https://www.pixiv.net/users/66219277) 发表在 [Pixiv](https://www.pixiv.net/artworks/116666979) 上的作品。
-
-此图标由其原作者 [Yuquanaaa](https://www.pixiv.net/users/66219277) 拥有版权。我们已获得原作者的授权和许可, 可以在本项目中使用这一图标。这一图标不是自由使用的, 未经原作者明确授权, 任何人不得擅自使用、复制、修改或分发这一图标。
-
-本项目内嵌字体为 [Mi Sans](https://hyperos.mi.com/font/zh/details/sc/) 字体, 由 [Xiaomi](https://www.mi.com/index.html) 开发和拥有版权。
-
-## 免责声明
-
-本项目基于 GNU 通用公共许可证第 3 版（GPL-3.0）授权。我们不对其适用性、可靠性或准确性作出任何明示或暗示的保证。在法律允许的最大范围内, 作者和贡献者不承担任何因使用本软件而产生的直接、间接、偶然、特殊或后果性的损害赔偿责任。
-
-使用本项目需遵守所在地法律法规, 不得进行任何侵犯第三方知识产权的行为。因使用本项目而产生的数据和缓存应在24小时内清除, 超出 24 小时的使用需获得相关权利人的授权。
-
-## 隐私政策
-
-我们不收集任何用户数据, 不使用任何遥测组件。
-
-## 代码签名策略
-
-提交者: [贡献者](https://github.com/Predidit/Kazumi/graphs/contributors)
-审阅者: [所有者](https://github.com/Predidit)
-
-## 赞助
-
-
-| ![signpath](https://signpath.org/assets/favicon-50x50.png)                                                                                                                      | Free code signing on Windows provided by[SignPath.io](https://about.signpath.io/), certficate by [SignPath Foundation](https://signpath.org/) |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| <img src="https://kilo.ai/favicon/favicon.svg" width="50">                                                                                                                      | **Automatic PR review provided by [Kilo Code](https://kilo.ai/), sponsored by the [Kilo OSS Program](https://kilo.ai/oss)**                   |
-| <a href="https://m.do.co/c/0062035db3e4"><img src="https://opensource.nyc3.cdn.digitaloceanspaces.com/attribution/assets/SVG/DO_Logo_icon_blue.svg" width="50" height="50"></a> | **Cloud infrastructure is supported by [DigitalOcean](https://m.do.co/c/0062035db3e4)**                                                       |
-| <a href="https://fyrastack.com"><img src="https://fyrastack.com/logo.svg" width="50" height="50"></a>                                                                           | **Virtual machines provided by [Fyra Stack](https://fyrastack.com/)**                        |
-
-## 致谢
-
-特别感谢 [XpathSelector](https://github.com/simonkimi/xpath_selector) 这个优秀的项目是本项目的基石。
-
-特别感谢 [弹弹play](https://www.dandanplay.com/) 本项目使用了 弹弹play开放平台 以提供弹幕交互。
-
-特别感谢 [Bangumi](https://bangumi.tv/) 本项目使用了 Bangumi 开放 API 以提供番剧元数据。
-
-特别感谢 [Anime4K](https://github.com/bloc97/Anime4K) 本项目使用 Anime4K 进行实时超分。
-
-特别感谢 [SyncPlay](https://github.com/Syncplay/syncplay) 本项目使用 SyncPlay 协议并通过 SyncPlay 公共服务器实现一起看功能。
-
-特别感谢 [所有贡献者](https://github.com/Predidit/Kazumi/graphs/contributors) 本项目因为你们变得更好。
-
-特别感谢 [trace.moe](https://trace.moe) 本项目使用了 trace.moe 提供的图片识别番剧功能。
-
-感谢 [media-kit](https://github.com/media-kit/media-kit) 本项目跨平台媒体播放能力来自 media-kit。
-
-感谢 [avbuild](https://github.com/wang-bin/avbuild) 本项目使用了来自 avbuild 的树外补丁实现非标准视频流播放。
-
-感谢 [hive](https://github.com/isar/hive) 本项目持久化储存能力来自 hive。
+特別感謝 [Bangumi](https://bangumi.tv/)，本項目使用了 Bangumi 開放 API 以提供動畫元數據。
