@@ -12,9 +12,13 @@ import Security
 // verified live) and stored in the Keychain.
 //
 // Sync uses the v0 collections API:
-//   POST  /v0/users/-/collections/{subject_id}          {type:3}
+//   GET   /v0/users/{username}/collections/{subject_id} (existing type?)
+//   POST  /v0/users/-/collections/{subject_id}          {type:3, new only}
 //   PATCH /v0/users/-/collections/{subject_id}/episodes {episode_id:[…], type:2}
-// Episode ids come from GET /v0/episodes?subject_id=… (public).
+// Episode ids come from GET /v0/episodes?subject_id=… (paged).
+// An existing collection entry is never re-posted, so its type
+// （想看／看過／在看／擱置／拋棄） is never downgraded, and the
+// sync baseline only moves after a confirmed success.
 
 /// Strings for the revised Bangumi pages. Kept local because
 /// L10n.swift is outside this change; wording follows the same
@@ -49,6 +53,12 @@ final class BangumiSync: ObservableObject {
     @Published var conflictResolved = 0
     private var busyCount = 0
     private var syncedWatched: Set<String> = []
+    /// Subjects already known to be in the user's Bangumi
+    /// collection (any type). Posting type 3 for one of these
+    /// would downgrade e.g. 「看過」(2) to 「在看」(3), so a known
+    /// collection is never re-posted. In-memory only: a fresh
+    /// launch re-checks with GET before any POST.
+    private var knownCollected: Set<Int> = []
 
     var isLoggedIn: Bool { Self.token() != nil && !username.isEmpty }
 
@@ -100,24 +110,43 @@ final class BangumiSync: ObservableObject {
         return String(data: data, encoding: .utf8)
     }
 
-    private static func saveToken(_ token: String?) {
+    /// Store (or, for nil, remove) the token. Updating in place
+    /// first means a failed write leaves the previous token
+    /// untouched instead of deleting it and then failing to add
+    /// the replacement. Returns whether the Keychain now holds
+    /// the requested state.
+    @discardableResult
+    private static func saveToken(_ token: String?) -> Bool {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: "accessToken",
         ]
-        SecItemDelete(query as CFDictionary)
-        guard let token, let data = token.data(using: .utf8) else { return }
+        guard let token, let data = token.data(using: .utf8) else {
+            let status = SecItemDelete(query as CFDictionary)
+            return status == errSecSuccess || status == errSecItemNotFound
+        }
+        let update = SecItemUpdate(
+            query as CFDictionary,
+            [kSecValueData as String: data] as CFDictionary)
+        if update == errSecSuccess { return true }
+        guard update == errSecItemNotFound else { return false }
         var attrs = query
         attrs[kSecValueData as String] = data
-        SecItemAdd(attrs as CFDictionary, nil)
+        return SecItemAdd(attrs as CFDictionary, nil) == errSecSuccess
     }
 
     // MARK: API
 
+    /// `tokenOverride` verifies a candidate token without
+    /// touching the stored one, so a failed token update keeps
+    /// the working login. A status of 0 means the request never
+    /// completed (network error, oversized or unreadable reply)
+    /// and must never be read as an empty result.
     private func request(_ method: String, _ path: String,
-                         body: [String: Any]? = nil) async -> (Int, [String: Any]) {
-        guard let token = Self.token(),
+                         body: [String: Any]? = nil,
+                         tokenOverride: String? = nil) async -> (Int, [String: Any]) {
+        guard let token = tokenOverride ?? Self.token(),
               let url = URL(string: "https://api.bgm.tv/v0\(path)") else { return (0, [:]) }
         var req = URLRequest(url: url, timeoutInterval: 15)
         req.httpMethod = method
@@ -126,8 +155,17 @@ final class BangumiSync: ObservableObject {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if let body { req.httpBody = try? JSONSerialization.data(withJSONObject: body) }
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              let http = resp as? HTTPURLResponse else { return (0, [:]) }
-        let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+              let http = resp as? HTTPURLResponse,
+              data.count <= 8 * 1024 * 1024 else { return (0, [:]) }
+        if data.isEmpty { return (http.statusCode, [:]) }
+        guard let obj = (try? JSONSerialization.jsonObject(with: data))
+                as? [String: Any] else {
+            // A 2xx with a non-object body is still a success
+            // (some writes answer with no JSON object); any
+            // other unreadable reply is a failure, not "empty".
+            return (200..<300).contains(http.statusCode)
+                ? (http.statusCode, [:]) : (0, [:])
+        }
         return (http.statusCode, obj)
     }
 
@@ -137,98 +175,301 @@ final class BangumiSync: ObservableObject {
         beginBusy()
         defer { endBusy() }
         setStatus("")
-        Self.saveToken(token)
-        let (code, obj) = await request("GET", "/me")
-        if code == 200, let name = obj["username"] as? String {
-            username = name
-            nickname = (obj["nickname"] as? String) ?? ""
-            UserDefaults.standard.set(name, forKey: "bangumiUsername")
-            UserDefaults.standard.set(nickname, forKey: "bangumiNickname")
-            setStatus("\(L.t("bangumiLoggedInAs")) \(nickname.isEmpty ? name : nickname)")
-        } else {
-            Self.saveToken(nil)
-            username = ""
-            nickname = ""
-            setStatus("\(L.t("bangumiSyncFail"))：HTTP \(code) \(obj["description"] as? String ?? "")",
-                      error: true)
+        // Verify first, store second: a mistyped or expired
+        // replacement token must not destroy a working login.
+        let (code, obj) = await request("GET", "/me", tokenOverride: token)
+        guard code == 200, let name = obj["username"] as? String,
+              !name.isEmpty else {
+            let detail = code == 0 ? L.t("unknown")
+                : "HTTP \(code) \(obj["description"] as? String ?? "")"
+            if isLoggedIn {
+                setStatus(bangumiText(
+                    "更新 Token 失敗（\(detail)），已保留原有登入。",
+                    "更新 Token 失败（\(detail)），已保留原有登录。",
+                    "Token update failed (\(detail)). The existing sign-in was kept.",
+                    "トークンの更新に失敗しました（\(detail)）。既存のログインを保持しました。"),
+                    error: true)
+            } else {
+                setStatus("\(L.t("bangumiSyncFail"))：\(detail)", error: true)
+            }
+            return
         }
+        guard Self.saveToken(token) else {
+            setStatus(bangumiText(
+                "未能儲存 Token，已保留原有登入。",
+                "未能储存 Token，已保留原有登录。",
+                "The token could not be stored. The existing sign-in was kept.",
+                "トークンを保存できませんでした。既存のログインを保持しました。"),
+                error: true)
+            return
+        }
+        if username != name {
+            // A different account (or an orphaned baseline left
+            // by an older build): the previous account's sync
+            // baseline, conflicts and caches must not leak into
+            // this account's next import.
+            clearSyncState()
+        }
+        username = name
+        nickname = (obj["nickname"] as? String) ?? ""
+        UserDefaults.standard.set(name, forKey: "bangumiUsername")
+        UserDefaults.standard.set(nickname, forKey: "bangumiNickname")
+        setStatus("\(L.t("bangumiLoggedInAs")) \(nickname.isEmpty ? name : nickname)")
+    }
+
+    /// Drop every trace of the current account's sync state,
+    /// including the persisted baseline: keeping it across a
+    /// logout or account change would make the next import
+    /// compare against the wrong account's progress.
+    private func clearSyncState() {
+        syncedWatched = []
+        knownCollected = []
+        conflicts = []
+        conflictTotal = 0
+        conflictResolved = 0
+        lastSyncDate = nil
+        UserDefaults.standard.removeObject(forKey: "bangumiBaselineEp")
+        UserDefaults.standard.removeObject(forKey: "bangumiLastSyncAt")
     }
 
     func logout() {
         Self.saveToken(nil)
         username = ""
         nickname = ""
-        lastSyncDate = nil
-        conflicts = []
-        conflictTotal = 0
-        conflictResolved = 0
+        clearSyncState()
         setStatus("")
         UserDefaults.standard.removeObject(forKey: "bangumiUsername")
         UserDefaults.standard.removeObject(forKey: "bangumiNickname")
-        UserDefaults.standard.removeObject(forKey: "bangumiLastSyncAt")
     }
 
-    /// Mark a subject as watching (追番 = type 3 在看).
-    func syncFavourite(subjectId: Int) async {
-        guard isLoggedIn, subjectId > 0 else { return }
+    /// While a conflict awaits the user's choice, uploads pause
+    /// entirely: a periodic or playback-completion upload must
+    /// not overwrite either side before the choice is made.
+    /// Only resolveConflict may upload, for its own subject.
+    private var uploadsPaused: Bool { !conflicts.isEmpty }
+
+    private func noteUploadsPaused() {
+        setStatus(bangumiText(
+            "有 \(conflicts.count) 套紀錄衝突待處理，同步上傳已暫停。",
+            "有 \(conflicts.count) 套记录冲突待处理，同步上传已暂停。",
+            "\(conflicts.count) record conflict(s) to resolve. Uploads are paused.",
+            "\(conflicts.count) 件の記録の競合があります。アップロードは一時停止中です。"),
+            error: true)
+    }
+
+    private func failStatus(code: Int, obj: [String: Any]) {
+        let detail = code == 0 ? L.t("unknown")
+            : "HTTP \(code) \(obj["description"] as? String ?? "")"
+        setStatus("\(L.t("bangumiSyncFail"))：\(detail)", error: true)
+    }
+
+    /// Percent-encode one URL path segment (usernames are not
+    /// guaranteed to be URL-safe).
+    static func pathSegment(_ value: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return value.addingPercentEncoding(withAllowedCharacters: allowed)
+            ?? value
+    }
+
+    /// Ensure the subject is in the user's collection, without
+    /// ever changing an existing collection type: posting
+    /// type 3 （在看） over an existing entry would downgrade
+    /// 「看過」(2), 「想看」(1) and so on. An existing entry of
+    /// any type is left exactly as it is; only a subject that
+    /// is not collected at all (404) is added as type 3. Any
+    /// other answer is a failure and nothing is posted blind.
+    @discardableResult
+    func syncFavourite(subjectId: Int) async -> Bool {
+        await syncFavouriteCore(subjectId: subjectId,
+                                bypassConflictPause: false)
+    }
+
+    private func syncFavouriteCore(subjectId: Int,
+                                   bypassConflictPause: Bool) async -> Bool {
+        guard isLoggedIn, subjectId > 0 else { return false }
+        if uploadsPaused && !bypassConflictPause {
+            noteUploadsPaused()
+            return false
+        }
+        if knownCollected.contains(subjectId) { return true }
+        let user = Self.pathSegment(username)
+        let (checkCode, checkObj) = await request(
+            "GET", "/users/\(user)/collections/\(subjectId)")
+        if checkCode == 200 {
+            knownCollected.insert(subjectId)
+            return true
+        }
+        guard checkCode == 404 else {
+            failStatus(code: checkCode, obj: checkObj)
+            return false
+        }
         let (code, obj) = await request(
             "POST", "/users/-/collections/\(subjectId)", body: ["type": 3])
-        if !(200..<300).contains(code) {
-            setStatus("\(L.t("bangumiSyncFail"))：HTTP \(code) \(obj["description"] as? String ?? "")",
-                      error: true)
+        if (200..<300).contains(code) {
+            knownCollected.insert(subjectId)
+            return true
+        }
+        failStatus(code: code, obj: obj)
+        return false
+    }
+
+    /// Resolve an episode number to a Bangumi episode id,
+    /// paging through the whole episode list: long-running
+    /// shows pass the first 100 episodes quickly, and a match
+    /// must be exact. `sort` wins; `ep` is used only when it
+    /// matches exactly one episode (it can restart per cour).
+    /// There is no positional guess: marking the wrong episode
+    /// watched is worse than not syncing.
+    private func episodeId(subjectId: Int,
+                           episodeNumber: Int) async -> Int? {
+        var offset = 0
+        var scanned = 0
+        var epMatches: [Int] = []
+        while offset <= 10_000 {
+            let (code, obj) = await request(
+                "GET",
+                "/episodes?subject_id=\(subjectId)&type=0&limit=100&offset=\(offset)")
+            guard code == 200,
+                  let data = obj["data"] as? [[String: Any]] else {
+                return nil
+            }
+            for entry in data {
+                guard let episodeId = (entry["id"] as? NSNumber)?.intValue,
+                      episodeId > 0 else { continue }
+                if (entry["sort"] as? NSNumber)?.doubleValue
+                    == Double(episodeNumber) {
+                    return episodeId
+                }
+                if (entry["ep"] as? NSNumber)?.doubleValue
+                    == Double(episodeNumber) {
+                    epMatches.append(episodeId)
+                }
+            }
+            scanned += data.count
+            if data.isEmpty { break }
+            if let total = (obj["total"] as? NSNumber)?.intValue {
+                if scanned >= total { break }
+            } else if data.count < 100 {
+                break
+            }
+            offset += data.count
+        }
+        return epMatches.count == 1 ? epMatches[0] : nil
+    }
+
+    /// Record a successfully uploaded episode in the baseline.
+    /// The baseline only ever moves on confirmed success, and
+    /// never backwards.
+    private func recordBaseline(subjectId: Int, episode: Int) {
+        var base = baseline
+        let key = "\(subjectId)"
+        if episode > (base[key] ?? 0) {
+            base[key] = episode
+            baseline = base
         }
     }
 
     /// Mark one episode watched; also ensures the subject is in
-    /// the watching collection first (episode PATCH needs it).
-    func syncWatched(subjectId: Int, episodeNumber: Int) async {
-        guard isLoggedIn, subjectId > 0, episodeNumber > 0 else { return }
-        let key = "\(subjectId)|\(episodeNumber)"
-        guard !syncedWatched.contains(key) else { return }
-        await syncFavourite(subjectId: subjectId)
-        guard let raw = await Net.json(
-                "https://api.bgm.tv/v0/episodes?subject_id=\(subjectId)&type=0&limit=100",
-                headers: ["User-Agent": "Suzuhana/1.0"]) as? [String: Any],
-              let data = raw["data"] as? [[String: Any]] else {
-            setStatus("\(L.t("bangumiSyncFail"))：\(L.t("unknown"))", error: true)
-            return
+    /// the collection first (episode PATCH needs it), without
+    /// changing an existing collection type.
+    @discardableResult
+    func syncWatched(subjectId: Int, episodeNumber: Int) async -> Bool {
+        await syncWatchedCore(subjectId: subjectId,
+                              episodeNumber: episodeNumber,
+                              bypassConflictPause: false,
+                              force: false, reportDone: true)
+    }
+
+    private func syncWatchedCore(subjectId: Int, episodeNumber: Int,
+                                 bypassConflictPause: Bool,
+                                 force: Bool,
+                                 reportDone: Bool) async -> Bool {
+        guard isLoggedIn, subjectId > 0,
+              (1...10_000).contains(episodeNumber) else { return false }
+        if uploadsPaused && !bypassConflictPause {
+            noteUploadsPaused()
+            return false
         }
-        let match = data.first {
-            (($0["sort"] as? NSNumber)?.intValue ?? -1) == episodeNumber
-                || (($0["ep"] as? NSNumber)?.intValue ?? -1) == episodeNumber
-        } ?? (episodeNumber <= data.count ? data[episodeNumber - 1] : nil)
-        guard let episodeId = (match?["id"] as? NSNumber)?.intValue else {
-            setStatus("\(L.t("bangumiSyncFail"))：\(L.t("unknown"))", error: true)
-            return
+        let key = "\(subjectId)|\(episodeNumber)"
+        if syncedWatched.contains(key) { return true }
+        if !force && (baseline["\(subjectId)"] ?? 0) >= episodeNumber {
+            // Already agreed with Bangumi at or beyond this
+            // episode; uploading again would be redundant.
+            syncedWatched.insert(key)
+            return true
+        }
+        guard await syncFavouriteCore(
+                subjectId: subjectId,
+                bypassConflictPause: bypassConflictPause) else {
+            return false
+        }
+        guard let episodeId = await episodeId(
+                subjectId: subjectId, episodeNumber: episodeNumber) else {
+            setStatus("\(L.t("bangumiSyncFail"))：\(L.t("unknown"))",
+                      error: true)
+            return false
         }
         let (code, obj) = await request(
             "PATCH", "/users/-/collections/\(subjectId)/episodes",
             body: ["episode_id": [episodeId], "type": 2])
-        if (200..<300).contains(code) {
-            syncedWatched.insert(key)
-            markSyncDone()
-        } else {
-            setStatus("\(L.t("bangumiSyncFail"))：HTTP \(code) \(obj["description"] as? String ?? "")",
-                      error: true)
+        guard (200..<300).contains(code) else {
+            // The collection may have been removed on the web
+            // since it was cached; re-check next time instead
+            // of assuming it still exists.
+            knownCollected.remove(subjectId)
+            failStatus(code: code, obj: obj)
+            return false
         }
+        syncedWatched.insert(key)
+        recordBaseline(subjectId: subjectId, episode: episodeNumber)
+        if reportDone { markSyncDone() }
+        return true
     }
 
     /// Push all favourites + latest watched episode per show.
-    func syncAll(favourites: [BangumiItem], history: [HistoryEntry]) async {
-        guard isLoggedIn else { return }
+    /// A partial failure is reported as a failure: one success
+    /// must not clear another subject's error or claim the
+    /// whole sync completed.
+    @discardableResult
+    func syncAll(favourites: [BangumiItem],
+                 history: [HistoryEntry]) async -> Bool {
+        guard isLoggedIn else { return false }
+        if uploadsPaused {
+            noteUploadsPaused()
+            return false
+        }
         beginBusy()
         defer { endBusy() }
         setStatus("")
-        for item in favourites { await syncFavourite(subjectId: item.id) }
+        var allSucceeded = true
+        var seenFavourites = Set<Int>()
+        for item in favourites where item.id > 0 {
+            guard seenFavourites.insert(item.id).inserted else { continue }
+            if await !syncFavouriteCore(subjectId: item.id,
+                                        bypassConflictPause: false) {
+                allSucceeded = false
+            }
+        }
         var latest: [Int: Int] = [:]
-        for entry in history {
+        for entry in history where entry.item.id > 0 {
             let number = Int(entry.episodeName.filter { $0.isNumber }) ?? 0
-            if number > (latest[entry.item.id] ?? 0) { latest[entry.item.id] = number }
+            guard (1...10_000).contains(number) else { continue }
+            if number > (latest[entry.item.id] ?? 0) {
+                latest[entry.item.id] = number
+            }
         }
-        for (subjectId, number) in latest {
-            await syncWatched(subjectId: subjectId, episodeNumber: number)
+        for subjectId in latest.keys.sorted() {
+            guard let number = latest[subjectId] else { continue }
+            if await !syncWatchedCore(subjectId: subjectId,
+                                      episodeNumber: number,
+                                      bypassConflictPause: false,
+                                      force: true, reportDone: false) {
+                allSucceeded = false
+            }
         }
-        if !statusIsError { markSyncDone() }
+        if allSucceeded { markSyncDone() }
+        return allSucceeded
     }
 }
 
@@ -409,27 +650,44 @@ struct BangumiConflict: Identifiable {
 }
 
 extension BangumiSync {
-    /// Fetch watching + completed collections (paged).
+    /// Fetch watching + completed collections, paging until the
+    /// reported total is reached (no fixed cap that silently
+    /// truncates a large collection). Returns nil on any
+    /// failure — network error, non-200, malformed or partial
+    /// page — so a failed fetch is never mistaken for an empty
+    /// remote collection and answered with a full upload.
     func fetchCollections() async -> [(item: BangumiItem, epStatus: Int,
-                                        updatedAt: Date?)] {
-        guard isLoggedIn, !username.isEmpty else { return [] }
-        var out: [(BangumiItem, Int, Date?)] = []
+                                        updatedAt: Date?)]? {
+        guard isLoggedIn, !username.isEmpty else { return nil }
+        let user = Self.pathSegment(username)
+        var order: [Int] = []
+        var bySubject: [Int: (item: BangumiItem, epStatus: Int,
+                              updatedAt: Date?)] = [:]
         for type in [3, 2] {
             var offset = 0
-            while offset < 500 {
+            var scanned = 0
+            while true {
+                // Safety bound only: beyond this the reply is
+                // treated as failed rather than imported partial.
+                guard offset <= 10_000 else { return nil }
                 let (code, obj) = await request(
                     "GET",
-                    "/users/\(username)/collections?subject_type=2&type=\(type)&limit=50&offset=\(offset)")
+                    "/users/\(user)/collections?subject_type=2&type=\(type)&limit=50&offset=\(offset)")
                 guard code == 200,
-                      let data = obj["data"] as? [[String: Any]],
-                      !data.isEmpty else { break }
+                      let data = obj["data"] as? [[String: Any]] else {
+                    return nil
+                }
+                let total = (obj["total"] as? NSNumber)?.intValue
+                if data.isEmpty {
+                    if let total, scanned < total { return nil }
+                    break
+                }
                 for entry in data {
                     guard let subject = entry["subject"] as? [String: Any],
                           let sid = (subject["id"] as? NSNumber)?.intValue
-                            ?? (entry["subject_id"] as? NSNumber)?.intValue
+                            ?? (entry["subject_id"] as? NSNumber)?.intValue,
+                          sid > 0
                     else { continue }
-                    var dict = subject
-                    if let date = subject["date"] { dict["air_date"] = date }
                     var item = BangumiItem(
                         id: sid,
                         name: subject["name"] as? String ?? "",
@@ -448,13 +706,29 @@ extension BangumiSync {
                     let ep = (entry["ep_status"] as? NSNumber)?.intValue ?? 0
                     let updated = (entry["updated_at"] as? String)
                         .flatMap { UploadStore.parseDate($0) }
-                    out.append((item, ep, updated))
+                    knownCollected.insert(sid)
+                    if let existing = bySubject[sid] {
+                        // The collection changed mid-fetch and a
+                        // subject appeared twice: keep the larger
+                        // progress instead of whichever came last.
+                        if ep > existing.epStatus {
+                            bySubject[sid] = (item, ep, updated)
+                        }
+                    } else {
+                        order.append(sid)
+                        bySubject[sid] = (item, ep, updated)
+                    }
                 }
-                if data.count < 50 { break }
-                offset += 50
+                scanned += data.count
+                if let total {
+                    if scanned >= total { break }
+                } else if data.count < 50 {
+                    break
+                }
+                offset += data.count
             }
         }
-        return out
+        return order.compactMap { bySubject[$0] }
     }
 
     private var baseline: [String: Int] {
@@ -469,7 +743,11 @@ extension BangumiSync {
     /// sides hold different progress, queue a blocking conflict
     /// prompt naming the newer side; the user must choose which
     /// side overwrites the other. One-sided records import or
-    /// upload automatically.
+    /// upload automatically. The baseline moves only where the
+    /// import or upload for that subject actually succeeded:
+    /// recording a failed upload as agreed would make the next
+    /// launch read the stale remote progress as the only change
+    /// and overwrite newer local progress with it.
     func importOnLaunch(store: AppStore) async {
         guard isLoggedIn else { return }
         beginBusy()
@@ -490,22 +768,70 @@ extension BangumiSync {
                 UserDefaults.standard.set(name, forKey: "bangumiNickname")
             }
         }
-        let remote = await fetchCollections()
+        guard let remote = await fetchCollections() else {
+            // A failed fetch says nothing about the remote
+            // collection: do not upload over it, do not touch
+            // the baseline, and say so.
+            setStatus(bangumiText(
+                "未能讀取 Bangumi 紀錄，今次同步已取消，本機紀錄未有更改。",
+                "未能读取 Bangumi 记录，本次同步已取消，本机记录未有更改。",
+                "Bangumi records could not be loaded. This sync was cancelled and local records were not changed.",
+                "Bangumi の記録を読み込めませんでした。今回の同期は中止され、ローカル記録は変更されていません。"),
+                error: true)
+            return
+        }
         guard !remote.isEmpty else {
-            // Nothing remote yet: push local records up.
+            // Confirmed empty remote collection: push local
+            // records up. Successful episode uploads record
+            // their own baseline; failures leave it untouched.
             await syncAll(favourites: store.favourites, history: store.history)
             return
         }
         var base = baseline
+        var allSucceeded = true
         for entry in remote {
             let sid = entry.item.id
-            let localEp = max(store.watchedMax(bgmId: sid),
-                              store.history.filter { $0.item.id == sid }
-                                  .map { Int($0.episodeName.filter { $0.isNumber }) ?? 0 }
-                                  .max() ?? 0)
             let remoteEp = entry.epStatus
-            if !store.isFavourite(entry.item) && sid > 0 {
+            guard sid > 0, (0...10_000).contains(remoteEp) else {
+                allSucceeded = false
+                continue
+            }
+            let historyEp = store.history
+                .filter { $0.item.id == sid }
+                .map { Int($0.episodeName.filter { $0.isNumber }) ?? 0 }
+                .filter { (1...10_000).contains($0) }
+                .max() ?? 0
+            let watchedEp = store.watchedMax(bgmId: sid)
+            guard watchedEp <= 10_000 else {
+                allSucceeded = false
+                continue
+            }
+            let localEp = max(watchedEp, historyEp)
+            if !store.isFavourite(entry.item) {
                 store.favourites.append(entry.item)
+            }
+            if let index = conflicts.firstIndex(
+                where: { $0.subjectId == sid }) {
+                if localEp == remoteEp {
+                    // Both sides agree now; the queued conflict
+                    // is stale and can be dropped.
+                    conflicts.remove(at: index)
+                    conflictTotal = conflictResolved + conflicts.count
+                    if remoteEp > 0 {
+                        store.setWatched(bgmId: sid, upTo: remoteEp)
+                    }
+                    base["\(sid)"] = remoteEp
+                } else {
+                    // Still unresolved: refresh the queued
+                    // numbers, but neither import nor upload
+                    // this subject until the user chooses.
+                    let existing = conflicts[index]
+                    conflicts[index] = BangumiConflict(
+                        subjectId: sid, item: entry.item,
+                        localEpisode: localEp, remoteEpisode: remoteEp,
+                        localNewer: existing.localNewer)
+                }
+                continue
             }
             if localEp == remoteEp {
                 if remoteEp > 0 { store.setWatched(bgmId: sid, upTo: remoteEp) }
@@ -514,16 +840,28 @@ extension BangumiSync {
                 store.setWatched(bgmId: sid, upTo: remoteEp)
                 base["\(sid)"] = remoteEp
             } else if remoteEp == 0 {
-                await syncWatched(subjectId: sid, episodeNumber: localEp)
-                base["\(sid)"] = localEp
+                if await syncWatchedCore(subjectId: sid,
+                                         episodeNumber: localEp,
+                                         bypassConflictPause: false,
+                                         force: true, reportDone: false) {
+                    base["\(sid)"] = localEp
+                } else {
+                    allSucceeded = false
+                }
             } else if base["\(sid)"] == localEp {
                 // Only Bangumi changed since last sync: import.
                 store.setWatched(bgmId: sid, upTo: remoteEp)
                 base["\(sid)"] = remoteEp
             } else if base["\(sid)"] == remoteEp {
                 // Only local changed since last sync: upload.
-                await syncWatched(subjectId: sid, episodeNumber: localEp)
-                base["\(sid)"] = localEp
+                if await syncWatchedCore(subjectId: sid,
+                                         episodeNumber: localEp,
+                                         bypassConflictPause: false,
+                                         force: true, reportDone: false) {
+                    base["\(sid)"] = localEp
+                } else {
+                    allSucceeded = false
+                }
             } else {
                 let localDate = store.localRecordUpdated["\(sid)"]
                     .map { Date(timeIntervalSince1970: $0) }
@@ -535,18 +873,21 @@ extension BangumiSync {
                 } else {
                     localNewer = localDate != nil
                 }
-                if !conflicts.contains(where: { $0.subjectId == sid }) {
-                    conflicts.append(BangumiConflict(
-                        subjectId: sid, item: entry.item,
-                        localEpisode: localEp, remoteEpisode: remoteEp,
-                        localNewer: localNewer))
-                    conflictTotal = conflictResolved + conflicts.count
-                }
+                conflicts.append(BangumiConflict(
+                    subjectId: sid, item: entry.item,
+                    localEpisode: localEp, remoteEpisode: remoteEp,
+                    localNewer: localNewer))
+                conflictTotal = conflictResolved + conflicts.count
             }
         }
         baseline = base
         if conflicts.isEmpty {
-            if !statusIsError { markSyncDone() }
+            if allSucceeded && !statusIsError {
+                markSyncDone()
+            } else if !statusIsError {
+                setStatus("\(L.t("bangumiSyncFail"))：\(L.t("unknown"))",
+                          error: true)
+            }
         } else {
             setStatus(bangumiText(
                 "有 \(conflicts.count) 套紀錄衝突待處理",
@@ -565,8 +906,17 @@ extension BangumiSync {
             base["\(conflict.subjectId)"] = conflict.remoteEpisode
             baseline = base
         } else {
-            await syncWatched(subjectId: conflict.subjectId,
-                              episodeNumber: conflict.localEpisode)
+            // The one upload allowed during the conflict pause.
+            // If it fails the conflict stays queued and the
+            // baseline stays put, so the choice can be retried
+            // instead of being recorded as done.
+            guard await syncWatchedCore(
+                    subjectId: conflict.subjectId,
+                    episodeNumber: conflict.localEpisode,
+                    bypassConflictPause: true,
+                    force: true, reportDone: false) else {
+                return
+            }
             var base = baseline
             base["\(conflict.subjectId)"] = conflict.localEpisode
             baseline = base
@@ -574,7 +924,7 @@ extension BangumiSync {
         conflicts.removeAll { $0.subjectId == conflict.subjectId }
         conflictResolved += 1
         if conflicts.isEmpty {
-            if !statusIsError { markSyncDone() }
+            markSyncDone()
         } else {
             setStatus(bangumiText(
                 "尚有 \(conflicts.count) 套紀錄衝突待處理",
@@ -585,16 +935,32 @@ extension BangumiSync {
     }
 
     /// Periodic upload of completed records (every 5 minutes
-    /// while the app is open).
+    /// while the app is open). Paused while a conflict awaits
+    /// the user's choice, and subjects already agreed with
+    /// Bangumi at their latest episode are skipped.
     func periodicUpload(store: AppStore) async {
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 300_000_000_000)
-            guard isLoggedIn else { continue }
-            for (sidText, episodes) in store.watchedEpisodes {
-                guard let sid = Int(sidText), let maxEp = episodes.max()
+            guard isLoggedIn, !uploadsPaused else { continue }
+            var attempted = false
+            var allSucceeded = true
+            for sidText in store.watchedEpisodes.keys.sorted() {
+                guard let sid = Int(sidText), sid > 0,
+                      let maxEp = store.watchedEpisodes[sidText]?.max(),
+                      (1...10_000).contains(maxEp),
+                      (baseline[sidText] ?? 0) < maxEp
                 else { continue }
-                await syncWatched(subjectId: sid, episodeNumber: maxEp)
+                attempted = true
+                if await !syncWatchedCore(subjectId: sid,
+                                          episodeNumber: maxEp,
+                                          bypassConflictPause: false,
+                                          force: false,
+                                          reportDone: false) {
+                    allSucceeded = false
+                }
+                if uploadsPaused { break }
             }
+            if attempted && allSucceeded { markSyncDone() }
         }
     }
 }

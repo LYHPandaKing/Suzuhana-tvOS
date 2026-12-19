@@ -1,9 +1,426 @@
 import SwiftUI
 import UIKit
 import Security
-import Network
 import Darwin
 import Compression
+import ImageIO
+
+// MARK: - Bounded networking (Features only)
+//
+// Every response read in this file goes through FeatureNet:
+// bodies are accumulated by a delegate and the transfer is
+// cancelled as soon as a per-call byte cap is exceeded, so a
+// hostile or broken endpoint cannot grow memory without
+// limit. Redirects must stay on public HTTPS hosts, and an
+// Authorization header is stripped when a redirect leaves the
+// credential host(s) the caller named. (Net in App.swift has
+// no cap yet; that is outside this file.)
+
+enum FeatureNet {
+    /// Strict query-value encoding (Net.enc leaves &, =, +
+    /// etc. intact, which lets a title inject extra parameters).
+    static func enc(_ value: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return value.addingPercentEncoding(withAllowedCharacters: allowed)
+            ?? value
+    }
+
+    static func normalizedTitle(_ value: String) -> String {
+        value.lowercased().unicodeScalars
+            .filter { CharacterSet.alphanumerics.contains($0) }
+            .map(String.init).joined()
+    }
+
+    /// Exact match after case/punctuation/space normalisation.
+    /// Deliberately no fuzzy or first-result fallback: a wrong
+    /// show's logo/skip times are worse than none.
+    static func exactTitleMatch(candidates: [String],
+                                queries: [String]) -> Bool {
+        let wanted = Set(queries.map(normalizedTitle).filter { !$0.isEmpty })
+        guard !wanted.isEmpty else { return false }
+        return candidates.contains {
+            wanted.contains(normalizedTitle($0))
+        }
+    }
+
+    // MARK: Host validation
+
+    private static func ipv4Bytes(_ host: String) -> [UInt8]? {
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return nil }
+        var out: [UInt8] = []
+        for part in parts {
+            guard !part.isEmpty, part.count <= 3,
+                  part.allSatisfy({ $0.isNumber }),
+                  let value = UInt8(part) else { return nil }
+            out.append(value)
+        }
+        return out
+    }
+
+    private static func isPrivateIPv4(_ b: [UInt8]) -> Bool {
+        switch (b[0], b[1]) {
+        case (0, _), (10, _), (127, _): return true
+        case (169, 254): return true                    // link-local
+        case (172, 16...31): return true
+        case (192, 168): return true
+        case (198, 18...19): return true               // benchmarking
+        default:
+            if b[0] == 192 && b[1] == 0 && (b[2] == 0 || b[2] == 2) {
+                return true                            // special / TEST-NET-1
+            }
+            if b[0] == 198 && b[1] == 51 && b[2] == 100 { return true }
+            if b[0] == 203 && b[1] == 0 && b[2] == 113 { return true }
+            return b[0] >= 224                         // multicast / reserved
+        }
+    }
+
+    private static func ipv6Bytes(_ host: String) -> [UInt8]? {
+        var text = host.lowercased()
+        if text.hasPrefix("[") && text.hasSuffix("]") {
+            text = String(text.dropFirst().dropLast())
+        }
+        guard text.contains(":") else { return nil }
+        // IPv4-mapped tail, e.g. ::ffff:127.0.0.1
+        if let lastColon = text.lastIndex(of: ":"),
+           let v4 = ipv4Bytes(String(text[text.index(after: lastColon)...])) {
+            let head = String(text[..<lastColon])
+            let mapped = v4.map { String(format: "%02x", $0) }
+            text = head + ":" + mapped[0] + mapped[1]
+                + ":" + mapped[2] + mapped[3]
+        }
+        let halves = text.components(separatedBy: "::")
+        guard halves.count <= 2 else { return nil }
+        func groups(_ part: String) -> [UInt16]? {
+            if part.isEmpty { return [] }
+            var out: [UInt16] = []
+            for piece in part.split(separator: ":") {
+                guard piece.count <= 4,
+                      let value = UInt16(piece, radix: 16) else { return nil }
+                out.append(value)
+            }
+            return out
+        }
+        guard let left = groups(halves[0]) else { return nil }
+        var all: [UInt16]
+        if halves.count == 2 {
+            guard let right = groups(halves[1]),
+                  left.count + right.count < 8 else { return nil }
+            all = left + Array(repeating: 0,
+                               count: 8 - left.count - right.count) + right
+        } else {
+            guard left.count == 8 else { return nil }
+            all = left
+        }
+        return all.flatMap { [UInt8($0 >> 8), UInt8($0 & 0xff)] }
+    }
+
+    private static func isPrivateIPv6(_ b: [UInt8]) -> Bool {
+        if b.allSatisfy({ $0 == 0 }) { return true }               // ::
+        if b.dropLast().allSatisfy({ $0 == 0 }) && b[15] == 1 {
+            return true                                            // ::1
+        }
+        if b[0] == 0xfe && (b[1] & 0xc0) == 0x80 { return true }  // fe80::/10
+        if (b[0] & 0xfe) == 0xfc { return true }                  // fc00::/7
+        if b[0] == 0xff { return true }                           // multicast
+        if b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0d && b[3] == 0xb8 {
+            return true                                            // documentation
+        }
+        // IPv4-mapped ::ffff:a.b.c.d inherits the IPv4 verdict.
+        if b[0..<10].allSatisfy({ $0 == 0 }) && b[10] == 0xff && b[11] == 0xff {
+            return isPrivateIPv4(Array(b[12..<16]))
+        }
+        return false
+    }
+
+    /// True when the host is a literal private/reserved address,
+    /// a loopback name, or a numeric form that could smuggle one
+    /// (2130706433, 0x7f000001, 0177.0.0.1).
+    static func isPrivateOrLocalHost(_ rawHost: String) -> Bool {
+        var host = rawHost.lowercased()
+        if host.hasSuffix(".") { host = String(host.dropLast()) }
+        if host.isEmpty || host == "localhost"
+            || host.hasSuffix(".localhost") || host.hasSuffix(".local")
+            || host.hasSuffix(".internal") || host.hasSuffix(".home.arpa") {
+            return true
+        }
+        if let v4 = ipv4Bytes(host) { return isPrivateIPv4(v4) }
+        if host.contains(":") {
+            guard let v6 = ipv6Bytes(host) else { return true }
+            return isPrivateIPv6(v6)
+        }
+        // Single numeric/hex label or dotted numeric shorthand is
+        // an address in disguise, never a public hostname here.
+        let labels = host.split(separator: ".")
+        if labels.allSatisfy({ label in
+            !label.isEmpty && label.allSatisfy {
+                $0.isNumber || $0 == "x" || ("a"..."f").contains($0)
+            }
+        }) { return true }
+        return false
+    }
+
+    /// HTTPS URL with no embedded credentials and a host that is
+    /// not a private/local literal. Does not resolve DNS.
+    static func isPublicHTTPS(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              url.user == nil, url.password == nil,
+              let host = url.host, !host.isEmpty else { return false }
+        return !isPrivateOrLocalHost(host)
+    }
+
+    /// As above, plus every DNS answer must be a public address.
+    /// Blocking; call off the main actor. A check-then-connect
+    /// race (rebinding between this lookup and URLSession's own)
+    /// remains possible and cannot be closed without pinning.
+    static func resolvesToPublicHTTPS(_ url: URL) -> Bool {
+        guard isPublicHTTPS(url), let host = url.host else { return false }
+        if ipv4Bytes(host) != nil || host.contains(":") { return true }
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+        var result: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, "443", &hints, &result) == 0,
+              let first = result else { return false }
+        defer { freeaddrinfo(result) }
+        var sawAddress = false
+        var node: UnsafeMutablePointer<addrinfo>? = first
+        while let current = node {
+            if let addr = current.pointee.ai_addr {
+                switch Int32(addr.pointee.sa_family) {
+                case AF_INET:
+                    sawAddress = true
+                    let bytes = addr.withMemoryRebound(
+                        to: sockaddr_in.self, capacity: 1) { pointer in
+                        withUnsafeBytes(of: pointer.pointee.sin_addr) {
+                            Array($0.prefix(4))
+                        }
+                    }
+                    if bytes.count == 4 && isPrivateIPv4(bytes) {
+                        return false
+                    }
+                case AF_INET6:
+                    sawAddress = true
+                    let bytes = addr.withMemoryRebound(
+                        to: sockaddr_in6.self, capacity: 1) { pointer in
+                        withUnsafeBytes(of: pointer.pointee.sin6_addr) {
+                            Array($0.prefix(16))
+                        }
+                    }
+                    if bytes.count == 16 && isPrivateIPv6(bytes) {
+                        return false
+                    }
+                default:
+                    break
+                }
+            }
+            node = current.pointee.ai_next
+        }
+        return sawAddress
+    }
+
+    static func host(_ host: String, isWithin domains: [String]) -> Bool {
+        let lowered = host.lowercased()
+        return domains.contains {
+            lowered == $0 || lowered.hasSuffix("." + $0)
+        }
+    }
+
+    // MARK: Fetch
+
+    static func fetch(_ request: URLRequest, maxBytes: Int,
+                      credentialHosts: [String] = [])
+        async -> (Data, HTTPURLResponse)? {
+        let fetcher = BoundedFetcher(maxBytes: maxBytes,
+                                     credentialHosts: credentialHosts)
+        return await withTaskCancellationHandler(handler: {
+            fetcher.cancel()
+        }, operation: {
+            await fetcher.start(request)
+        })
+    }
+
+    /// JSON with a byte cap. `reachable` separates "the service
+    /// answered but had no match" (safe to negative-cache) from
+    /// a network failure (must not be cached as no-match).
+    static func json(_ urlString: String,
+                     headers: [String: String] = [:],
+                     maxBytes: Int = 2_000_000)
+        async -> (value: Any?, reachable: Bool) {
+        guard let url = URL(string: urlString), isPublicHTTPS(url)
+        else { return (nil, false) }
+        var request = URLRequest(url: url, timeoutInterval: 15)
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        request.setValue(Net.ua, forHTTPHeaderField: "User-Agent")
+        for (key, value) in headers {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        guard let (data, response) = await fetch(request,
+                                                 maxBytes: maxBytes)
+        else { return (nil, false) }
+        guard (200..<300).contains(response.statusCode) else {
+            // A 404 from a mapping service is a definitive
+            // no-match; 5xx / rate limits are not.
+            return (nil, response.statusCode == 404)
+        }
+        guard let value = try? JSONSerialization.jsonObject(with: data)
+        else { return (nil, false) }
+        return (value, true)
+    }
+}
+
+private final class BoundedFetcher: NSObject, URLSessionDataDelegate {
+    private let maxBytes: Int
+    private let credentialHosts: [String]
+    private let lock = NSLock()
+    private var data = Data()
+    private var response: HTTPURLResponse?
+    private var continuation: CheckedContinuation<(Data, HTTPURLResponse)?, Never>?
+    private var finished = false
+    private var cancelled = false
+    private var task: URLSessionDataTask?
+    private var session: URLSession?
+
+    init(maxBytes: Int, credentialHosts: [String]) {
+        self.maxBytes = maxBytes
+        self.credentialHosts = credentialHosts
+    }
+
+    func start(_ request: URLRequest) async -> (Data, HTTPURLResponse)? {
+        await withCheckedContinuation { cont in
+            lock.lock()
+            if cancelled {
+                lock.unlock()
+                cont.resume(returning: nil)
+                return
+            }
+            continuation = cont
+            let config = URLSessionConfiguration.ephemeral
+            config.timeoutIntervalForRequest = request.timeoutInterval
+            config.timeoutIntervalForResource = max(30, request.timeoutInterval * 2)
+            let session = URLSession(configuration: config,
+                                     delegate: self, delegateQueue: nil)
+            self.session = session
+            let task = session.dataTask(with: request)
+            self.task = task
+            lock.unlock()
+            task.resume()
+        }
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let task = self.task
+        lock.unlock()
+        task?.cancel()
+        finish(nil)
+    }
+
+    private func finish(_ result: (Data, HTTPURLResponse)?) {
+        lock.lock()
+        guard !finished else { lock.unlock(); return }
+        finished = true
+        let cont = continuation
+        continuation = nil
+        let session = self.session
+        self.session = nil
+        task = nil
+        lock.unlock()
+        session?.invalidateAndCancel()
+        cont?.resume(returning: result)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard let http = response as? HTTPURLResponse else {
+            completionHandler(.cancel)
+            finish(nil)
+            return
+        }
+        if http.expectedContentLength > Int64(maxBytes) {
+            completionHandler(.cancel)
+            finish(nil)
+            return
+        }
+        lock.lock()
+        self.response = http
+        lock.unlock()
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive chunk: Data) {
+        lock.lock()
+        data.append(chunk)
+        let overLimit = data.count > maxBytes
+        lock.unlock()
+        if overLimit {
+            dataTask.cancel()
+            finish(nil)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didCompleteWithError error: Error?) {
+        lock.lock()
+        let result: (Data, HTTPURLResponse)? =
+            (error == nil && !cancelled)
+                ? response.map { (data, $0) } : nil
+        lock.unlock()
+        finish(result)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        guard let url = request.url, FeatureNet.isPublicHTTPS(url),
+              let host = url.host else {
+            // Refuse the redirect; the 3xx response is delivered
+            // instead and callers reject non-200 statuses.
+            completionHandler(nil)
+            return
+        }
+        var next = request
+        if !FeatureNet.host(host, isWithin: credentialHosts) {
+            next.setValue(nil, forHTTPHeaderField: "Authorization")
+        }
+        completionHandler(next)
+    }
+}
+
+/// Negative-cache expiry shared by the logo / AniSkip lookups:
+/// a no-match is remembered for a week, not forever, and a
+/// network failure is never stored as a no-match.
+enum LookupCache {
+    static let negativeTTL: TimeInterval = 7 * 24 * 3600
+    static let positiveTTL: TimeInterval = 90 * 24 * 3600
+
+    static func read(_ key: String, entry: String) -> (value: String, fresh: Bool)? {
+        let values = (UserDefaults.standard.dictionary(forKey: key)
+                      as? [String: String]) ?? [:]
+        let expiries = (UserDefaults.standard.dictionary(forKey: key + "Expiry")
+                        as? [String: Double]) ?? [:]
+        guard let value = values[entry] else { return nil }
+        let expiry = expiries[entry] ?? 0
+        return (value, expiry > Date().timeIntervalSince1970)
+    }
+
+    static func write(_ key: String, entry: String, value: String,
+                      ttl: TimeInterval) {
+        var values = (UserDefaults.standard.dictionary(forKey: key)
+                      as? [String: String]) ?? [:]
+        var expiries = (UserDefaults.standard.dictionary(forKey: key + "Expiry")
+                        as? [String: Double]) ?? [:]
+        values[entry] = value
+        expiries[entry] = Date().timeIntervalSince1970 + ttl
+        UserDefaults.standard.set(values, forKey: key)
+        UserDefaults.standard.set(expiries, forKey: key + "Expiry")
+    }
+}
 
 // MARK: - AniSkip (opening / ending skip times)
 //
@@ -23,71 +440,116 @@ struct SkipInterval: Equatable {
 }
 
 enum AniSkip {
-    private static var cache: [String: Int] {
-        get {
-            (UserDefaults.standard.dictionary(forKey: "malIdCache") as? [String: Int]) ?? [:]
+    /// Kitsu candidate titles for exact matching.
+    static func kitsuTitles(_ entry: [String: Any]) -> [String] {
+        let attributes = entry["attributes"] as? [String: Any] ?? [:]
+        var titles: [String] = []
+        if let dict = attributes["titles"] as? [String: Any] {
+            titles += dict.values.compactMap { $0 as? String }
         }
-        set { UserDefaults.standard.set(newValue, forKey: "malIdCache") }
+        if let canonical = attributes["canonicalTitle"] as? String {
+            titles.append(canonical)
+        }
+        if let abbreviated = attributes["abbreviatedTitles"] as? [String] {
+            titles += abbreviated
+        }
+        return titles
     }
 
     static func malId(bgmId: Int, japaneseTitle: String,
                       showTitle: String) async -> Int? {
         let key = "\(bgmId)"
-        if bgmId > 0, let cached = cache[key] { return cached > 0 ? cached : nil }
-        let query = japaneseTitle.isEmpty ? showTitle : japaneseTitle
-        var found: Int?
-        // Kitsu -> ani.zip mappings.
-        if let obj = await Net.json(
-            "https://kitsu.io/api/edge/anime?filter%5Btext%5D=\(Net.enc(query))&page%5Blimit%5D=5",
-            headers: ["Accept": "application/vnd.api+json"]) as? [String: Any],
-           let data = obj["data"] as? [[String: Any]], !data.isEmpty {
-            let pick = data.first { entry in
-                let titles = (entry["attributes"] as? [String: Any])?["titles"]
-                    as? [String: Any]
-                return (titles?["ja_jp"] as? String) == query
-                    || (titles?["en_jp"] as? String) == query
-            } ?? data[0]
-            if let kitsuId = pick["id"] as? String,
-               let map = await Net.json(
-                "https://api.ani.zip/mappings?kitsu_id=\(kitsuId)") as? [String: Any],
-               let mappings = map["mappings"] as? [String: Any] {
-                if let mal = mappings["mal_id"] as? Int { found = mal }
-                else if let mal = (mappings["mal_id"] as? String).flatMap(Int.init) {
-                    found = mal
-                }
-            }
+        if bgmId > 0, let hit = LookupCache.read("malIdCacheV2", entry: key),
+           hit.fresh {
+            let cached = Int(hit.value) ?? 0
+            return cached > 0 ? cached : nil
         }
-        // Fallback: Jikan (MyAnimeList) title search.
-        if found == nil,
-           let obj = await Net.json(
-            "https://api.jikan.moe/v4/anime?q=\(Net.enc(query))&limit=5")
-            as? [String: Any],
-           let data = obj["data"] as? [[String: Any]], !data.isEmpty {
-            let pick = data.first {
-                ($0["title_japanese"] as? String) == query
-            } ?? data[0]
-            found = pick["mal_id"] as? Int
+        let queries = [japaneseTitle, showTitle]
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        var uniqueQueries: [String] = []
+        for query in queries where !uniqueQueries.contains(query) {
+            uniqueQueries.append(query)
+        }
+        guard !uniqueQueries.isEmpty else { return nil }
+        var found: Int?
+        var sawResponse = false
+        var sawFailure = false
+        // Kitsu -> ani.zip mappings. Only an exact (normalised)
+        // title match is accepted; never the first result.
+        for query in uniqueQueries where found == nil {
+            let (obj, reachable) = await FeatureNet.json(
+                "https://kitsu.io/api/edge/anime?filter%5Btext%5D=\(FeatureNet.enc(query))&page%5Blimit%5D=5",
+                headers: ["Accept": "application/vnd.api+json"])
+            sawResponse = sawResponse || reachable
+            sawFailure = sawFailure || !reachable
+            guard let obj = obj as? [String: Any],
+                  let data = obj["data"] as? [[String: Any]] else { continue }
+            guard let pick = data.first(where: {
+                FeatureNet.exactTitleMatch(candidates: kitsuTitles($0),
+                                           queries: uniqueQueries)
+            }), let kitsuId = pick["id"] as? String,
+                  kitsuId.allSatisfy({ $0.isNumber }) else { continue }
+            let (mapObj, mapReachable) = await FeatureNet.json(
+                "https://api.ani.zip/mappings?kitsu_id=\(kitsuId)")
+            sawResponse = sawResponse || mapReachable
+            sawFailure = sawFailure || !mapReachable
+            guard let map = mapObj as? [String: Any],
+                  let mappings = map["mappings"] as? [String: Any]
+            else { continue }
+            if let mal = mappings["mal_id"] as? Int, mal > 0 { found = mal }
+            else if let mal = (mappings["mal_id"] as? String).flatMap(Int.init),
+                    mal > 0 { found = mal }
+        }
+        // Fallback: Jikan (MyAnimeList) title search, same rule.
+        for query in uniqueQueries where found == nil {
+            let (obj, reachable) = await FeatureNet.json(
+                "https://api.jikan.moe/v4/anime?q=\(FeatureNet.enc(query))&limit=5")
+            sawResponse = sawResponse || reachable
+            sawFailure = sawFailure || !reachable
+            guard let obj = obj as? [String: Any],
+                  let data = obj["data"] as? [[String: Any]] else { continue }
+            let pick = data.first { entry in
+                var titles = [entry["title"] as? String,
+                              entry["title_english"] as? String,
+                              entry["title_japanese"] as? String]
+                    .compactMap { $0 }
+                titles += (entry["title_synonyms"] as? [String]) ?? []
+                return FeatureNet.exactTitleMatch(candidates: titles,
+                                                  queries: uniqueQueries)
+            }
+            if let mal = pick?["mal_id"] as? Int, mal > 0 { found = mal }
         }
         if bgmId > 0 {
-            var c = cache
-            c[key] = found ?? 0
-            cache = c
+            if let found {
+                LookupCache.write("malIdCacheV2", entry: key,
+                                  value: "\(found)",
+                                  ttl: LookupCache.positiveTTL)
+            } else if sawResponse && !sawFailure {
+                // Definitive no-match only; a network failure
+                // must not poison the cache.
+                LookupCache.write("malIdCacheV2", entry: key, value: "0",
+                                  ttl: LookupCache.negativeTTL)
+            }
         }
         return found
     }
 
     static func skipTimes(malId: Int, episode: Int) async -> [SkipInterval] {
+        guard malId > 0, episode > 0 else { return [] }
         let url = "https://api.aniskip.com/v2/skip-times/\(malId)/\(episode)"
             + "?types%5B%5D=op&types%5B%5D=ed"
             + "&types%5B%5D=mixed-op&types%5B%5D=mixed-ed&episodeLength=0"
-        guard let obj = await Net.json(url) as? [String: Any],
+        let (obj, _) = await FeatureNet.json(url, maxBytes: 1_000_000)
+        guard let obj = obj as? [String: Any],
               (obj["found"] as? Bool) == true,
               let results = obj["results"] as? [[String: Any]] else { return [] }
         return results.compactMap { r in
             guard let interval = r["interval"] as? [String: Any],
                   let start = (interval["startTime"] as? NSNumber)?.doubleValue,
                   let end = (interval["endTime"] as? NSNumber)?.doubleValue,
-                  end > start else { return nil }
+                  start.isFinite, end.isFinite,
+                  start >= 0, end > start, end < 24 * 3600 else { return nil }
             let type = r["skipType"] as? String ?? ""
             return SkipInterval(
                 start: start, end: end,
@@ -96,111 +558,58 @@ enum AniSkip {
         }.sorted { $0.start < $1.start }
     }
 
-    static func fetch(bgmId: Int, japaneseTitle: String, showTitle: String,
-                      episode: Int) async -> [SkipInterval] {
-        guard episode > 0,
-              let mal = await malId(bgmId: bgmId,
-                                    japaneseTitle: japaneseTitle,
-                                    showTitle: showTitle) else { return [] }
-        return await skipTimes(malId: mal, episode: episode)
-    }
-}
-
-// MARK: - Title logo (clearlogo)
-//
-// Free, no key: title -> Kitsu -> api.ani.zip/mappings ->
-// images[Clearlogo] (TVDB artwork republished by ani.zip;
-// verified live 2026-12-19, Frieren). ani.zip carries one
-// logo with no language tag (usually the Japanese logo).
-// AniList/Kitsu/Bangumi themselves have cover/banner only,
-// no clearlogo. Language-specific logos need a key:
-// TMDB /tv/{id}/images logos carry iso_639_1, fanart.tv
-// hdtvlogo carries lang; both keys are free but personal,
-// so they are optional settings stored in the Keychain.
-// With a key, the logo follows the app language
-// (zh -> en -> ja, en -> ja -> zh, ja -> en -> zh);
-// without one, the ani.zip logo is the fallback. No logo
-// at all means text only, no empty space reserved.
-
-enum AnimeLogo {
-    private static func keychain(_ service: String) -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: "apiKey",
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
-    }
-    private static func setKeychain(_ service: String, _ value: String?) {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: "apiKey",
-        ]
-        SecItemDelete(query as CFDictionary)
-        guard let value, !value.isEmpty,
-              let data = value.data(using: .utf8) else { return }
-        var attrs = query
-        attrs[kSecValueData as String] = data
-        SecItemAdd(attrs as CFDictionary, nil)
-    }
-    static var tmdbKey: String? {
-        get { keychain("com.suzuhana.tv.tmdb") }
-        set { setKeychain("com.suzuhana.tv.tmdb", newValue) }
-    }
-    static var fanartKey: String? {
-        get { keychain("com.suzuhana.tv.fanart") }
-        set { setKeychain("com.suzuhana.tv.fanart", newValue) }
-    }
-
-    private static var langPrefs: [String] {
-        switch L.lang {
-        case .zhHant, .zhHans: return ["zh", "en", "ja"]
-        case .en: return ["en", "ja", "zh"]
-        case .ja: return ["ja", "en", "zh"]
-        }
-    }
-
     static func fetch(bgmId: Int, japaneseTitle: String,
                       showTitle: String) async -> URL? {
-        let cacheKey = "logoCache"
+        let cacheKey = "logoCacheV2"
         let entryKey = "\(bgmId)-\(L.lang.rawValue)-\(tmdbKey == nil ? 0 : 1)\(fanartKey == nil ? 0 : 1)"
-        var cache = (UserDefaults.standard.dictionary(forKey: cacheKey)
-                     as? [String: String]) ?? [:]
-        if bgmId > 0, let hit = cache[entryKey] {
-            return hit.isEmpty ? nil : URL(string: hit)
+        if bgmId > 0, let hit = LookupCache.read(cacheKey, entry: entryKey),
+           hit.fresh {
+            return hit.value.isEmpty ? nil : URL(string: hit.value)
         }
-        let query = japaneseTitle.isEmpty ? showTitle : japaneseTitle
+        let queries = [japaneseTitle, showTitle]
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        var uniqueQueries: [String] = []
+        for query in queries where !uniqueQueries.contains(query) {
+            uniqueQueries.append(query)
+        }
         var found: String?
-        if !query.isEmpty,
-           let obj = await Net.json(
-            "https://kitsu.io/api/edge/anime?filter%5Btext%5D=\(Net.enc(query))&page%5Blimit%5D=5",
-            headers: ["Accept": "application/vnd.api+json"]) as? [String: Any],
-           let data = obj["data"] as? [[String: Any]], !data.isEmpty {
-            let pick = data.first { entry in
-                let titles = (entry["attributes"] as? [String: Any])?["titles"]
-                    as? [String: Any]
-                return (titles?["ja_jp"] as? String) == query
-                    || (titles?["en_jp"] as? String) == query
-                    || (titles?["en"] as? String) == query
-            } ?? data[0]
-            if let kitsuId = pick["id"] as? String,
-               let map = await Net.json(
+        var sawResponse = false
+        var sawFailure = false
+        // Only an exact (normalised) title match is accepted;
+        // never the first Kitsu result.
+        for query in uniqueQueries where found == nil {
+            let (obj, reachable) = await FeatureNet.json(
+                "https://kitsu.io/api/edge/anime?filter%5Btext%5D=\(FeatureNet.enc(query))&page%5Blimit%5D=5",
+                headers: ["Accept": "application/vnd.api+json"])
+            sawResponse = sawResponse || reachable
+            sawFailure = sawFailure || !reachable
+            guard let obj = obj as? [String: Any],
+                  let data = obj["data"] as? [[String: Any]],
+                  let pick = data.first(where: {
+                      FeatureNet.exactTitleMatch(
+                          candidates: AniSkip.kitsuTitles($0),
+                          queries: uniqueQueries)
+                  }),
+                  let kitsuId = pick["id"] as? String,
+                  kitsuId.allSatisfy({ $0.isNumber }) else { continue }
+            let (mapObj, mapReachable) = await FeatureNet.json(
                 "https://api.ani.zip/mappings?kitsu_id=\(kitsuId)")
-                as? [String: Any] {
-                let mappings = map["mappings"] as? [String: Any] ?? [:]
-                // Language-specific logo via optional TMDB key.
-                if found == nil, let key = tmdbKey,
-                   let tmdbId = (mappings["themoviedb_id"] as? String)
-                    ?? (mappings["themoviedb_id"] as? Int).map(String.init),
-                   let imgs = await Net.json(
-                    "https://api.themoviedb.org/3/tv/\(tmdbId)/images?api_key=\(key)&include_image_language=zh,en,ja,null")
-                    as? [String: Any],
+            sawResponse = sawResponse || mapReachable
+            sawFailure = sawFailure || !mapReachable
+            guard let map = mapObj as? [String: Any] else { continue }
+            let mappings = map["mappings"] as? [String: Any] ?? [:]
+            // Language-specific logo via optional TMDB key. The
+            // key goes only to api.themoviedb.org (fixed host).
+            if found == nil, let key = tmdbKey,
+               let tmdbId = (mappings["themoviedb_id"] as? String)
+                ?? (mappings["themoviedb_id"] as? Int).map(String.init),
+               !tmdbId.isEmpty, tmdbId.allSatisfy({ $0.isNumber }) {
+                let (imgsObj, imgsReachable) = await FeatureNet.json(
+                    "https://api.themoviedb.org/3/tv/\(tmdbId)/images?api_key=\(FeatureNet.enc(key))&include_image_language=zh,en,ja,null")
+                sawResponse = sawResponse || imgsReachable
+                sawFailure = sawFailure || !imgsReachable
+                if let imgs = imgsObj as? [String: Any],
                    let logos = imgs["logos"] as? [[String: Any]] {
                     for lang in langPrefs + [""] {
                         let pool = logos.filter {
@@ -209,19 +618,25 @@ enum AnimeLogo {
                             (($0["vote_average"] as? NSNumber)?.doubleValue ?? 0)
                                 > (($1["vote_average"] as? NSNumber)?.doubleValue ?? 0)
                         }
-                        if let path = pool.first?["file_path"] as? String {
+                        if let path = pool.first?["file_path"] as? String,
+                           path.hasPrefix("/"), !path.contains("..") {
                             found = "https://image.tmdb.org/t/p/w500\(path)"
                             break
                         }
                     }
                 }
-                // Language-specific logo via optional fanart.tv key.
-                if found == nil, let key = fanartKey,
-                   let tvdbId = (mappings["thetvdb_id"] as? Int).map(String.init)
-                    ?? (mappings["thetvdb_id"] as? String),
-                   let art = await Net.json(
-                    "https://webservice.fanart.tv/v3/tv/\(tvdbId)?api_key=\(key)")
-                    as? [String: Any] {
+            }
+            // Language-specific logo via optional fanart.tv key.
+            // The key goes only to webservice.fanart.tv.
+            if found == nil, let key = fanartKey,
+               let tvdbId = (mappings["thetvdb_id"] as? Int).map(String.init)
+                ?? (mappings["thetvdb_id"] as? String),
+               !tvdbId.isEmpty, tvdbId.allSatisfy({ $0.isNumber }) {
+                let (artObj, artReachable) = await FeatureNet.json(
+                    "https://webservice.fanart.tv/v3/tv/\(tvdbId)?api_key=\(FeatureNet.enc(key))")
+                sawResponse = sawResponse || artReachable
+                sawFailure = sawFailure || !artReachable
+                if let art = artObj as? [String: Any] {
                     let logos = ((art["hdtvlogo"] as? [[String: Any]]) ?? [])
                         + ((art["clearlogo"] as? [[String: Any]]) ?? [])
                     for lang in langPrefs + [""] {
@@ -233,18 +648,32 @@ enum AnimeLogo {
                         }
                     }
                 }
-                // Free fallback: ani.zip clearlogo.
-                if found == nil,
-                   let images = map["images"] as? [[String: Any]] {
-                    found = images.first {
-                        ($0["coverType"] as? String) == "Clearlogo"
-                    }?["url"] as? String
-                }
             }
+            // Free fallback: ani.zip clearlogo.
+            if found == nil,
+               let images = map["images"] as? [[String: Any]] {
+                found = images.first {
+                    ($0["coverType"] as? String) == "Clearlogo"
+                }?["url"] as? String
+            }
+            // An exact show was identified; a second query would
+            // only re-find the same show, so stop either way.
+            break
+        }
+        // Only public HTTPS logo URLs are used or cached.
+        if let candidate = found,
+           let url = URL(string: candidate),
+           !FeatureNet.isPublicHTTPS(url) {
+            found = nil
         }
         if bgmId > 0 {
-            cache[entryKey] = found ?? ""
-            UserDefaults.standard.set(cache, forKey: cacheKey)
+            if let found {
+                LookupCache.write(cacheKey, entry: entryKey, value: found,
+                                  ttl: LookupCache.positiveTTL)
+            } else if sawResponse && !sawFailure {
+                LookupCache.write(cacheKey, entry: entryKey, value: "",
+                                  ttl: LookupCache.negativeTTL)
+            }
         }
         return found.flatMap(URL.init(string:))
     }
@@ -294,13 +723,34 @@ struct AnimeLogoView: View {
             image = hit
             return
         }
-        guard let (data, _) = try? await URLSession.shared.data(from: url),
+        guard FeatureNet.isPublicHTTPS(url) else { return }
+        var request = URLRequest(url: url, timeoutInterval: 15)
+        request.setValue(Net.ua, forHTTPHeaderField: "User-Agent")
+        guard let (data, response) = await FeatureNet.fetch(
+                request, maxBytes: 5_000_000),
+              (200..<300).contains(response.statusCode),
+              Self.dimensionsAreSane(data),
               let loaded = UIImage(data: data) else { return }
         let trimmed = await Task.detached(priority: .userInitiated) {
             Self.trimTransparentMargins(loaded)
         }.value
         Self.cache.setObject(trimmed, forKey: url as NSURL)
         if !Task.isCancelled { image = trimmed }
+    }
+
+    /// Reject decompression bombs before decoding: the byte
+    /// cap alone does not bound pixel dimensions, and trimming
+    /// allocates width x height x 4 bytes.
+    private static func dimensionsAreSane(_ data: Data) -> Bool {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil)
+                as NSDictionary?,
+              let width = (properties[kCGImagePropertyPixelWidth]
+                           as? NSNumber)?.intValue,
+              let height = (properties[kCGImagePropertyPixelHeight]
+                            as? NSNumber)?.intValue else { return false }
+        return width > 0 && height > 0 && width <= 4096 && height <= 4096
+            && width * height <= 16_000_000
     }
 
     /// Crop away fully transparent margins (alpha bounding
@@ -352,7 +802,13 @@ struct SubtitleCue: Equatable {
 }
 
 enum SubtitleParser {
+    /// Hard caps so a hostile subtitle file cannot exhaust
+    /// memory or stall the overlay with millions of cues.
+    static let maxInputCharacters = 5_000_000
+    static let maxCues = 30_000
+
     static func parse(_ raw: String) -> [SubtitleCue] {
+        guard raw.count <= maxInputCharacters else { return [] }
         if raw.contains("[Events]") || raw.contains("Dialogue:") {
             return parseASS(raw)
         }
@@ -414,8 +870,10 @@ enum SubtitleParser {
                   let end = time(String(sides[1].split(separator: " ").first ?? ""))
             else { continue }
             let text = stripTags(lines[(timeIndex + 1)...].joined(separator: "\n"))
-            if !text.isEmpty {
+            if !text.isEmpty, start.isFinite, end.isFinite,
+               start >= 0, end >= start, end < 24 * 3600 {
                 cues.append(SubtitleCue(start: start, end: end, text: text))
+                if cues.count >= maxCues { break }
             }
         }
         return cues.sorted { $0.start < $1.start }
@@ -433,8 +891,10 @@ enum SubtitleParser {
                   let start = time(fields[1]),
                   let end = time(fields[2]) else { continue }
             let text = stripTags(fields[9])
-            if !text.isEmpty {
+            if !text.isEmpty, start.isFinite, end.isFinite,
+               start >= 0, end >= start, end < 24 * 3600 {
                 cues.append(SubtitleCue(start: start, end: end, text: text))
+                if cues.count >= maxCues { break }
             }
         }
         return cues.sorted { $0.start < $1.start }
@@ -485,19 +945,28 @@ enum Jimaku {
         }
     }
 
+    /// The API key is only ever sent to jimaku.cc itself
+    /// (including subdomains). File URLs returned by the API
+    /// may point at a CDN: those are fetched over public HTTPS
+    /// WITHOUT the key, and redirects leaving jimaku.cc have
+    /// the Authorization header stripped by FeatureNet.
+    private static let credentialHosts = ["jimaku.cc"]
+
     private static func request(_ path: String) async -> Any? {
         guard let key = apiKey, let url = URL(string: "https://jimaku.cc\(path)")
         else { return nil }
         var req = URLRequest(url: url, timeoutInterval: 15)
         req.setValue(key, forHTTPHeaderField: "Authorization")
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              (resp as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        guard let (data, resp) = await FeatureNet.fetch(
+                req, maxBytes: 2_000_000,
+                credentialHosts: credentialHosts),
+              resp.statusCode == 200 else { return nil }
         return try? JSONSerialization.jsonObject(with: data)
     }
 
     static func search(_ query: String) async -> [Entry] {
         guard let list = await request(
-            "/api/entries/search?query=\(Net.enc(query))") as? [[String: Any]]
+            "/api/entries/search?query=\(FeatureNet.enc(query))") as? [[String: Any]]
         else { return [] }
         return list.compactMap { raw in
             guard let id = raw["id"] as? Int else { return nil }
@@ -522,11 +991,24 @@ enum Jimaku {
     static func download(_ file: FileItem) async -> String? {
         let full = file.url.hasPrefix("http")
             ? file.url : "https://jimaku.cc\(file.url)"
-        guard let key = apiKey, let url = URL(string: full) else { return nil }
+        guard let url = URL(string: full),
+              FeatureNet.isPublicHTTPS(url),
+              let host = url.host else { return nil }
+        // Refuse hosts resolving into the LAN, even when the
+        // API response (or a compromised mirror) suggests one.
+        let publicHost = await Task.detached(priority: .userInitiated) {
+            FeatureNet.resolvesToPublicHTTPS(url)
+        }.value
+        guard publicHost else { return nil }
         var req = URLRequest(url: url, timeoutInterval: 20)
-        req.setValue(key, forHTTPHeaderField: "Authorization")
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              (resp as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        if let key = apiKey,
+           FeatureNet.host(host, isWithin: credentialHosts) {
+            req.setValue(key, forHTTPHeaderField: "Authorization")
+        }
+        guard let (data, resp) = await FeatureNet.fetch(
+                req, maxBytes: 5_000_000,
+                credentialHosts: credentialHosts),
+              resp.statusCode == 200 else { return nil }
         return SubtitleParser.decode(data)
     }
 }
@@ -555,7 +1037,26 @@ enum ASSRT {
     }
 
     private static let service = "com.suzuhana.tv.assrt"
-    private static var lastRequest = Date.distantPast
+
+    /// Serialises the free-quota pacing. Each caller reserves
+    /// the next 12-second slot before suspending, so concurrent
+    /// searches queue instead of all reading the same
+    /// last-request time and firing together (the old static
+    /// Date was also a data race).
+    private actor Pacer {
+        private var nextSlot = Date.distantPast
+        func waitTurn() async {
+            let now = Date()
+            let slot = max(now, nextSlot)
+            nextSlot = slot.addingTimeInterval(12)
+            let delay = slot.timeIntervalSince(now)
+            if delay > 0 {
+                try? await Task.sleep(
+                    nanoseconds: UInt64(delay * 1_000_000_000))
+            }
+        }
+    }
+    private static let pacer = Pacer()
 
     static var token: String? {
         get {
@@ -589,19 +1090,20 @@ enum ASSRT {
     /// One API call with client-side pacing for the free quota.
     private static func request(_ path: String) async -> ([String: Any]?, String?) {
         guard let token else { return (nil, L.t("assrtNoToken")) }
-        let wait = 12 - Date().timeIntervalSince(lastRequest)
-        if wait > 0 {
-            try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
-        }
-        lastRequest = Date()
+        await pacer.waitTurn()
+        guard !Task.isCancelled else { return (nil, L.t("assrtNoResult")) }
         let sep = path.contains("?") ? "&" : "?"
-        guard let url = URL(string: "https://api.assrt.net/v1\(path)\(sep)token=\(Net.enc(token))")
+        // The ASSRT API only accepts the token as a query
+        // parameter; it goes solely to api.assrt.net (fixed
+        // host) and redirects must stay on public HTTPS.
+        guard let url = URL(string: "https://api.assrt.net/v1\(path)\(sep)token=\(FeatureNet.enc(token))")
         else { return (nil, L.t("assrtNoResult")) }
         var req = URLRequest(url: url, timeoutInterval: 20)
         req.setValue(Net.ua, forHTTPHeaderField: "User-Agent")
-        guard let (data, resp) = try? await URLSession.shared.data(for: req)
+        guard let (data, resp) = await FeatureNet.fetch(
+                req, maxBytes: 2_000_000)
         else { return (nil, L.t("assrtNoResult")) }
-        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        let code = resp.statusCode
         if code == 429 { return (nil, "ASSRT: HTTP 429") }
         guard let obj = (try? JSONSerialization.jsonObject(with: data))
             as? [String: Any] else {
@@ -623,7 +1125,7 @@ enum ASSRT {
 
     static func search(_ query: String) async -> ([Entry], String?) {
         let (obj, error) = await request(
-            "/sub/search?q=\(Net.enc(query))&cnt=20")
+            "/sub/search?q=\(FeatureNet.enc(query))&cnt=20")
         guard let obj else { return ([], error) }
         let entries = subs(obj).compactMap { raw -> Entry? in
             guard let id = (raw["id"] as? NSNumber)?.intValue else { return nil }
@@ -662,11 +1164,19 @@ enum ASSRT {
     }
 
     static func download(_ file: FileItem) async -> Data? {
-        guard let url = URL(string: file.url) else { return nil }
+        // File URLs come from the API response: public HTTPS
+        // only, no LAN targets, bounded body (subtitle packs).
+        guard let url = URL(string: file.url),
+              FeatureNet.isPublicHTTPS(url) else { return nil }
+        let publicHost = await Task.detached(priority: .userInitiated) {
+            FeatureNet.resolvesToPublicHTTPS(url)
+        }.value
+        guard publicHost else { return nil }
         var req = URLRequest(url: url, timeoutInterval: 60)
         req.setValue(Net.ua, forHTTPHeaderField: "User-Agent")
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              (resp as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        guard let (data, resp) = await FeatureNet.fetch(
+                req, maxBytes: 25_000_000),
+              resp.statusCode == 200 else { return nil }
         return data
     }
 }
@@ -691,13 +1201,24 @@ enum ZipReader {
             && data[2] == 0x72 && data[3] == 0x21
     }
 
+    /// Total uncompressed cap across the whole pack, plus
+    /// per-entry and entry-count caps. Declared sizes are
+    /// checked before anything is inflated, so a zip bomb is
+    /// rejected from its central directory alone. Only
+    /// subtitle files are extracted at all.
+    static let maxTotalUncompressed = 20_000_000
+    static let maxEntryUncompressed = 5_000_000
+    static let maxEntries = 200
+
     static func entries(_ data: Data) -> [Entry] {
+        guard data.count <= 25_000_000 else { return [] }
         let bytes = [UInt8](data)
         func u16(_ i: Int) -> Int {
-            i + 1 < bytes.count ? Int(bytes[i]) | Int(bytes[i + 1]) << 8 : 0
+            i >= 0 && i + 1 < bytes.count
+                ? Int(bytes[i]) | Int(bytes[i + 1]) << 8 : 0
         }
         func u32(_ i: Int) -> Int {
-            i + 3 < bytes.count
+            i >= 0 && i + 3 < bytes.count
                 ? Int(bytes[i]) | Int(bytes[i + 1]) << 8
                     | Int(bytes[i + 2]) << 16 | Int(bytes[i + 3]) << 24 : 0
         }
@@ -713,13 +1234,15 @@ enum ZipReader {
         }
         guard eocd >= 0 else { return [] }
         let count = u16(eocd + 10)
+        guard count <= maxEntries else { return [] }
         var offset = u32(eocd + 16)
         var out: [Entry] = []
+        var totalUncompressed = 0
         for _ in 0..<count {
-            guard offset + 46 <= bytes.count,
+            guard offset >= 0, offset + 46 <= bytes.count,
                   bytes[offset] == 0x50, bytes[offset + 1] == 0x4B,
                   bytes[offset + 2] == 0x01, bytes[offset + 3] == 0x02
-            else { break }
+            else { return [] }
             let method = u16(offset + 10)
             let compressedSize = u32(offset + 20)
             let uncompressedSize = u32(offset + 24)
@@ -728,24 +1251,42 @@ enum ZipReader {
             let commentLength = u16(offset + 32)
             let localOffset = u32(offset + 42)
             let nameStart = offset + 46
-            let nameData = Data(bytes[nameStart..<min(bytes.count, nameStart + nameLength)])
+            guard nameLength > 0, nameLength <= 1024,
+                  nameStart + nameLength <= bytes.count else { return [] }
+            let nameData = Data(bytes[nameStart..<(nameStart + nameLength)])
             let name = SubtitleParser.decode(nameData) ?? ""
             offset = nameStart + nameLength + extraLength + commentLength
-            // Local header: skip to the compressed payload.
-            guard localOffset + 30 <= bytes.count,
-                  bytes[localOffset] == 0x50, bytes[localOffset + 1] == 0x4B
+            guard offset <= bytes.count else { return [] }
+            if name.hasSuffix("/") { continue }
+            let lower = name.lowercased()
+            guard lower.hasSuffix(".srt") || lower.hasSuffix(".ass")
+                    || lower.hasSuffix(".vtt") || lower.hasSuffix(".ssa")
             else { continue }
+            // Zip64 sentinel sizes (0xFFFFFFFF) exceed these caps
+            // and are rejected here rather than misread.
+            guard uncompressedSize <= maxEntryUncompressed,
+                  compressedSize <= data.count else { return [] }
+            totalUncompressed += uncompressedSize
+            guard totalUncompressed <= maxTotalUncompressed else {
+                return []
+            }
+            // Local header: skip to the compressed payload.
+            guard localOffset >= 0, localOffset + 30 <= bytes.count,
+                  bytes[localOffset] == 0x50, bytes[localOffset + 1] == 0x4B,
+                  bytes[localOffset + 2] == 0x03,
+                  bytes[localOffset + 3] == 0x04
+            else { return [] }
             let localName = u16(localOffset + 26)
             let localExtra = u16(localOffset + 28)
             let payloadStart = localOffset + 30 + localName + localExtra
-            let payloadEnd = min(bytes.count, payloadStart + compressedSize)
-            guard payloadStart < payloadEnd else { continue }
-            let payload = Data(bytes[payloadStart..<payloadEnd])
+            guard payloadStart >= 0,
+                  payloadStart + compressedSize <= bytes.count
+            else { return [] }
+            let payload = Data(bytes[payloadStart..<(payloadStart + compressedSize)])
             let content: Data?
             if method == 0 {
-                content = payload
-            } else if method == 8, uncompressedSize > 0,
-                      uncompressedSize < 20_000_000 {
+                content = compressedSize == uncompressedSize ? payload : nil
+            } else if method == 8, uncompressedSize > 0 {
                 var buffer = Data(count: uncompressedSize)
                 let written = buffer.withUnsafeMutableBytes { dst -> Int in
                     guard let dstBase = dst.baseAddress else { return 0 }
@@ -762,225 +1303,22 @@ enum ZipReader {
             } else {
                 content = nil
             }
-            if let content, !name.hasSuffix("/") {
-                out.append(Entry(name: name, data: content))
-            }
+            guard let content else { return [] }
+            out.append(Entry(name: name, data: content))
         }
         return out
     }
 }
 
-// MARK: - Local subtitle upload server (QR code -> phone -> Apple TV)
-//
-// A tiny one-page HTTP server on the LAN. The player shows a QR
-// code for http://<apple-tv-ip>:8787/ ; the phone opens it and
-// uploads an .srt/.ass/.vtt file (or pastes subtitle text).
-
-@MainActor
-final class SubtitleUploadServer: ObservableObject {
-    @Published var urlString = ""
-    @Published var status = ""
-    var onReceive: ((String, String) -> Void)?   // (filename, text)
-    private var listener: NWListener?
-
-    func start() {
-        guard listener == nil else { return }
-        do {
-            let params = NWParameters.tcp
-            params.allowLocalEndpointReuse = true
-            let listener = try NWListener(using: params, on: 8787)
-            self.listener = listener
-            listener.stateUpdateHandler = { [weak self] state in
-                Task { @MainActor in
-                    guard let self else { return }
-                    switch state {
-                    case .ready:
-                        let ip = Self.localIP() ?? "apple-tv.local"
-                        self.urlString = "http://\(ip):8787/"
-                    case .failed:
-                        self.status = L.t("subtitleServerFail")
-                    default:
-                        break
-                    }
-                }
-            }
-            listener.newConnectionHandler = { [weak self] connection in
-                self?.handle(connection)
-            }
-            listener.start(queue: .main)
-        } catch {
-            status = L.t("subtitleServerFail")
-        }
-    }
-
-    func stop() {
-        listener?.cancel()
-        listener = nil
-        urlString = ""
-    }
-
-    nonisolated static func localIP() -> String? {
-        var address: String?
-        var interfaces: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&interfaces) == 0, let first = interfaces else {
-            return nil
-        }
-        defer { freeifaddrs(interfaces) }
-        var pointer: UnsafeMutablePointer<ifaddrs>? = first
-        while let current = pointer {
-            let flags = Int32(current.pointee.ifa_flags)
-            if (flags & IFF_UP) != 0 && (flags & IFF_LOOPBACK) == 0,
-               let addr = current.pointee.ifa_addr,
-               addr.pointee.sa_family == UInt8(AF_INET) {
-                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-                if getnameinfo(addr, socklen_t(addr.pointee.sa_len),
-                               &host, socklen_t(host.count),
-                               nil, 0, NI_NUMERICHOST) == 0 {
-                    address = String(cString: host)
-                    if String(cString: current.pointee.ifa_name) == "en0" {
-                        break
-                    }
-                }
-            }
-            pointer = current.pointee.ifa_next
-        }
-        return address
-    }
-
-    nonisolated private func handle(_ connection: NWConnection) {
-        connection.start(queue: .main)
-        var buffer = Data()
-        func receiveMore() {
-            connection.receive(minimumIncompleteLength: 1,
-                               maximumLength: 1_048_576) { [weak self] data, _, isComplete, _ in
-                guard let self else { connection.cancel(); return }
-                if let data { buffer.append(data) }
-                if self.isCompleteRequest(buffer) || isComplete {
-                    self.respond(connection, request: buffer)
-                } else {
-                    receiveMore()
-                }
-            }
-        }
-        receiveMore()
-    }
-
-    nonisolated private func isCompleteRequest(_ data: Data) -> Bool {
-        guard let headerEnd = data.range(of: Data("\r\n\r\n".utf8)) else {
-            return false
-        }
-        let header = String(data: data[..<headerEnd.lowerBound],
-                            encoding: .utf8) ?? ""
-        if header.hasPrefix("GET ") { return true }
-        for line in header.split(separator: "\r\n") {
-            if line.lowercased().hasPrefix("content-length:"),
-               let length = Int(line.split(separator: ":").last?
-                    .trimmingCharacters(in: .whitespaces) ?? "") {
-                return data.count - headerEnd.upperBound >= length
-            }
-        }
-        return true
-    }
-
-    nonisolated private func respond(_ connection: NWConnection, request: Data) {
-        let headerEnd = request.range(of: Data("\r\n\r\n".utf8))
-        let header = headerEnd.map {
-            String(data: request[..<$0.lowerBound], encoding: .utf8) ?? ""
-        } ?? ""
-        var page = Self.formPage
-        if header.hasPrefix("POST"), let headerEnd {
-            let body = request[headerEnd.upperBound...]
-            if let (name, text) = Self.parseUpload(header: header, body: Data(body)),
-               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Task { @MainActor in
-                    self.onReceive?(name, text)
-                    self.status = "\(L.t("subtitleLoaded"))：\(name)"
-                }
-                page = Self.donePage
-            }
-        }
-        let body = Data(page.utf8)
-        var response = Data(("HTTP/1.1 200 OK\r\n"
-            + "Content-Type: text/html; charset=utf-8\r\n"
-            + "Content-Length: \(body.count)\r\nConnection: close\r\n\r\n").utf8)
-        response.append(body)
-        connection.send(content: response, completion: .contentProcessed { _ in
-            connection.cancel()
-        })
-    }
-
-    nonisolated private static func parseUpload(header: String,
-                                    body: Data) -> (String, String)? {
-        // multipart/form-data file field
-        if let boundaryRange = header.range(of: "boundary=") {
-            let boundary = String(header[boundaryRange.upperBound...]
-                .split(separator: "\r").first ?? "")
-                .trimmingCharacters(in: .whitespaces)
-            guard !boundary.isEmpty,
-                  let text = SubtitleParser.decode(body) else { return nil }
-            for part in text.components(separatedBy: "--\(boundary)") {
-                guard part.contains("filename="),
-                      let split = part.range(of: "\r\n\r\n") else { continue }
-                let partHeader = String(part[..<split.lowerBound])
-                var content = String(part[split.upperBound...])
-                if content.hasSuffix("\r\n") { content = String(content.dropLast(2)) }
-                var filename = "subtitle.srt"
-                if let nameRange = partHeader.range(of: "filename=\""),
-                   let end = partHeader[nameRange.upperBound...].firstIndex(of: "\"") {
-                    let raw = String(partHeader[nameRange.upperBound..<end])
-                    if !raw.isEmpty { filename = raw }
-                }
-                if !content.isEmpty { return (filename, content) }
-            }
-            return nil
-        }
-        // urlencoded pasted text
-        if let text = String(data: body, encoding: .utf8) {
-            for field in text.split(separator: "&") {
-                let pair = field.split(separator: "=", maxSplits: 1).map(String.init)
-                if pair.count == 2, pair[0] == "text" {
-                    let decoded = pair[1]
-                        .replacingOccurrences(of: "+", with: " ")
-                        .removingPercentEncoding ?? pair[1]
-                    return ("subtitle.srt", decoded)
-                }
-            }
-        }
-        return nil
-    }
-
-    nonisolated private static let formPage = """
-    <!doctype html><html lang="zh-Hant"><head><meta charset="utf-8">
-    <meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>Suzuhana 外掛字幕</title></head>
-    <body style="font-family:sans-serif;padding:24px">
-    <h2>Suzuhana 外掛字幕</h2>
-    <form method="post" action="/upload" enctype="multipart/form-data">
-    <p><input type="file" name="file" accept=".srt,.ass,.vtt"></p>
-    <p><button type="submit" style="font-size:20px;padding:10px 28px">上傳字幕</button></p>
-    </form>
-    <form method="post" action="/upload">
-    <p>或貼上字幕文字：</p>
-    <p><textarea name="text" rows="10" style="width:100%"></textarea></p>
-    <p><button type="submit" style="font-size:20px;padding:10px 28px">送出</button></p>
-    </form></body></html>
-    """
-    nonisolated private static let donePage = """
-    <!doctype html><html lang="zh-Hant"><head><meta charset="utf-8">
-    <meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>Suzuhana</title></head>
-    <body style="font-family:sans-serif;padding:24px">
-    <h2>字幕已載入，可以返回電視觀看。</h2></body></html>
-    """
-}
-
-// MARK: - Player subtitle sheet (dual tracks + ASSRT + Jimaku + QR)
+// MARK: - Player subtitle sheet (dual tracks + ASSRT + Jimaku)
 //
 // Opened from the UIKit transport-bar button, same architecture
 // as the danmaku settings / download task sheets. Primary track
-// is Chinese (ASSRT / upload), secondary is Japanese (Jimaku /
-// upload); each has its own switch, size and time offset, and
-// both follow the shared Simplified/Traditional conversion.
+// is Chinese (ASSRT), secondary is Japanese (Jimaku); each has
+// its own switch, size and time offset, and both follow the
+// shared Simplified/Traditional conversion. There is no LAN
+// upload server: subtitles come only from the ASSRT / Jimaku
+// APIs.
 
 enum SubtitleTrack {
     case primary, secondary
@@ -1035,9 +1373,7 @@ struct PlayerSubtitleView: View {
     let onLoad: (SubtitleTrack, [SubtitleCue], String) -> Void
     @EnvironmentObject var store: AppStore
     @Environment(\.dismiss) var dismiss
-    @StateObject private var server = SubtitleUploadServer()
     @State private var status = ""
-    @State private var uploadToSecondary = false
     @State private var entries: [Jimaku.Entry] = []
     @State private var files: [Jimaku.FileItem] = []
     @State private var assrtEntries: [ASSRT.Entry] = []
@@ -1206,26 +1542,6 @@ struct PlayerSubtitleView: View {
                     }
                 }
             }
-            Section(L.t("subtitleUploadQR")) {
-                Text(L.t("subtitleUploadTarget")).font(.headline)
-                Picker(L.t("subtitleUploadTarget"),
-                       selection: $uploadToSecondary) {
-                    Text(L.t("subtitlePrimary")).tag(false)
-                    Text(L.t("subtitleSecondary")).tag(true)
-                }
-                .pickerStyle(.segmented)
-                Text(L.t("subtitleUploadHint"))
-                    .foregroundColor(.secondary)
-                if !server.urlString.isEmpty {
-                    QRCodeView(text: server.urlString)
-                    Text(server.urlString).foregroundColor(.secondary)
-                } else if server.status.isEmpty {
-                    ProgressView()
-                }
-                if !server.status.isEmpty {
-                    Text(server.status).foregroundColor(.secondary)
-                }
-            }
             Section(L.t("titleLogo")) {
                 Text(L.t("titleLogoHint")).foregroundColor(.secondary)
                 if AnimeLogo.tmdbKey != nil {
@@ -1301,17 +1617,7 @@ struct PlayerSubtitleView: View {
                     Task { await searchASSRT() }
                 }
             }
-            server.onReceive = { name, text in
-                let cues = SubtitleParser.parse(text)
-                if cues.isEmpty {
-                    status = L.t("subtitleParseFail")
-                } else {
-                    load(uploadToSecondary ? .secondary : .primary, cues, name)
-                }
-            }
-            server.start()
         }
-        .onDisappear { server.stop() }
     }
 
     private func load(_ track: SubtitleTrack, _ cues: [SubtitleCue],
@@ -1624,17 +1930,26 @@ struct PlaybackSettingsView: View {
 //
 // Export: the JSON is uploaded anonymously to Storage.to (same
 // service as episode downloads) and shown as a QR code / link.
-// Import: paste a link (or the JSON itself); records are merged,
-// never silently overwritten — newer local progress wins, and
-// favourites/history are unioned.
+// That link is plaintext and public to anyone who has it, so
+// exporting requires an explicit confirmation after a warning.
+// Import: paste a public HTTPS link (or the JSON itself);
+// private/LAN addresses are refused and the body is capped.
+// Records are merged, never silently overwritten — favourites
+// and watched episodes are unioned, history keeps the newest
+// entry per episode, progress keeps the furthest position
+// together with its duration, and per-anime update timestamps
+// keep the newest value.
 
 struct ExportData: Codable {
-    var version = 1
+    var version = 2
     var exportedAt: Double
     var favourites: [BangumiItem]
     var history: [HistoryEntry]
     var watchedEpisodes: [String: [Int]]
     var progress: [String: Double]
+    /// Optional so version-1 backups still decode.
+    var progressDurations: [String: Double]? = nil
+    var localRecordUpdated: [String: Double]? = nil
 }
 
 struct ExportImportView: View {
@@ -1644,6 +1959,10 @@ struct ExportImportView: View {
     @State private var importInput = ""
     @State private var status = ""
     @State private var busy = false
+    @State private var confirmExport = false
+
+    /// Import size cap, for both pasted JSON and fetched links.
+    private static let maxImportBytes = 5_000_000
 
     var body: some View {
         // Two separate cards so the export button / QR and
@@ -1657,10 +1976,12 @@ struct ExportImportView: View {
                     Text(L.t("exportData")).font(.title2.bold())
                     Text(SuzuhanaUIText.exportCardHint)
                         .foregroundColor(.secondary)
+                    Text(L.t("exportPublicWarning"))
+                        .foregroundColor(.orange)
                     Text("\(L.t("collect"))：\(store.favourites.count) · \(L.t("history"))：\(store.history.count)")
                         .foregroundColor(.secondary)
                     Button(L.t("exportData")) {
-                        Task { await export() }
+                        confirmExport = true
                     }
                     .buttonStyle(.card)
                     .disabled(busy)
@@ -1705,6 +2026,16 @@ struct ExportImportView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .toolbar(.hidden, for: .navigationBar) // no floating grey title overlay
+        .confirmationDialog(L.t("exportData"),
+                            isPresented: $confirmExport,
+                            titleVisibility: .visible) {
+            Button(L.t("exportData")) {
+                Task { await export() }
+            }
+            Button(L.t("cancel"), role: .cancel) {}
+        } message: {
+            Text(L.t("exportPublicWarning"))
+        }
     }
 
     private func export() async {
@@ -1715,7 +2046,9 @@ struct ExportImportView: View {
             favourites: store.favourites,
             history: store.history,
             watchedEpisodes: store.watchedEpisodes,
-            progress: store.progress)
+            progress: store.progress,
+            progressDurations: store.progressDurations,
+            localRecordUpdated: store.localRecordUpdated)
         guard let json = try? JSONEncoder().encode(data) else {
             status = L.t("exportFail")
             return
@@ -1737,54 +2070,139 @@ struct ExportImportView: View {
         let input = importInput.trimmingCharacters(in: .whitespacesAndNewlines)
         var jsonData: Data?
         if input.hasPrefix("{") {
+            guard input.utf8.count <= Self.maxImportBytes else {
+                status = L.t("importFail")
+                return
+            }
             jsonData = Data(input.utf8)
-        } else if let url = URL(string: input),
-                  let (data, resp) = try? await URLSession.shared.data(from: url),
-                  (resp as? HTTPURLResponse)?.statusCode == 200 {
-            jsonData = data
+        } else if let url = URL(string: input) {
+            // Public HTTPS only: no http, no credentials in the
+            // URL, no private/loopback/link-local hosts, and no
+            // hostname resolving into the LAN.
+            guard FeatureNet.isPublicHTTPS(url) else {
+                status = L.t("importHTTPSOnly")
+                return
+            }
+            let publicHost = await Task.detached(priority: .userInitiated) {
+                FeatureNet.resolvesToPublicHTTPS(url)
+            }.value
+            guard publicHost else {
+                status = L.t("importHTTPSOnly")
+                return
+            }
+            var request = URLRequest(url: url, timeoutInterval: 30)
+            request.setValue(Net.ua, forHTTPHeaderField: "User-Agent")
+            if let (data, response) = await FeatureNet.fetch(
+                request, maxBytes: Self.maxImportBytes),
+               response.statusCode == 200 {
+                jsonData = data
+            }
         }
         guard let jsonData,
               let imported = try? JSONDecoder().decode(ExportData.self,
-                                                       from: jsonData) else {
+                                                       from: jsonData),
+              imported.favourites.count <= 5_000,
+              imported.history.count <= 5_000,
+              imported.watchedEpisodes.count <= 5_000,
+              imported.progress.count <= 20_000 else {
             status = L.t("importFail")
             return
         }
-        // Merge, never overwrite: favourites unioned by id,
-        // history unioned keeping the newest entry per episode,
-        // watched episodes unioned, progress keeps the furthest.
-        var favIds = Set(store.favourites.map(\.id))
+        merge(imported)
+        importInput = ""
+    }
+
+    /// Merge into local copies and assign each store property
+    /// once, so persistence (didSet) runs once per property
+    /// instead of once per imported record. All imported
+    /// numbers are range-checked; future timestamps are clamped
+    /// to now so a crafted backup cannot win every future
+    /// Bangumi conflict.
+    private func merge(_ imported: ExportData) {
+        let now = Date().timeIntervalSince1970
+
+        var favourites = store.favourites
+        var favIds = Set(favourites.map(\.id))
         var addedFav = 0
-        for item in imported.favourites where !favIds.contains(item.id) {
-            store.favourites.append(item)
+        for item in imported.favourites
+        where item.id > 0 && !favIds.contains(item.id) {
+            favourites.append(item)
             favIds.insert(item.id)
             addedFav += 1
         }
-        var historyKeys = Set(store.history.map {
-            "\($0.item.id)|\($0.episodeName)"
-        })
+        if addedFav > 0 { store.favourites = favourites }
+
+        var historyByKey: [String: HistoryEntry] = [:]
+        for entry in store.history {
+            historyByKey["\(entry.item.id)|\(entry.episodeName)"] = entry
+        }
         var addedHistory = 0
-        for entry in imported.history {
+        for entry in imported.history
+        where entry.item.id > 0
+            && entry.date.timeIntervalSince1970 <= now + 7 * 24 * 3600 {
             let key = "\(entry.item.id)|\(entry.episodeName)"
-            if !historyKeys.contains(key) {
-                store.history.append(entry)
-                historyKeys.insert(key)
+            if let existing = historyByKey[key] {
+                if entry.date > existing.date {
+                    historyByKey[key] = entry
+                }
+            } else {
+                historyByKey[key] = entry
                 addedHistory += 1
             }
         }
-        store.history.sort { $0.date > $1.date }
-        if store.history.count > 100 {
-            store.history = Array(store.history.prefix(100))
+        store.history = Array(historyByKey.values
+            .sorted { $0.date > $1.date }.prefix(100))
+
+        var watched = store.watchedEpisodes
+        for (id, episodes) in imported.watchedEpisodes
+        where (Int(id) ?? 0) > 0 {
+            let valid = episodes.filter { $0 > 0 && $0 <= 10_000 }
+            guard !valid.isEmpty else { continue }
+            watched[id] = Array(Set(watched[id] ?? []).union(valid)
+                .sorted().prefix(2_000))
         }
-        for (id, episodes) in imported.watchedEpisodes {
-            let merged = Set(store.watchedEpisodes[id] ?? []).union(episodes)
-            store.watchedEpisodes[id] = merged.sorted()
-        }
-        for (key, seconds) in imported.progress {
-            if seconds > (store.progress[key] ?? 0) {
-                store.progress[key] = seconds
+        store.watchedEpisodes = watched
+
+        var progress = store.progress
+        var durations = store.progressDurations
+        let importedDurations = imported.progressDurations ?? [:]
+        for (key, seconds) in imported.progress
+        where seconds.isFinite && seconds >= 0 && seconds < 24 * 3600 {
+            if seconds > (progress[key] ?? 0) {
+                progress[key] = seconds
+                if let duration = importedDurations[key],
+                   duration.isFinite, duration > 0,
+                   duration < 24 * 3600 {
+                    durations[key] = duration
+                }
+            } else if durations[key] == nil,
+                      let duration = importedDurations[key],
+                      duration.isFinite, duration > 0,
+                      duration < 24 * 3600 {
+                durations[key] = duration
             }
         }
+        // Durations for keys whose progress was already local.
+        for (key, duration) in importedDurations
+        where durations[key] == nil && progress[key] != nil
+            && duration.isFinite && duration > 0 && duration < 24 * 3600 {
+            durations[key] = duration
+        }
+        store.progress = progress
+        store.progressDurations = durations
+
+        if let timestamps = imported.localRecordUpdated {
+            var updated = store.localRecordUpdated
+            for (id, stamp) in timestamps
+            where (Int(id) ?? 0) > 0 && stamp.isFinite && stamp > 0 {
+                let clamped = min(stamp, now)
+                if clamped > (updated[id] ?? 0) {
+                    updated[id] = clamped
+                }
+            }
+            store.localRecordUpdated = updated
+        }
+
         status = "\(L.t("importDone"))：\(L.t("collect")) +\(addedFav) · \(L.t("history")) +\(addedHistory)"
-        importInput = ""
     }
 }

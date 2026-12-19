@@ -1139,6 +1139,14 @@ struct PlayerView: View {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
         }
+        .onDisappear {
+            // Invalidate any in-flight reload/switch so it
+            // cannot swap a new item in and start audio
+            // after the player has been dismissed.
+            switchGeneration += 1
+            reloading = false
+            playerRef?.pause()
+        }
         .confirmationDialog(
             L.t("cancelDownloadCurrentConfirm"),
             isPresented: $confirmCancelDownload,
@@ -1302,7 +1310,7 @@ struct PlayerView: View {
                     if ep.name == req.episodeName { score += 1 }
                     return (score, result, ep)
                 }.sorted { $0.0 > $1.0 }
-                if let best = ranked.first, best.0 >= 3 {
+                if let best = ranked.first, best.0 >= 5 {
                     fresh = (best.2, best.1.referer,
                              best.1.episodes, best.1.road)
                     break search
@@ -2383,6 +2391,7 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         }
         coordinator.aiExtractor?.detach()
         coordinator.player?.pause()
+        coordinator.player?.replaceCurrentItem(with: nil)
     }
 }
 

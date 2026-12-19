@@ -9,10 +9,6 @@ on:
 
 env:
   FLUTTER_TVOS_TAG: v3.50.2-tvos.1.13.2
-  DANDANAPI_APPID: ${{ secrets.DANDANAPI_APPID }}
-  DANDANAPI_KEY: ${{ secrets.DANDANAPI_KEY }}
-  KAZUMI_APPID: ${{ secrets.KAZUMI_APPID }}
-  KAZUMI_KEY: ${{ secrets.KAZUMI_KEY }}
 
 jobs:
   flutter-build-tvos:
@@ -63,10 +59,6 @@ jobs:
         if: false  # Flutter 版暫停，只出原生版（用戶 2026-12-13）
         run: >-
           flutter-tvos build tvos --release --no-codesign
-          --dart-define=DANDANAPI_APPID=$DANDANAPI_APPID
-          --dart-define=DANDANAPI_KEY=$DANDANAPI_KEY
-          --dart-define=KAZUMI_APPID=$KAZUMI_APPID
-          --dart-define=KAZUMI_KEY=$KAZUMI_KEY
       - name: Create IPA
         if: false  # Flutter 版暫停，只出原生版（用戶 2026-12-13）
         run: |
@@ -85,6 +77,8 @@ jobs:
       - name: Build native SwiftUI tvOS app
         run: |
           brew install xcodegen
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 1.1.$GITHUB_RUN_NUMBER" tvos-native/Suzuhana/Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $GITHUB_RUN_NUMBER" tvos-native/Suzuhana/Info.plist
           cd tvos-native
           xcodegen generate
           set +e

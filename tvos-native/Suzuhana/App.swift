@@ -37,7 +37,8 @@ struct BangumiItem: Identifiable, Codable, Hashable {
         var medium: String?
     }
     enum CodingKeys: String, CodingKey {
-        case id, name, summary, images
+        case id, name, summary, images, ratingScore, altTitles
+        case titleEn, titleRomaji, titleJa, titleZhTw, summaryEn, summaryJa
         case nameCn = "name_cn"
         case airDate = "air_date"
     }
@@ -55,7 +56,31 @@ struct BangumiItem: Identifiable, Codable, Hashable {
         summary = try? c.decode(String.self, forKey: .summary)
         images = try? c.decode(Images.self, forKey: .images)
         airDate = try? c.decode(String.self, forKey: .airDate)
-        ratingScore = nil
+        ratingScore = try? c.decode(Double.self, forKey: .ratingScore)
+        altTitles = (try? c.decode([String].self, forKey: .altTitles)) ?? []
+        titleEn = try? c.decode(String.self, forKey: .titleEn)
+        titleRomaji = try? c.decode(String.self, forKey: .titleRomaji)
+        titleJa = try? c.decode(String.self, forKey: .titleJa)
+        titleZhTw = try? c.decode(String.self, forKey: .titleZhTw)
+        summaryEn = try? c.decode(String.self, forKey: .summaryEn)
+        summaryJa = try? c.decode(String.self, forKey: .summaryJa)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encodeIfPresent(nameCn, forKey: .nameCn)
+        try c.encodeIfPresent(summary, forKey: .summary)
+        try c.encodeIfPresent(images, forKey: .images)
+        try c.encodeIfPresent(airDate, forKey: .airDate)
+        try c.encodeIfPresent(ratingScore, forKey: .ratingScore)
+        try c.encode(altTitles, forKey: .altTitles)
+        try c.encodeIfPresent(titleEn, forKey: .titleEn)
+        try c.encodeIfPresent(titleRomaji, forKey: .titleRomaji)
+        try c.encodeIfPresent(titleJa, forKey: .titleJa)
+        try c.encodeIfPresent(titleZhTw, forKey: .titleZhTw)
+        try c.encodeIfPresent(summaryEn, forKey: .summaryEn)
+        try c.encodeIfPresent(summaryJa, forKey: .summaryJa)
     }
     var title: String {
         switch L.lang {
@@ -121,9 +146,21 @@ struct Episode: Identifiable, Hashable {
     let name: String
     let url: String
     var id: String { url + name }
-    var number: Int {
-        let digits = name.filter { $0.isNumber }
-        return Int(digits) ?? 1
+    var number: Int { Self.parseNumber(name) }
+    /// First plausible episode number only: "12.5" is a special
+    /// (0 = unknown, never synced), a leading year is skipped,
+    /// digits are never concatenated across the title.
+    static func parseNumber(_ name: String) -> Int {
+        let pattern = #"(\d+)(?:\.(\d+))?"#
+        guard let re = try? NSRegularExpression(pattern: pattern) else { return 0 }
+        let ns = name as NSString
+        for m in re.matches(in: name, range: NSRange(location: 0, length: ns.length)) {
+            guard let v = Int(ns.substring(with: m.range(at: 1))) else { continue }
+            if m.range(at: 2).location != NSNotFound { return 0 }
+            if v >= 1900 && v <= 2100 { continue }
+            if v > 0 && v <= 5000 { return v }
+        }
+        return 0
     }
 }
 
@@ -225,7 +262,11 @@ enum Net {
     }
 
     static func enc(_ s: String) -> String {
-        s.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? s
+        // Strict query-value encoding: &, =, + must not
+        // inject extra parameters.
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return s.addingPercentEncoding(withAllowedCharacters: allowed) ?? s
     }
 }
 
@@ -340,8 +381,30 @@ final class AppStore: ObservableObject {
     }
     func setWatched(bgmId: Int, upTo episodeNumber: Int) {
         guard bgmId > 0 else { return }
-        watchedEpisodes["\(bgmId)"] = episodeNumber > 0
-            ? Array(1...episodeNumber) : []
+        let capped = min(max(episodeNumber, 0), 5000)
+        watchedEpisodes["\(bgmId)"] = capped > 0 ? Array(1...capped) : []
+    }
+    func clearHistoryThorough() {
+        let ids = Set(history.map { $0.item.id })
+        history = []
+        for id in ids {
+            progress = progress.filter { !$0.key.hasPrefix("\(id)|") }
+            progressDurations = progressDurations.filter { !$0.key.hasPrefix("\(id)|") }
+        }
+    }
+    func clearFavouritesThorough() {
+        let ids = favourites.map { $0.id }
+        favourites = []
+        // Tombstones stop Bangumi auto-import resurrecting them.
+        var tomb = Set(UserDefaults.standard.array(forKey: "bangumiTombstones") as? [Int] ?? [])
+        tomb.formUnion(ids)
+        UserDefaults.standard.set(Array(tomb), forKey: "bangumiTombstones")
+        for id in ids {
+            watchedEpisodes.removeValue(forKey: "\(id)")
+            localRecordUpdated.removeValue(forKey: "\(id)")
+            progress = progress.filter { !$0.key.hasPrefix("\(id)|") }
+            progressDurations = progressDurations.filter { !$0.key.hasPrefix("\(id)|") }
+        }
     }
     @Published var defaultPlayer = "ask" { didSet { saveSetting(defaultPlayer, "defaultPlayer") } }
     @Published var playbackRate: Double = 1.0 {
@@ -490,6 +553,8 @@ final class AppStore: ObservableObject {
         if !defaults.bool(forKey: "subtitleDefaultOffV1") {
             subtitleEnabled = false
             secondarySubtitleEnabled = false
+            defaults.set(false, forKey: "subtitleEnabled")
+            defaults.set(false, forKey: "secondarySubtitleEnabled")
             defaults.set(true, forKey: "subtitleDefaultOffV1")
         }
         if defaults.object(forKey: "secondarySubtitleFontSize") != nil {
@@ -585,7 +650,7 @@ final class AppStore: ObservableObject {
         // completed the episode: mark it (shown for every
         // source) and sync to Bangumi.
         if duration > 0 && seconds >= duration - 10 {
-            let number = Int(episodeName.filter { $0.isNumber }) ?? 0
+            let number = Episode.parseNumber(episodeName)
             if number > 0 && !isWatched(bgmId: bgmId, episodeNumber: number) {
                 markWatched(bgmId: bgmId, episodeNumber: number)
                 Task {
@@ -652,9 +717,9 @@ final class AppStore: ObservableObject {
         recentShown += 30
         guard recentShown > recentItems.count, recentHasMore else { return }
         let from = Self.dateString(daysAgo: 120)
-        let page = await Self.bangumiBrowse(
+        guard let page = await Self.bangumiBrowseResult(
             keyword: "", from: from, to: nil, tags: ["日本"],
-            limit: 30, offset: recentOffset)
+            limit: 30, offset: recentOffset) else { return }
         recentOffset += 30
         let known = Set(recentItems.map(\.id))
         let fresh = page.filter { !known.contains($0.id) }
@@ -709,9 +774,9 @@ final class AppStore: ObservableObject {
     func loadMoreSeason(previous: Bool) async {
         let range = Self.seasonRange(offset: previous ? -1 : 0)
         let offset = previous ? prevSeasonOffset : seasonOffset
-        let page = await Self.bangumiBrowse(
+        guard let page = await Self.bangumiBrowseResult(
             keyword: "", from: range.0, to: range.1, tags: ["日本"],
-            limit: 30, offset: offset)
+            limit: 30, offset: offset) else { return }
         if previous {
             prevSeasonOffset += 30
             let known = Set(prevSeasonItems.map(\.id))
@@ -740,9 +805,9 @@ final class AppStore: ObservableObject {
     }
     func loadMorePopular() async {
         let range = Self.seasonRange(offset: 0)
-        let page = await Self.bangumiBrowse(
+        guard let page = await Self.bangumiBrowseResult(
             keyword: "", from: range.0, to: range.1,
-            tags: ["日本"], limit: 30, offset: popularOffset)
+            tags: ["日本"], limit: 30, offset: popularOffset) else { return }
         popularOffset += 30
         let known = Set(popularItems.map(\.id))
         popularItems += page.filter { !known.contains($0.id) }
@@ -755,6 +820,13 @@ final class AppStore: ObservableObject {
     static func bangumiBrowse(keyword: String, from: String?, to: String?,
                               tags: [String], limit: Int = 48,
                               offset: Int = 0) async -> [BangumiItem] {
+        await bangumiBrowseResult(keyword: keyword, from: from, to: to, tags: tags, limit: limit, offset: offset) ?? []
+    }
+    /// nil = request failed (distinct from an empty page), so
+    /// load-more never advances offset or ends pagination.
+    static func bangumiBrowseResult(keyword: String, from: String?, to: String?,
+                              tags: [String], limit: Int = 48,
+                              offset: Int = 0) async -> [BangumiItem]? {
         var filter: [String: Any] = ["type": [2]]
         var dates: [String] = []
         if let from { dates.append(">=" + from) }
@@ -765,7 +837,7 @@ final class AppStore: ObservableObject {
         guard let obj = await Net.postJSON(
                 "https://api.bgm.tv/v0/search/subjects?limit=\(limit)&offset=\(offset)", body: body,
                 headers: ["User-Agent": "Suzuhana/1.0"]) as? [String: Any],
-              let list = obj["data"] as? [[String: Any]] else { return [] }
+              let list = obj["data"] as? [[String: Any]] else { return nil }
         return list.compactMap { raw in
             var dict = raw
             if let date = raw["date"] { dict["air_date"] = date }
@@ -810,11 +882,11 @@ final class AppStore: ObservableObject {
             var tags: [String] = []
             if let country = filter.country { tags.append(country) }
             if let category = filter.category { tags.append(category) }
-            let page = await Self.bangumiBrowse(
+            guard let page = await Self.bangumiBrowseResult(
                 keyword: TitleVariants.simplified(filter.keyword),
                 from: filter.year.map { "\($0)-01-01" },
                 to: filter.year.map { "\($0 + 1)-01-01" },
-                tags: tags, limit: 30, offset: searchOffset)
+                tags: tags, limit: 30, offset: searchOffset) else { return }
             searchOffset += 30
             let known = Set(results.map(\.id))
             results += page.filter { !known.contains($0.id) }
@@ -1986,8 +2058,9 @@ struct DetailView: View {
         // land in seconds instead of after every variant × rule.
         variants = Array(variants.prefix(4))
         let rules = RuleStore.shared.all.filter { store.enabledRules.contains($0.name) }
-        let order = Dictionary(uniqueKeysWithValues:
-            RuleStore.shared.all.enumerated().map { ($0.element.name, $0.offset) })
+        let order = Dictionary(RuleStore.shared.all.enumerated()
+            .map { ($0.element.name, $0.offset) },
+            uniquingKeysWith: { first, _ in first })
         var seen = Set<String>()
         // Stream results in as each rule finishes; priority rules
         // are first in `rules` and all run in parallel (8s timeout).
@@ -2019,7 +2092,7 @@ struct DetailView: View {
                 }
             }
         }
-        SourceCache.shared.set(cacheKey, sources)
+        if !sources.isEmpty { SourceCache.shared.set(cacheKey, sources) }
         if sources.isEmpty { status = L.t("noSource") }
     }
 
@@ -2047,8 +2120,9 @@ struct DetailView: View {
             found = await RuleEngine.search(rule: rule, keyword: variant)
             if !found.isEmpty { break }
         }
-        let order = Dictionary(uniqueKeysWithValues:
-            RuleStore.shared.all.enumerated().map { ($0.element.name, $0.offset) })
+        let order = Dictionary(RuleStore.shared.all.enumerated()
+            .map { ($0.element.name, $0.offset) },
+            uniquingKeysWith: { first, _ in first })
         let known = Set(sources.map(\.id))
         sources = (sources + found.filter { !known.contains($0.id) })
             .sorted { (order[$0.rule] ?? 999) < (order[$1.rule] ?? 999) }
@@ -2780,6 +2854,7 @@ struct TimelineView: View {
                 .padding(48)
             }
             .opaquePage()
+            .modifier(RootExitWarning(path: $path))
             .navigationDestination(for: BangumiItem.self) { DetailView(item: $0) }
         }
         .task { await store.loadCalendar() }
@@ -2899,6 +2974,7 @@ struct SearchView: View {
                 .padding(40)
             }
             .opaquePage()
+            .modifier(RootExitWarning(path: $path))
             .navigationDestination(for: BangumiItem.self) { DetailView(item: $0) }
         }
         .onChange(of: query) { newValue in
@@ -3064,6 +3140,7 @@ struct CollectView: View {
                 .padding(48)
             }
             .opaquePage()
+            .modifier(RootExitWarning(path: $path))
             .navigationDestination(for: BangumiItem.self) { DetailView(item: $0) }
         }
     }
@@ -3154,6 +3231,7 @@ struct MyView: View {
                 }
             }
             .opaquePage()
+            .modifier(RootExitWarning(path: $path))
             .toolbar(.hidden, for: .navigationBar) // no floating grey title overlay
             .confirmationDialog(
                 confirmClear == "history" ? L.t("clearHistory")
@@ -3164,9 +3242,9 @@ struct MyView: View {
                 titleVisibility: .visible) {
                 Button(L.t("confirmClear"), role: .destructive) {
                     if confirmClear == "history" {
-                        store.history = []
+                        store.clearHistoryThorough()
                     } else {
-                        store.favourites = []
+                        store.clearFavouritesThorough()
                     }
                     confirmClear = nil
                 }
@@ -3204,8 +3282,9 @@ struct RulesView: View {
     @State private var orderSnapshot: [String] = []
 
     var displayedRules: [SourceRule] {
-        let order = Dictionary(uniqueKeysWithValues:
-            orderSnapshot.enumerated().map { ($0.element, $0.offset) })
+        let order = Dictionary(orderSnapshot.enumerated()
+            .map { ($0.element, $0.offset) },
+            uniquingKeysWith: { first, _ in first })
         return rules.all
             .filter { rule in
                 switch ruleFilter {
