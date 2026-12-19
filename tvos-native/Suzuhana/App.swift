@@ -1560,6 +1560,9 @@ struct PlayRequest: Identifiable {
     /// another episode without leaving playback.
     var episodes: [Episode] = []
     var sourceReferer: String = ""
+    /// Episode page URL, re-resolved by in-player reload when
+    /// the stream link expires (🚫) without leaving playback.
+    var episodePageURL: String = ""
 }
 
 // MARK: - Detail
@@ -2632,7 +2635,8 @@ struct EpisodeListView: View {
                               englishTitle: item.titleEn ?? "",
                               aliasTitles: item.allTitles,
                               episodes: source.episodes,
-                              sourceReferer: source.referer)
+                              sourceReferer: source.referer,
+                              episodePageURL: choice.episode.url)
     }
 }
 

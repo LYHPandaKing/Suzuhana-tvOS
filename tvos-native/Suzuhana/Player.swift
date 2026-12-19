@@ -831,6 +831,7 @@ struct PlayerView: View {
     /// instead of a silent black screen while resolving.
     @State private var resolvingEpisodeName = ""
     @State private var resolveFailed = false
+    @State private var playbackFailed = false
     @State private var switchGeneration = 0
     @State private var logoURL: URL?
 
@@ -876,6 +877,8 @@ struct PlayerView: View {
                 sheetContent: { which in AnyView(sheetView(which)) },
                 onRateChange: { store.playbackRate = $0 },
                 onDanmakuToggle: { store.danmakuSettings.enabled = $0 },
+                onReload: { Task { await reloadStream() } },
+                onPlaybackFailed: { playbackFailed = true },
                 onGravityChange: { store.videoGravity = $0 },
                 onDownloadCurrent: {
                     uploads.enqueue(stream: req.stream,
@@ -973,9 +976,15 @@ struct PlayerView: View {
             // Fade together with the built-in floating UI.
             .opacity(controlsVisible ? 1 : 0)
             .animation(.easeInOut(duration: 0.35), value: controlsVisible)
-            if !resolvingEpisodeName.isEmpty || resolveFailed {
+            if !resolvingEpisodeName.isEmpty || resolveFailed || playbackFailed {
                 VStack(spacing: 18) {
-                    if resolveFailed {
+                    if playbackFailed && resolvingEpisodeName.isEmpty {
+                        Image(systemName: "arrow.clockwise.circle")
+                            .font(.system(size: 54))
+                        Text(L.t("playbackFailedHint"))
+                            .font(.title3.bold())
+                            .multilineTextAlignment(.center)
+                    } else if resolveFailed {
                         Text(L.t("resolveFail"))
                             .font(.title3.bold())
                             .multilineTextAlignment(.center)
@@ -1092,6 +1101,55 @@ struct PlayerView: View {
         }
     }
 
+    /// Re-resolve the same episode's stream in place: links
+    /// expire after a while / on episode switch and AVPlayer
+    /// shows 🚫. Keeps position, danmaku and subtitles; no
+    /// need to leave to the episode list or kill the app.
+    private func reloadStream() async {
+        let page = !req.episodePageURL.isEmpty ? req.episodePageURL
+            : req.episodes.first { $0.name == req.episodeName }?.url ?? ""
+        guard !page.isEmpty else { playbackFailed = true; return }
+        let position = playerRef.map {
+            CMTimeGetSeconds($0.currentTime())
+        } ?? req.resumeTime
+        switchGeneration += 1
+        let generation = switchGeneration
+        resolvingEpisodeName = req.episodeName
+        resolveFailed = false
+        playbackFailed = false
+        playerRef?.pause()
+        guard let stream = await Resolver.resolve(
+                page, referer: req.sourceReferer),
+              let url = URL(string: stream) else {
+            guard generation == switchGeneration else { return }
+            resolvingEpisodeName = ""
+            playbackFailed = true
+            return
+        }
+        guard generation == switchGeneration else { return }
+        resolvingEpisodeName = ""
+        var next = req
+        // PlayRequest.id is a let UUID: rebuild so .id changes
+        // and the player controller is recreated with new link.
+        next = PlayRequest(url: url, title: req.title,
+                           bgmId: req.bgmId, episode: req.episode,
+                           showTitle: req.showTitle, stream: stream,
+                           referer: req.referer,
+                           episodeName: req.episodeName,
+                           episodeTitle: req.episodeTitle,
+                           resumeTime: position.isFinite && position > 5
+                               ? position : req.resumeTime,
+                           japaneseTitle: req.japaneseTitle,
+                           rule: req.rule, road: req.road,
+                           romajiTitle: req.romajiTitle,
+                           englishTitle: req.englishTitle,
+                           aliasTitles: req.aliasTitles,
+                           episodes: req.episodes,
+                           sourceReferer: req.sourceReferer,
+                           episodePageURL: page)
+        current = next
+    }
+
     /// Jump to another episode of the same source without
     /// leaving the player.
     private func switchEpisode(_ episode: Episode) async {
@@ -1100,6 +1158,7 @@ struct PlayerView: View {
         let generation = switchGeneration
         resolvingEpisodeName = episode.name
         resolveFailed = false
+        playbackFailed = false
         guard let stream = await Resolver.resolve(
                 episode.url, referer: req.sourceReferer),
               let url = URL(string: stream) else {
@@ -1130,7 +1189,8 @@ struct PlayerView: View {
                            englishTitle: req.englishTitle,
                            aliasTitles: req.aliasTitles,
                            episodes: req.episodes,
-                           sourceReferer: req.sourceReferer)
+                           sourceReferer: req.sourceReferer,
+                           episodePageURL: episode.url)
         subtitleCues = []
         subtitleName = ""
         secondaryCues = []
@@ -1492,6 +1552,8 @@ struct PlayerControllerView: UIViewControllerRepresentable {
     let sheetContent: (PlayerView.PlayerSheet) -> AnyView
     let onRateChange: (Double) -> Void
     let onDanmakuToggle: (Bool) -> Void
+    let onReload: () -> Void
+    let onPlaybackFailed: () -> Void
     let onGravityChange: (String) -> Void
     let onDownloadCurrent: () -> Void
     let onMenuExit: () -> Void
@@ -1533,6 +1595,10 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         var playbackRate: Double = 1.0
         var danmakuEnabled = true
         var onDanmakuToggle: (Bool) -> Void = { _ in }
+        var onReload: () -> Void = {}
+        var onPlaybackFailed: () -> Void = {}
+        var itemObservers: [NSKeyValueObservation] = []
+        var notificationObservers: [NSObjectProtocol] = []
         var videoGravity = "aspect"
         var currentSkip: SkipInterval?
         private var tickCount = 0
@@ -1669,20 +1735,23 @@ struct PlayerControllerView: UIViewControllerRepresentable {
                     self.rebuildTransportItems()
                 })
             }
+            // Top level kept to five distinct icons (the old
+            // row had three near-identical speech bubbles and
+            // two list icons): episodes, reload, danmaku
+            // on/off, subtitles, and a More menu holding the
+            // rest with full text labels. Same UIKit row.
             if !episodes.isEmpty {
                 items.append(transportAction(
                     title: L.t("episodeList"),
-                    systemImage: "list.bullet") { [weak self] in
+                    systemImage: "list.number") { [weak self] in
                     self?.presentSheet(.episodes)
                 })
             }
             items.append(transportAction(
-                title: L.t("mediaInfo"),
-                systemImage: "info.circle") { [weak self] in
-                self?.presentSheet(.info)
+                title: L.t("reloadStream"),
+                systemImage: "arrow.clockwise.circle") { [weak self] in
+                self?.onReload()
             })
-            // Quick danmaku on/off in the same row; state in
-            // the title, toggles the shared setting at once.
             items.append(transportAction(
                 title: "\(L.t("danmaku")) \(L.t(danmakuEnabled ? "on" : "off"))",
                 systemImage: danmakuEnabled
@@ -1698,17 +1767,12 @@ struct PlayerControllerView: UIViewControllerRepresentable {
                 self.rebuildTransportItems()
             })
             items.append(transportAction(
-                title: L.t("danmakuSettings"),
-                systemImage: "text.bubble") { [weak self] in
-                self?.presentSheet(.danmaku)
-            })
-            items.append(transportAction(
                 title: L.t("externalSubtitle"),
                 systemImage: "captions.bubble") { [weak self] in
                 self?.presentSheet(.subtitle)
             })
             let rates: [Double] = [0.75, 1.0, 1.25, 1.5, 2.0]
-            items.append(UIMenu(
+            let speedMenu = UIMenu(
                 title: "\(L.t("playbackSpeed")) \(rateLabel(playbackRate))",
                 image: UIImage(systemName: "gauge.with.dots.needle.50percent"),
                 children: rates.map { rate in
@@ -1720,13 +1784,13 @@ struct PlayerControllerView: UIViewControllerRepresentable {
                         self.applyPlaybackSettings()
                         self.rebuildTransportItems()
                     }
-                }))
+                })
             let gravities: [(String, String)] = [
                 ("aspect", L.t("aspectOriginal")),
                 ("fill", L.t("aspectFill")),
                 ("stretch", L.t("aspectStretch")),
             ]
-            items.append(UIMenu(
+            let aspectMenu = UIMenu(
                 title: "\(L.t("aspectRatio")) \(gravities.first { $0.0 == videoGravity }?.1 ?? "")",
                 image: UIImage(systemName: "aspectratio"),
                 children: gravities.map { value, label in
@@ -1738,21 +1802,36 @@ struct PlayerControllerView: UIViewControllerRepresentable {
                         self.applyPlaybackSettings()
                         self.rebuildTransportItems()
                     }
-                }))
-            // Select downloads the current episode immediately.
-            // The system transport bar cannot report a long press
-            // on a custom item, so task management is its own
-            // item in the same row.
-            items.append(transportAction(
-                title: L.t("downloadCurrent"),
-                systemImage: "arrow.down.circle") { [weak self] in
-                self?.onDownloadCurrent()
-            })
-            items.append(transportAction(
-                title: L.t("downloadTasks"),
-                systemImage: "list.bullet.rectangle") { [weak self] in
-                self?.presentSheet(.downloads)
-            })
+                })
+            let more = UIMenu(
+                title: L.t("more"),
+                image: UIImage(systemName: "ellipsis.circle"),
+                children: [
+                    transportAction(
+                        title: L.t("mediaInfo"),
+                        systemImage: "info.circle") { [weak self] in
+                        self?.presentSheet(.info)
+                    },
+                    transportAction(
+                        title: L.t("danmakuSettings"),
+                        systemImage: "slider.horizontal.3") { [weak self] in
+                        self?.presentSheet(.danmaku)
+                    },
+                    speedMenu,
+                    aspectMenu,
+                    transportAction(
+                        title: L.t("downloadCurrent"),
+                        systemImage: "arrow.down.to.line") { [weak self] in
+                        self?.onDownloadCurrent()
+                    },
+                    transportAction(
+                        title: L.t("downloadTasks"),
+                        systemImage: "tray.full") { [weak self] in
+                        self?.presentSheet(.downloads)
+                    },
+                ])
+            more.discoverabilityTitle = L.t("more")
+            items.append(more)
             vc.transportBarCustomMenuItems = items
         }
 
@@ -1832,6 +1911,8 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         coordinator.episodes = request.episodes
         coordinator.onRateChange = onRateChange
         coordinator.onDanmakuToggle = onDanmakuToggle
+        coordinator.onReload = onReload
+        coordinator.onPlaybackFailed = onPlaybackFailed
         coordinator.danmakuEnabled = settings.enabled
         coordinator.onGravityChange = onGravityChange
         coordinator.onDownloadCurrent = onDownloadCurrent
@@ -1926,6 +2007,28 @@ struct PlayerControllerView: UIViewControllerRepresentable {
             queue: .main) { [weak coordinator] time in
             coordinator?.tick(time)
         }
+        // Expired link / 🚫: surface a reload prompt instead
+        // of a dead player. Item failure, failed-to-end and
+        // prolonged stall all count.
+        coordinator.itemObservers = [
+            item.observe(\.status, options: [.new]) { [weak coordinator] item, _ in
+                if item.status == .failed {
+                    DispatchQueue.main.async { coordinator?.onPlaybackFailed() }
+                }
+            }
+        ]
+        coordinator.notificationObservers = [
+            NotificationCenter.default.addObserver(
+                forName: .AVPlayerItemFailedToPlayToEndTime,
+                object: item, queue: .main) { [weak coordinator] _ in
+                coordinator?.onPlaybackFailed()
+            },
+            NotificationCenter.default.addObserver(
+                forName: .AVPlayerItemPlaybackStalled,
+                object: item, queue: .main) { [weak coordinator] _ in
+                coordinator?.onPlaybackFailed()
+            },
+        ]
         onPlayerReady(player)
         player.play()
         coordinator.applyPlaybackSettings()
@@ -1951,6 +2054,8 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         coordinator.episodes = request.episodes
         coordinator.onRateChange = onRateChange
         coordinator.onDanmakuToggle = onDanmakuToggle
+        coordinator.onReload = onReload
+        coordinator.onPlaybackFailed = onPlaybackFailed
         coordinator.onGravityChange = onGravityChange
         coordinator.onDownloadCurrent = onDownloadCurrent
         coordinator.onProgress = onProgress
@@ -1975,6 +2080,10 @@ struct PlayerControllerView: UIViewControllerRepresentable {
                                           coordinator: Coordinator) {
         if let observer = coordinator.timeObserver {
             coordinator.player?.removeTimeObserver(observer)
+        }
+        coordinator.itemObservers.forEach { $0.invalidate() }
+        coordinator.notificationObservers.forEach {
+            NotificationCenter.default.removeObserver($0)
         }
         coordinator.aiExtractor?.detach()
         coordinator.player?.pause()
