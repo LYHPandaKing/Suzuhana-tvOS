@@ -2,6 +2,31 @@ import SwiftUI
 import AVKit
 import UIKit
 
+/// Stream asset WITH headers. AVPlayerItem(url:) sent no
+/// Referer/User-Agent, so re-resolved signed links that check
+/// them failed (🚫) even though the page resolver succeeded.
+enum StreamAsset {
+    static func make(url: URL, referer: String) -> AVPlayerItem {
+        var headers = ["User-Agent": Net.ua]
+        if !referer.isEmpty { headers["Referer"] = referer }
+        let asset = AVURLAsset(url: url, options: [
+            "AVURLAssetHTTPHeaderFieldsKey": headers])
+        return AVPlayerItem(asset: asset)
+    }
+    /// Wait until ready (or failed/timeout) WITHOUT touching
+    /// the currently playing item.
+    static func waitReady(_ item: AVPlayerItem,
+                          timeout: Double = 25) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if item.status == .readyToPlay { return true }
+            if item.status == .failed { return false }
+            try? await Task.sleep(nanoseconds: 250_000_000)
+        }
+        return item.status == .readyToPlay
+    }
+}
+
 // MARK: - Shared settings controls (Player.swift + Features.swift)
 //
 // Defined here so both files use one style. The system Toggle
@@ -905,7 +930,7 @@ struct PlayerView: View {
                         controlsVisible = visible
                     }
                 },
-                onPlayerReady: { playerRef = $0 },
+                onPlayerReady: { p in DispatchQueue.main.async { playerRef = p; playbackFailed = false } },
                 onProgress: { seconds, duration in
                     store.saveProgress(bgmId: req.bgmId,
                                        episodeName: req.episodeName,
@@ -1053,7 +1078,7 @@ struct PlayerView: View {
                         .filter { !$0.isEmpty }
                         .joined(separator: " · "),
                     player: playerRef,
-                    streamURL: req.url,
+                    streamURL: req.url, referer: req.referer,
                     danmakuCount: danmaku.count,
                     downloadSummary: uploads.totalCount > 0
                         ? "\(L.t("downloadingCount"))：\(uploads.activeCount) / \(uploads.totalCount)"
@@ -1116,25 +1141,44 @@ struct PlayerView: View {
         let generation = switchGeneration
         resolvingEpisodeName = req.episodeName
         resolveFailed = false
-        playbackFailed = false
-        playerRef?.pause()
+        // SAFE reload: do NOT pause or replace the working
+        // player until the new stream is verified ready.
+        // Old code paused, rebuilt the whole controller with
+        // an unverified link (no headers, seek before ready),
+        // so a bad re-resolve killed a playing video and the
+        // failure state stuck even after kill/relaunch resume.
         guard let stream = await Resolver.resolve(
                 page, referer: req.sourceReferer),
               let url = URL(string: stream) else {
             guard generation == switchGeneration else { return }
             resolvingEpisodeName = ""
-            playbackFailed = true
+            resolveFailed = true
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            if generation == switchGeneration { resolveFailed = false }
             return
         }
+        let item = StreamAsset.make(url: url, referer: page)
+        let ready = await StreamAsset.waitReady(item)
         guard generation == switchGeneration else { return }
         resolvingEpisodeName = ""
-        var next = req
-        // PlayRequest.id is a let UUID: rebuild so .id changes
-        // and the player controller is recreated with new link.
-        next = PlayRequest(url: url, title: req.title,
+        guard ready else {
+            // Keep old playback untouched.
+            resolveFailed = true
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            if generation == switchGeneration { resolveFailed = false }
+            return
+        }
+        playbackFailed = false
+        if position.isFinite && position > 5 {
+            await item.seek(to: CMTime(seconds: position,
+                                       preferredTimescale: 600),
+                            toleranceBefore: .zero,
+                            toleranceAfter: .zero)
+        }
+        var next = PlayRequest(url: url, title: req.title,
                            bgmId: req.bgmId, episode: req.episode,
                            showTitle: req.showTitle, stream: stream,
-                           referer: req.referer,
+                           referer: page,
                            episodeName: req.episodeName,
                            episodeTitle: req.episodeTitle,
                            resumeTime: position.isFinite && position > 5
@@ -1147,6 +1191,7 @@ struct PlayerView: View {
                            episodes: req.episodes,
                            sourceReferer: req.sourceReferer,
                            episodePageURL: page)
+        next.preloadedItem = item
         current = next
     }
 
@@ -1277,6 +1322,7 @@ struct MediaInfoView: View {
     var subtitle: String = ""
     let player: AVPlayer?
     var streamURL: URL? = nil
+    var referer: String = ""
     var danmakuCount: Int? = nil
     var downloadSummary: String? = nil
     @Environment(\.dismiss) var dismiss
@@ -1442,11 +1488,27 @@ struct MediaInfoView: View {
     private func refresh() async {
         loading = true
         defer { loading = false }
-        guard let item = player?.currentItem else { return }
-        // Tracks may not be loaded yet when the sheet opens
-        // early; ask the asset to load them explicitly.
+        // playerRef was set during makeUIViewController and
+        // SwiftUI dropped that state write, so player was nil
+        // and every card showed 「此來源未提供」 with no debug
+        // section. Fall back to loading the stream asset
+        // directly (with headers) so info always appears.
+        let item: AVPlayerItem
+        if let current = player?.currentItem {
+            item = current
+        } else if let streamURL {
+            item = StreamAsset.make(url: streamURL, referer: referer)
+            _ = await StreamAsset.waitReady(item, timeout: 15)
+        } else {
+            debugRows = [("項目狀態", "無播放項目")]
+            return
+        }
+        _ = try? await item.asset.load(.duration)
         _ = try? await item.asset.loadTracks(withMediaType: .video)
         _ = try? await item.asset.loadTracks(withMediaType: .audio)
+        if item.presentationSize.width <= 0 {
+            _ = await StreamAsset.waitReady(item, timeout: 10)
+        }
         var size = item.presentationSize
         var videoBitrate: Double = 0
         var audioBitrate: Double = 0
@@ -1492,7 +1554,13 @@ struct MediaInfoView: View {
         // codecs), when the stream is HLS.
         if let streamURL,
            streamURL.absoluteString.lowercased().contains(".m3u8"),
-           let (data, _) = try? await URLSession.shared.data(from: streamURL),
+           let (data, _) = try? await URLSession.shared.data(
+               for: { var r = URLRequest(url: streamURL)
+                      r.setValue(Net.ua, forHTTPHeaderField: "User-Agent")
+                      if !referer.isEmpty {
+                          r.setValue(referer, forHTTPHeaderField: "Referer")
+                      }
+                      return r }()),
            let playlist = String(data: data, encoding: .utf8) {
             var best: (w: Int, h: Int, bw: Int, codecs: String)?
             for line in playlist.components(separatedBy: .newlines)
@@ -2074,7 +2142,7 @@ struct PlayerControllerView: UIViewControllerRepresentable {
     }
 
     func makeUIViewController(context: Context) -> AVPlayerViewController {
-        let item = AVPlayerItem(url: request.url)
+        let item = request.preloadedItem ?? StreamAsset.make(url: request.url, referer: request.referer.isEmpty ? request.episodePageURL : request.referer)
         let player = AVPlayer(playerItem: item)
         let coordinator = context.coordinator
         coordinator.player = player
@@ -2175,14 +2243,15 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         }
         coordinator.overlay = overlay
 
-        // Resume where the user left off.
+        // Resume only once ready: seeking an unloaded item
+        // with zero tolerance could fail the item outright.
         if request.resumeTime > 5 {
-            let target = CMTime(seconds: request.resumeTime, preferredTimescale: 600)
-            player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                let now = CMTimeGetSeconds(player.currentTime())
-                if now.isFinite && now < request.resumeTime - 2 {
-                    player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+            let target = CMTime(seconds: request.resumeTime,
+                                preferredTimescale: 600)
+            Task { @MainActor in
+                if await StreamAsset.waitReady(item, timeout: 25) {
+                    await item.seek(to: target, toleranceBefore: .zero,
+                                    toleranceAfter: .zero)
                 }
             }
         }
@@ -2207,11 +2276,10 @@ struct PlayerControllerView: UIViewControllerRepresentable {
                 object: item, queue: .main) { [weak coordinator] _ in
                 coordinator?.onPlaybackFailed()
             },
-            NotificationCenter.default.addObserver(
-                forName: .AVPlayerItemPlaybackStalled,
-                object: item, queue: .main) { [weak coordinator] _ in
-                coordinator?.onPlaybackFailed()
-            },
+            // Stall alone is transient buffering, not failure:
+            // treating it as failed left the 🚫 hint stuck over
+            // a playing video. Only item.status == .failed and
+            // failedToPlayToEnd surface the reload hint.
         ]
         onPlayerReady(player)
         player.play()

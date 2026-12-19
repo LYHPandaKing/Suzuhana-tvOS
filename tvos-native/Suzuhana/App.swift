@@ -1554,6 +1554,8 @@ struct PlayRequest: Identifiable {
     /// Episode page URL, re-resolved by in-player reload when
     /// the stream link expires (🚫) without leaving playback.
     var episodePageURL: String = ""
+    /// Verified-ready item from safe reload, reused as-is.
+    var preloadedItem: AVPlayerItem? = nil
 }
 
 // MARK: - Detail
