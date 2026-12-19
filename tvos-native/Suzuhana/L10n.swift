@@ -316,5 +316,7 @@ enum L {
         "downloadEmptyTitle": [.zhHant: "尚未有下載任務", .zhHans: "尚未有下载任务", .en: "No download tasks yet", .ja: "ダウンロードタスクはまだありません"],
         "downloadEmptyHint": [.zhHant: "在選集頁面長按集數即可下載；完成後可在此掃描 QR code 下載檔案。", .zhHans: "在选集页面长按集数即可下载；完成后可在此扫描 QR code 下载档案。", .en: "Long-press an episode in the episode list to download it. When it finishes, scan the QR code here to get the file.", .ja: "エピソード一覧で長押ししてダウンロードできます。完了後、ここで QR コードをスキャンしてファイルを取得できます。"],
         "coverLoading": [.zhHant: "封面載入中", .zhHans: "封面加载中", .en: "Loading cover", .ja: "カバー読み込み中"],
+        "titleLogo": [.zhHant: "標題標誌", .zhHans: "标题标志", .en: "Title logo", .ja: "タイトルロゴ"],
+        "titleLogoHint": [.zhHant: "詳情頁與播放器會在標題左方顯示該番的實際標誌。預設使用免費來源，無需設定；標誌語言未必跟隨介面語言。如需按介面語言選取標誌，可免費申請 TMDB 或 fanart.tv API Key 後貼上，Key 只儲存在這部 Apple TV 的 Keychain。沒有標誌的番組只顯示文字。", .zhHans: "详情页与播放器会在标题左方显示该番的实际标志。默认使用免费来源，无需设定；标志语言未必跟随界面语言。如需按界面语言选取标志，可免费申请 TMDB 或 fanart.tv API Key 后粘贴，Key 只存在这台 Apple TV 的 Keychain。没有标志的番组只显示文字。", .en: "Detail and player show the show's actual logo left of the title. A free source is used by default; its language may not follow the interface. For language-matched logos, paste a free TMDB or fanart.tv API key; keys stay in this Apple TV Keychain. Shows without a logo show text only.", .ja: "詳細と再生画面でタイトル左に実際のロゴを表示します。既定は無料ソースで設定不要ですが、言語は画面言語と異なる場合があります。言語に合わせるには無料の TMDB または fanart.tv API キーを貼り付けてください。キーはこの Apple TV の Keychain にのみ保存されます。ロゴがない作品は文字のみ表示します。"],
     ]
 }

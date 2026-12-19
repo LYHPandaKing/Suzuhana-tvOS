@@ -1591,6 +1591,7 @@ struct DetailView: View {
     /// Unavailable sources start folded away; one row expands
     /// them instead of forcing a scroll past every dead rule.
     @State private var showUnavailable = false
+    @State private var logoURL: URL?
 
     var shown: BangumiItem { detail ?? item }
     var groupedRules: [String] {
@@ -1659,7 +1660,16 @@ struct DetailView: View {
                 HStack(alignment: .top, spacing: 36) {
                     CoverCard(item: shown)
                     VStack(alignment: .leading, spacing: 14) {
-                        Text(shown.title).font(.largeTitle.bold())
+                        HStack(alignment: .center, spacing: 20) {
+                            AnimeLogoView(url: logoURL, height: 84, maxWidth: 340)
+                            Text(shown.title).font(.largeTitle.bold())
+                        }
+                        .task(id: "\(shown.id)-\(L.lang.rawValue)") {
+                            logoURL = await AnimeLogo.fetch(
+                                bgmId: shown.id,
+                                japaneseTitle: shown.titleJa ?? shown.name,
+                                showTitle: shown.title)
+                        }
                         if shown.name != shown.title {
                             Text(shown.name).font(.title3).foregroundColor(.secondary)
                         }

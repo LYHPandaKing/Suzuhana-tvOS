@@ -106,6 +106,172 @@ enum AniSkip {
     }
 }
 
+// MARK: - Title logo (clearlogo)
+//
+// Free, no key: title -> Kitsu -> api.ani.zip/mappings ->
+// images[Clearlogo] (TVDB artwork republished by ani.zip;
+// verified live 2026-12-19, Frieren). ani.zip carries one
+// logo with no language tag (usually the Japanese logo).
+// AniList/Kitsu/Bangumi themselves have cover/banner only,
+// no clearlogo. Language-specific logos need a key:
+// TMDB /tv/{id}/images logos carry iso_639_1, fanart.tv
+// hdtvlogo carries lang; both keys are free but personal,
+// so they are optional settings stored in the Keychain.
+// With a key, the logo follows the app language
+// (zh -> en -> ja, en -> ja -> zh, ja -> en -> zh);
+// without one, the ani.zip logo is the fallback. No logo
+// at all means text only, no empty space reserved.
+
+enum AnimeLogo {
+    private static func keychain(_ service: String) -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: "apiKey",
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+    private static func setKeychain(_ service: String, _ value: String?) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: "apiKey",
+        ]
+        SecItemDelete(query as CFDictionary)
+        guard let value, !value.isEmpty,
+              let data = value.data(using: .utf8) else { return }
+        var attrs = query
+        attrs[kSecValueData as String] = data
+        SecItemAdd(attrs as CFDictionary, nil)
+    }
+    static var tmdbKey: String? {
+        get { keychain("com.suzuhana.tv.tmdb") }
+        set { setKeychain("com.suzuhana.tv.tmdb", newValue) }
+    }
+    static var fanartKey: String? {
+        get { keychain("com.suzuhana.tv.fanart") }
+        set { setKeychain("com.suzuhana.tv.fanart", newValue) }
+    }
+
+    private static var langPrefs: [String] {
+        switch L.lang {
+        case .zhHant, .zhHans: return ["zh", "en", "ja"]
+        case .en: return ["en", "ja", "zh"]
+        case .ja: return ["ja", "en", "zh"]
+        }
+    }
+
+    static func fetch(bgmId: Int, japaneseTitle: String,
+                      showTitle: String) async -> URL? {
+        let cacheKey = "logoCache"
+        let entryKey = "\(bgmId)-\(L.lang.rawValue)-\(tmdbKey == nil ? 0 : 1)\(fanartKey == nil ? 0 : 1)"
+        var cache = (UserDefaults.standard.dictionary(forKey: cacheKey)
+                     as? [String: String]) ?? [:]
+        if bgmId > 0, let hit = cache[entryKey] {
+            return hit.isEmpty ? nil : URL(string: hit)
+        }
+        let query = japaneseTitle.isEmpty ? showTitle : japaneseTitle
+        var found: String?
+        if !query.isEmpty,
+           let obj = await Net.json(
+            "https://kitsu.io/api/edge/anime?filter%5Btext%5D=\(Net.enc(query))&page%5Blimit%5D=5",
+            headers: ["Accept": "application/vnd.api+json"]) as? [String: Any],
+           let data = obj["data"] as? [[String: Any]], !data.isEmpty {
+            let pick = data.first { entry in
+                let titles = (entry["attributes"] as? [String: Any])?["titles"]
+                    as? [String: Any]
+                return (titles?["ja_jp"] as? String) == query
+                    || (titles?["en_jp"] as? String) == query
+                    || (titles?["en"] as? String) == query
+            } ?? data[0]
+            if let kitsuId = pick["id"] as? String,
+               let map = await Net.json(
+                "https://api.ani.zip/mappings?kitsu_id=\(kitsuId)")
+                as? [String: Any] {
+                let mappings = map["mappings"] as? [String: Any] ?? [:]
+                // Language-specific logo via optional TMDB key.
+                if found == nil, let key = tmdbKey,
+                   let tmdbId = (mappings["themoviedb_id"] as? String)
+                    ?? (mappings["themoviedb_id"] as? Int).map(String.init),
+                   let imgs = await Net.json(
+                    "https://api.themoviedb.org/3/tv/\(tmdbId)/images?api_key=\(key)&include_image_language=zh,en,ja,null")
+                    as? [String: Any],
+                   let logos = imgs["logos"] as? [[String: Any]] {
+                    for lang in langPrefs + [""] {
+                        let pool = logos.filter {
+                            (($0["iso_639_1"] as? String) ?? "") == lang
+                        }.sorted {
+                            (($0["vote_average"] as? NSNumber)?.doubleValue ?? 0)
+                                > (($1["vote_average"] as? NSNumber)?.doubleValue ?? 0)
+                        }
+                        if let path = pool.first?["file_path"] as? String {
+                            found = "https://image.tmdb.org/t/p/w500\(path)"
+                            break
+                        }
+                    }
+                }
+                // Language-specific logo via optional fanart.tv key.
+                if found == nil, let key = fanartKey,
+                   let tvdbId = (mappings["thetvdb_id"] as? Int).map(String.init)
+                    ?? (mappings["thetvdb_id"] as? String),
+                   let art = await Net.json(
+                    "https://webservice.fanart.tv/v3/tv/\(tvdbId)?api_key=\(key)")
+                    as? [String: Any] {
+                    let logos = ((art["hdtvlogo"] as? [[String: Any]]) ?? [])
+                        + ((art["clearlogo"] as? [[String: Any]]) ?? [])
+                    for lang in langPrefs + [""] {
+                        if let hit = logos.first(where: {
+                            (($0["lang"] as? String) ?? "") == lang
+                        }), let url = hit["url"] as? String {
+                            found = url
+                            break
+                        }
+                    }
+                }
+                // Free fallback: ani.zip clearlogo.
+                if found == nil,
+                   let images = map["images"] as? [[String: Any]] {
+                    found = images.first {
+                        ($0["coverType"] as? String) == "Clearlogo"
+                    }?["url"] as? String
+                }
+            }
+        }
+        if bgmId > 0 {
+            cache[entryKey] = found ?? ""
+            UserDefaults.standard.set(cache, forKey: cacheKey)
+        }
+        return found.flatMap(URL.init(string:))
+    }
+}
+
+/// Actual title logo, slightly larger than the title text,
+/// never focusable; renders nothing (no reserved space)
+/// when the show has no logo.
+struct AnimeLogoView: View {
+    let url: URL?
+    var height: CGFloat = 76
+    var maxWidth: CGFloat = 320
+    var body: some View {
+        if let url {
+            AsyncImage(url: url) { phase in
+                if let image = phase.image {
+                    image.resizable().scaledToFit()
+                        .frame(maxWidth: maxWidth, maxHeight: height)
+                        .shadow(color: .black.opacity(0.6), radius: 4, y: 2)
+                }
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+    }
+}
+
 // MARK: - External subtitles (srt / ass / vtt parsing)
 
 struct SubtitleCue: Equatable {
@@ -986,6 +1152,32 @@ struct PlayerSubtitleView: View {
                     Text(server.status).foregroundColor(.secondary)
                 }
             }
+            Section(L.t("titleLogo")) {
+                Text(L.t("titleLogoHint")).foregroundColor(.secondary)
+                if AnimeLogo.tmdbKey != nil {
+                    Text("TMDB: \(L.t("ruleLoggedIn"))").foregroundColor(.secondary)
+                    Button(L.t("delete"), role: .destructive) {
+                        AnimeLogo.tmdbKey = nil; logoStatus = ""
+                    }
+                }
+                SecureField("TMDB API Key", text: $tmdbKeyInput)
+                Button(L.t("save")) {
+                    let v = tmdbKeyInput.trimmingCharacters(in: .whitespaces)
+                    if !v.isEmpty { AnimeLogo.tmdbKey = v; tmdbKeyInput = ""; logoStatus = L.t("save") }
+                }.disabled(tmdbKeyInput.trimmingCharacters(in: .whitespaces).isEmpty)
+                if AnimeLogo.fanartKey != nil {
+                    Text("fanart.tv: \(L.t("ruleLoggedIn"))").foregroundColor(.secondary)
+                    Button(L.t("delete"), role: .destructive) {
+                        AnimeLogo.fanartKey = nil; logoStatus = ""
+                    }
+                }
+                SecureField("fanart.tv API Key", text: $fanartKeyInput)
+                Button(L.t("save")) {
+                    let v = fanartKeyInput.trimmingCharacters(in: .whitespaces)
+                    if !v.isEmpty { AnimeLogo.fanartKey = v; fanartKeyInput = ""; logoStatus = L.t("save") }
+                }.disabled(fanartKeyInput.trimmingCharacters(in: .whitespaces).isEmpty)
+                if !logoStatus.isEmpty { Text(logoStatus).foregroundColor(.secondary) }
+            }
             Section(L.t("aiSubtitle")) {
                 OnOffRow(title: L.t("aiSubtitleEnabled"),
                          isOn: Binding(
@@ -1208,6 +1400,9 @@ struct PlaybackSettingsView: View {
     @State private var jimakuStatus = ""
     @State private var assrtTokenInput = ""
     @State private var assrtStatus = ""
+    @State private var tmdbKeyInput = ""
+    @State private var fanartKeyInput = ""
+    @State private var logoStatus = ""
 
     private var conversionBinding: Binding<DanmakuTextConversion> {
         Binding(get: { store.resolvedSubtitleConversion },

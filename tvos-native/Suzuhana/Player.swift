@@ -832,6 +832,7 @@ struct PlayerView: View {
     @State private var resolvingEpisodeName = ""
     @State private var resolveFailed = false
     @State private var switchGeneration = 0
+    @State private var logoURL: URL?
 
     private var req: PlayRequest { current ?? request }
 
@@ -910,6 +911,9 @@ struct PlayerView: View {
             .ignoresSafeArea()
 
             VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .center, spacing: 18) {
+                    AnimeLogoView(url: logoURL, height: 64, maxWidth: 260)
+                    VStack(alignment: .leading, spacing: 6) {
                     Text(L.t("nowPlaying"))
                         .font(.subheadline).foregroundColor(.white.opacity(0.8))
                         .shadow(color: .black, radius: 2)
@@ -922,6 +926,8 @@ struct PlayerView: View {
                          : "\(req.episodeName) · \(req.episodeTitle)")
                         .font(.headline).foregroundColor(.white)
                         .shadow(color: .black, radius: 2)
+                    }
+                    }
                 if store.danmakuOn {
                     Text("\(L.t("danmakuCount")) \(danmaku.count) \(L.t("countUnit"))")
                         .font(.headline).foregroundColor(.white)
@@ -957,6 +963,11 @@ struct PlayerView: View {
                     .shadow(color: .black.opacity(0.5),
                             radius: 12, x: 0, y: 4))
             .padding(.leading, 48).padding(.top, 36)
+            .task(id: req.bgmId) {
+                logoURL = await AnimeLogo.fetch(
+                    bgmId: req.bgmId, japaneseTitle: req.japaneseTitle,
+                    showTitle: req.showTitle)
+            }
             .allowsHitTesting(false)
             // Fade together with the built-in floating UI.
             .opacity(controlsVisible ? 1 : 0)
