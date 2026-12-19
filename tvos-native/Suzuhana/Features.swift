@@ -439,6 +439,60 @@ struct SkipInterval: Equatable {
     let episodeLength: Double
 }
 
+
+/// Title-logo keys (Keychain) + language preference order.
+enum AnimeLogo {
+    private static let service = "com.suzuhana.tv.logo"
+    static var langPrefs: [String] {
+        switch L.lang {
+        case .zhHant, .zhHans: return ["zh", "en", "ja"]
+        case .en: return ["en", "ja", "zh"]
+        case .ja: return ["ja", "en", "zh"]
+        }
+    }
+    static var tmdbKey: String? {
+        get { read("tmdb") } set { write("tmdb", newValue) }
+    }
+    static var fanartKey: String? {
+        get { read("fanart") } set { write("fanart", newValue) }
+    }
+    static func fetch(bgmId: Int, japaneseTitle: String,
+                      showTitle: String) async -> URL? {
+        await AniSkip.fetch(bgmId: bgmId, japaneseTitle: japaneseTitle,
+                            showTitle: showTitle)
+    }
+    private static func read(_ account: String) -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+    private static func write(_ account: String, _ value: String?) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        guard let value, !value.isEmpty,
+              let data = value.data(using: .utf8) else {
+            SecItemDelete(query as CFDictionary); return
+        }
+        if SecItemUpdate(query as CFDictionary,
+                         [kSecValueData as String: data] as CFDictionary)
+            == errSecSuccess { return }
+        var attrs = query
+        attrs[kSecValueData as String] = data
+        SecItemAdd(attrs as CFDictionary, nil)
+    }
+}
+
 enum AniSkip {
     /// Kitsu candidate titles for exact matching.
     static func kitsuTitles(_ entry: [String: Any]) -> [String] {
@@ -561,7 +615,7 @@ enum AniSkip {
     static func fetch(bgmId: Int, japaneseTitle: String,
                       showTitle: String) async -> URL? {
         let cacheKey = "logoCacheV2"
-        let entryKey = "\(bgmId)-\(L.lang.rawValue)-\(tmdbKey == nil ? 0 : 1)\(fanartKey == nil ? 0 : 1)"
+        let entryKey = "\(bgmId)-\(L.lang.rawValue)-\(AnimeLogo.tmdbKey == nil ? 0 : 1)\(AnimeLogo.fanartKey == nil ? 0 : 1)"
         if bgmId > 0, let hit = LookupCache.read(cacheKey, entry: entryKey),
            hit.fresh {
             return hit.value.isEmpty ? nil : URL(string: hit.value)
@@ -601,9 +655,9 @@ enum AniSkip {
             let mappings = map["mappings"] as? [String: Any] ?? [:]
             // Language-specific logo via optional TMDB key. The
             // key goes only to api.themoviedb.org (fixed host).
-            if found == nil, let key = tmdbKey,
-               let tmdbId = (mappings["themoviedb_id"] as? String)
-                ?? (mappings["themoviedb_id"] as? Int).map(String.init),
+            if found == nil, let key = AnimeLogo.tmdbKey,
+               let tmdbId: String = (mappings["themoviedb_id"] as? String)
+                ?? (mappings["themoviedb_id"] as? Int).map(String.init) ?? "",
                !tmdbId.isEmpty, tmdbId.allSatisfy({ $0.isNumber }) {
                 let (imgsObj, imgsReachable) = await FeatureNet.json(
                     "https://api.themoviedb.org/3/tv/\(tmdbId)/images?api_key=\(FeatureNet.enc(key))&include_image_language=zh,en,ja,null")
@@ -611,7 +665,7 @@ enum AniSkip {
                 sawFailure = sawFailure || !imgsReachable
                 if let imgs = imgsObj as? [String: Any],
                    let logos = imgs["logos"] as? [[String: Any]] {
-                    for lang in langPrefs + [""] {
+                    for lang in AnimeLogo.langPrefs + [""] {
                         let pool = logos.filter {
                             (($0["iso_639_1"] as? String) ?? "") == lang
                         }.sorted {
@@ -628,7 +682,7 @@ enum AniSkip {
             }
             // Language-specific logo via optional fanart.tv key.
             // The key goes only to webservice.fanart.tv.
-            if found == nil, let key = fanartKey,
+            if found == nil, let key = AnimeLogo.fanartKey,
                let tvdbId = (mappings["thetvdb_id"] as? Int).map(String.init)
                 ?? (mappings["thetvdb_id"] as? String),
                !tvdbId.isEmpty, tvdbId.allSatisfy({ $0.isNumber }) {
@@ -639,7 +693,7 @@ enum AniSkip {
                 if let art = artObj as? [String: Any] {
                     let logos = ((art["hdtvlogo"] as? [[String: Any]]) ?? [])
                         + ((art["clearlogo"] as? [[String: Any]]) ?? [])
-                    for lang in langPrefs + [""] {
+                    for lang in AnimeLogo.langPrefs + [""] {
                         if let hit = logos.first(where: {
                             (($0["lang"] as? String) ?? "") == lang
                         }), let url = hit["url"] as? String {
