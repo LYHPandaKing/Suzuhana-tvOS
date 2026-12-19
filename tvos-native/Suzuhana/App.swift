@@ -1661,7 +1661,7 @@ struct DetailView: View {
                     CoverCard(item: shown)
                     VStack(alignment: .leading, spacing: 14) {
                         HStack(alignment: .center, spacing: 20) {
-                            AnimeLogoView(url: logoURL, height: 84, maxWidth: 340)
+                            AnimeLogoView(url: logoURL, height: 150, maxWidth: 620)
                             Text(shown.title).font(.largeTitle.bold())
                         }
                         .task(id: "\(shown.id)-\(L.lang.rawValue)") {

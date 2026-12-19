@@ -875,6 +875,7 @@ struct PlayerView: View {
                 videoGravity: store.videoGravity,
                 sheetContent: { which in AnyView(sheetView(which)) },
                 onRateChange: { store.playbackRate = $0 },
+                onDanmakuToggle: { store.danmakuSettings.enabled = $0 },
                 onGravityChange: { store.videoGravity = $0 },
                 onDownloadCurrent: {
                     uploads.enqueue(stream: req.stream,
@@ -912,7 +913,7 @@ struct PlayerView: View {
 
             VStack(alignment: .leading, spacing: 10) {
                     HStack(alignment: .center, spacing: 18) {
-                    AnimeLogoView(url: logoURL, height: 64, maxWidth: 260)
+                    AnimeLogoView(url: logoURL, height: 120, maxWidth: 520)
                     VStack(alignment: .leading, spacing: 6) {
                     Text(L.t("nowPlaying"))
                         .font(.subheadline).foregroundColor(.white.opacity(0.8))
@@ -1490,6 +1491,7 @@ struct PlayerControllerView: UIViewControllerRepresentable {
     let videoGravity: String
     let sheetContent: (PlayerView.PlayerSheet) -> AnyView
     let onRateChange: (Double) -> Void
+    let onDanmakuToggle: (Bool) -> Void
     let onGravityChange: (String) -> Void
     let onDownloadCurrent: () -> Void
     let onMenuExit: () -> Void
@@ -1529,6 +1531,8 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         var secondaryOffset: Double = 0
         var onAIStatus: (String) -> Void = { _ in }
         var playbackRate: Double = 1.0
+        var danmakuEnabled = true
+        var onDanmakuToggle: (Bool) -> Void = { _ in }
         var videoGravity = "aspect"
         var currentSkip: SkipInterval?
         private var tickCount = 0
@@ -1677,6 +1681,22 @@ struct PlayerControllerView: UIViewControllerRepresentable {
                 systemImage: "info.circle") { [weak self] in
                 self?.presentSheet(.info)
             })
+            // Quick danmaku on/off in the same row; state in
+            // the title, toggles the shared setting at once.
+            items.append(transportAction(
+                title: "\(L.t("danmaku")) \(L.t(danmakuEnabled ? "on" : "off"))",
+                systemImage: danmakuEnabled
+                    ? "text.bubble.fill" : "text.bubble") { [weak self] in
+                guard let self else { return }
+                self.danmakuEnabled.toggle()
+                self.onDanmakuToggle(self.danmakuEnabled)
+                if var s = self.overlay?.settings {
+                    s.enabled = self.danmakuEnabled
+                    self.overlay?.settings = s
+                }
+                self.overlay?.setNeedsDisplay()
+                self.rebuildTransportItems()
+            })
             items.append(transportAction(
                 title: L.t("danmakuSettings"),
                 systemImage: "text.bubble") { [weak self] in
@@ -1811,6 +1831,8 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         coordinator.sheetContent = sheetContent
         coordinator.episodes = request.episodes
         coordinator.onRateChange = onRateChange
+        coordinator.onDanmakuToggle = onDanmakuToggle
+        coordinator.danmakuEnabled = settings.enabled
         coordinator.onGravityChange = onGravityChange
         coordinator.onDownloadCurrent = onDownloadCurrent
         coordinator.onProgress = onProgress
@@ -1928,9 +1950,14 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         coordinator.sheetContent = sheetContent
         coordinator.episodes = request.episodes
         coordinator.onRateChange = onRateChange
+        coordinator.onDanmakuToggle = onDanmakuToggle
         coordinator.onGravityChange = onGravityChange
         coordinator.onDownloadCurrent = onDownloadCurrent
         coordinator.onProgress = onProgress
+        if coordinator.danmakuEnabled != settings.enabled {
+            coordinator.danmakuEnabled = settings.enabled
+            coordinator.rebuildTransportItems()
+        }
         if coordinator.playbackRate != playbackRate
             || coordinator.videoGravity != videoGravity {
             coordinator.playbackRate = playbackRate
