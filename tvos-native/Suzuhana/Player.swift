@@ -1686,10 +1686,8 @@ enum DebugInfoSnapshot {
         if assetTracks.isEmpty { assetTracks = item.asset.tracks }
         for track in assetTracks {
             let codec = track.formatDescriptions.first
-                .flatMap { $0 as? CMFormatDescription }
-                .map {
-                    codecName(CMFormatDescriptionGetMediaSubType($0))
-                } ?? ""
+                .map { codecName(CMFormatDescriptionGetMediaSubType(
+                    $0 as CMFormatDescription)) } ?? ""
             if track.mediaType == .video {
                 let natural = track.naturalSize
                     .applying(track.preferredTransform)
@@ -1702,8 +1700,10 @@ enum DebugInfoSnapshot {
             } else if track.mediaType == .audio,
                       audioCodec.isEmpty {
                 audioCodec = codec
-                if let fd = track.formatDescriptions.first
-                       as? CMFormatDescription,
+                if let raw = track.formatDescriptions.first,
+                   CFGetTypeID(raw as CFTypeRef)
+                       == CMFormatDescriptionGetTypeID(),
+                   let fd = raw as CMFormatDescription?,
                    let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(
                        fd)?.pointee,
                    asbd.mSampleRate > 0 {
