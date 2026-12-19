@@ -1830,7 +1830,6 @@ struct PlayerControllerView: UIViewControllerRepresentable {
                         self?.presentSheet(.downloads)
                     },
                 ])
-            more.discoverabilityTitle = L.t("more")
             items.append(more)
             vc.transportBarCustomMenuItems = items
         }
