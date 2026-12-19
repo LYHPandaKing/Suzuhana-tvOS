@@ -137,10 +137,10 @@ enum SuzuhanaUIText {
     }
     static var resolvingSwitchHint: String {
         switch L.lang {
-        case .zhHant: return "解析完成後會自動切換集數，請稍候。"
-        case .zhHans: return "解析完成后会自动切换集数，请稍候。"
-        case .en: return "The episode will switch automatically when ready."
-        case .ja: return "解析が終わると自動でエピソードが切り替わります。"
+        case .zhHant: return "解析完成後會自動繼續播放，請稍候。"
+        case .zhHans: return "解析完成后会自动继续播放，请稍候。"
+        case .en: return "Playback will continue automatically when ready."
+        case .ja: return "解析が終わると自動で再生が続きます。"
         }
     }
     static var exportCardHint: String {
@@ -858,6 +858,7 @@ struct PlayerView: View {
     @State private var resolveFailed = false
     @State private var playbackFailed = false
     @State private var switchGeneration = 0
+    @State private var reloading = false
     @State private var logoURL: URL?
 
     private var req: PlayRequest { current ?? request }
@@ -1126,72 +1127,174 @@ struct PlayerView: View {
         }
     }
 
-    /// Re-resolve the same episode's stream in place: links
-    /// expire after a while / on episode switch and AVPlayer
-    /// shows 🚫. Keeps position, danmaku and subtitles; no
-    /// need to leave to the episode list or kill the app.
+    /// Reload as a brand-new visit, exactly like entering
+    /// playback from the episode list the first time:
+    /// re-search the same source (no SourceCache, no URL
+    /// cache), re-read its roads/episodes, re-resolve the
+    /// same episode to a freshly issued stream link, then
+    /// swap it into the SAME player at the same position.
+    ///
+    /// The old reload only re-resolved `episodePageURL`.
+    /// For API sources such as giriGiriLove that URL *is*
+    /// the old stream itself, so nothing was re-fetched
+    /// from the source; and it waited for an AVPlayerItem
+    /// that was never attached to a player to become
+    /// ready, which never happens, so it timed out after
+    /// ~25s and reported failure while the old video kept
+    /// playing behind the overlay.
     private func reloadStream() async {
-        let page = !req.episodePageURL.isEmpty ? req.episodePageURL
-            : req.episodes.first { $0.name == req.episodeName }?.url ?? ""
-        guard !page.isEmpty else { playbackFailed = true; return }
+        guard !reloading else { return }
+        reloading = true
+        defer { reloading = false }
         let position = playerRef.map {
             CMTimeGetSeconds($0.currentTime())
         } ?? req.resumeTime
+        let wasPlaying = (playerRef?.rate ?? 0) > 0
+            || playerRef?.timeControlStatus == .waitingToPlayAtSpecifiedRate
         switchGeneration += 1
         let generation = switchGeneration
         resolvingEpisodeName = req.episodeName
         resolveFailed = false
-        // SAFE reload: do NOT pause or replace the working
-        // player until the new stream is verified ready.
-        // Old code paused, rebuilt the whole controller with
-        // an unverified link (no headers, seek before ready),
-        // so a bad re-resolve killed a playing video and the
-        // failure state stuck even after kill/relaunch resume.
-        guard let stream = await Resolver.resolve(
-                page, referer: req.sourceReferer),
-              let url = URL(string: stream) else {
+        func fail() async {
             guard generation == switchGeneration else { return }
             resolvingEpisodeName = ""
             resolveFailed = true
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             if generation == switchGeneration { resolveFailed = false }
-            return
         }
-        let item = StreamAsset.make(url: url, referer: page)
-        let ready = await StreamAsset.waitReady(item)
+        // 1) Fresh visit to the source: same rule, same
+        //    wording order as first entry (custom keyword,
+        //    then title variants), bypassing every cache.
+        var fresh: (episode: Episode, referer: String,
+                    episodes: [Episode], road: String)?
+        if let rule = RuleStore.shared.all.first(
+            where: { $0.name == req.rule }) {
+            var keywords: [String] = []
+            func addKeyword(_ k: String?) {
+                guard let k, !k.isEmpty else { return }
+                for v in [TitleVariants.simplified(k), k]
+                where !keywords.contains(v) { keywords.append(v) }
+            }
+            addKeyword(store.sourceKeyword(bgmId: req.bgmId,
+                                           rule: req.rule))
+            addKeyword(req.episodeTitle)
+            for v in TitleVariants.make(title: req.showTitle,
+                                        name: req.japaneseTitle) {
+                addKeyword(v)
+            }
+            for alias in req.aliasTitles.prefix(3) { addKeyword(alias) }
+            search: for keyword in keywords.prefix(8) {
+                let results = await RuleEngine.search(
+                    rule: rule, keyword: keyword)
+                guard generation == switchGeneration else { return }
+                // Best match: same source title, same road,
+                // and it must contain this episode.
+                let ranked = results.compactMap {
+                    result -> (Int, SourceResult, Episode)? in
+                    guard let ep = result.episodes.first(
+                        where: { $0.name == req.episodeName })
+                        ?? result.episodes.first(
+                            where: { $0.number == req.episode })
+                    else { return nil }
+                    var score = 0
+                    if result.title == req.episodeTitle { score += 4 }
+                    if result.road == req.road { score += 2 }
+                    if ep.name == req.episodeName { score += 1 }
+                    return (score, result, ep)
+                }.sorted { $0.0 > $1.0 }
+                if let best = ranked.first, best.0 >= 3 {
+                    fresh = (best.2, best.1.referer,
+                             best.1.episodes, best.1.road)
+                    break search
+                }
+            }
+        }
+        // Fallback only for page-based sources: a fresh,
+        // uncached visit to the episode page itself. A
+        // media URL is never reused as its own "reload".
+        if fresh == nil {
+            let page = req.episodePageURL
+            if !page.isEmpty, !Resolver.isMedia(page) {
+                fresh = (Episode(name: req.episodeName, url: page),
+                         req.sourceReferer, req.episodes, req.road)
+            }
+        }
+        guard let fresh else { await fail(); return }
+        // 2) Re-resolve the freshly obtained episode link,
+        //    same call as first entry.
+        guard let stream = await Resolver.resolve(
+                fresh.episode.url, referer: fresh.referer),
+              let url = URL(string: stream) else {
+            await fail(); return
+        }
         guard generation == switchGeneration else { return }
-        resolvingEpisodeName = ""
+        // 3) Verify on a throwaway player (an item only
+        //    loads once attached to a player). The working
+        //    playback is untouched until this succeeds.
+        let assetReferer = fresh.referer.isEmpty
+            ? fresh.episode.url : fresh.referer
+        let item = StreamAsset.make(url: url, referer: assetReferer)
+        let probe = AVPlayer(playerItem: item)
+        probe.isMuted = true
+        let ready = await StreamAsset.waitReady(item, timeout: 20)
+        guard generation == switchGeneration else {
+            probe.replaceCurrentItem(with: nil); return
+        }
         guard ready else {
-            // Keep old playback untouched.
-            resolveFailed = true
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
-            if generation == switchGeneration { resolveFailed = false }
-            return
+            probe.replaceCurrentItem(with: nil)
+            await fail(); return
+        }
+        if position.isFinite && position > 5 {
+            _ = await item.seek(
+                to: CMTime(seconds: position, preferredTimescale: 600),
+                toleranceBefore: CMTime(seconds: 2, preferredTimescale: 600),
+                toleranceAfter: CMTime(seconds: 2, preferredTimescale: 600))
+        }
+        probe.replaceCurrentItem(with: nil)
+        // 4) Swap into the same player: danmaku, subtitles,
+        //    transport bar and position all stay. Roll back
+        //    to the old item if the new one dies on swap.
+        var next = req
+        next.url = url
+        next.stream = stream
+        next.referer = fresh.referer
+        next.sourceReferer = fresh.referer
+        next.episodePageURL = fresh.episode.url
+        next.episodes = fresh.episodes
+        next.road = fresh.road
+        next.resumeTime = position.isFinite && position > 5
+            ? position : req.resumeTime
+        next.preloadedItem = nil
+        resolvingEpisodeName = ""
+        if let player = playerRef {
+            let oldItem = player.currentItem
+            player.replaceCurrentItem(with: item)
+            if wasPlaying { player.play() }
+            let swappedReady = await StreamAsset.waitReady(
+                item, timeout: 10)
+            guard generation == switchGeneration else { return }
+            if !swappedReady, let oldItem {
+                player.replaceCurrentItem(with: oldItem)
+                if position.isFinite && position > 5 {
+                    _ = await oldItem.seek(
+                        to: CMTime(seconds: position,
+                                   preferredTimescale: 600),
+                        toleranceBefore: CMTime(seconds: 2,
+                                                preferredTimescale: 600),
+                        toleranceAfter: CMTime(seconds: 2,
+                                               preferredTimescale: 600))
+                }
+                if wasPlaying { player.play() }
+                await fail(); return
+            }
+            if wasPlaying {
+                player.rate = Float(store.playbackRate)
+            }
+        } else {
+            next.preloadedItem = item
         }
         playbackFailed = false
-        if position.isFinite && position > 5 {
-            await item.seek(to: CMTime(seconds: position,
-                                       preferredTimescale: 600),
-                            toleranceBefore: .zero,
-                            toleranceAfter: .zero)
-        }
-        var next = PlayRequest(url: url, title: req.title,
-                           bgmId: req.bgmId, episode: req.episode,
-                           showTitle: req.showTitle, stream: stream,
-                           referer: page,
-                           episodeName: req.episodeName,
-                           episodeTitle: req.episodeTitle,
-                           resumeTime: position.isFinite && position > 5
-                               ? position : req.resumeTime,
-                           japaneseTitle: req.japaneseTitle,
-                           rule: req.rule, road: req.road,
-                           romajiTitle: req.romajiTitle,
-                           englishTitle: req.englishTitle,
-                           aliasTitles: req.aliasTitles,
-                           episodes: req.episodes,
-                           sourceReferer: req.sourceReferer,
-                           episodePageURL: page)
-        next.preloadedItem = item
+        resolveFailed = false
         current = next
     }
 
@@ -1852,6 +1955,37 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         var onPlaybackFailed: () -> Void = {}
         var itemObservers: [NSKeyValueObservation] = []
         var notificationObservers: [NSObjectProtocol] = []
+        weak var observedItem: AVPlayerItem?
+
+        /// (Re)attach failure observers to the player's
+        /// current item; in-place reload swaps the item
+        /// without rebuilding the controller.
+        func observeCurrentItem() {
+            guard let item = player?.currentItem,
+                  item !== observedItem else { return }
+            observedItem = item
+            itemObservers.forEach { $0.invalidate() }
+            notificationObservers.forEach {
+                NotificationCenter.default.removeObserver($0)
+            }
+            itemObservers = [
+                item.observe(\.status, options: [.new]) {
+                    [weak self] item, _ in
+                    if item.status == .failed {
+                        DispatchQueue.main.async {
+                            self?.onPlaybackFailed()
+                        }
+                    }
+                }
+            ]
+            notificationObservers = [
+                NotificationCenter.default.addObserver(
+                    forName: .AVPlayerItemFailedToPlayToEndTime,
+                    object: item, queue: .main) { [weak self] _ in
+                    self?.onPlaybackFailed()
+                }
+            ]
+        }
         var videoGravity = "aspect"
         var currentSkip: SkipInterval?
         private var tickCount = 0
@@ -2261,26 +2395,9 @@ struct PlayerControllerView: UIViewControllerRepresentable {
             coordinator?.tick(time)
         }
         // Expired link / 🚫: surface a reload prompt instead
-        // of a dead player. Item failure, failed-to-end and
-        // prolonged stall all count.
-        coordinator.itemObservers = [
-            item.observe(\.status, options: [.new]) { [weak coordinator] item, _ in
-                if item.status == .failed {
-                    DispatchQueue.main.async { coordinator?.onPlaybackFailed() }
-                }
-            }
-        ]
-        coordinator.notificationObservers = [
-            NotificationCenter.default.addObserver(
-                forName: .AVPlayerItemFailedToPlayToEndTime,
-                object: item, queue: .main) { [weak coordinator] _ in
-                coordinator?.onPlaybackFailed()
-            },
-            // Stall alone is transient buffering, not failure:
-            // treating it as failed left the 🚫 hint stuck over
-            // a playing video. Only item.status == .failed and
-            // failedToPlayToEnd surface the reload hint.
-        ]
+        // of a dead player. Stall alone is transient
+        // buffering, not failure.
+        coordinator.observeCurrentItem()
         onPlayerReady(player)
         player.play()
         coordinator.applyPlaybackSettings()
@@ -2321,6 +2438,7 @@ struct PlayerControllerView: UIViewControllerRepresentable {
             coordinator.videoGravity = videoGravity
             coordinator.rebuildTransportItems()
         }
+        coordinator.observeCurrentItem()
         coordinator.applyPlaybackSettings()
         if let vc = vc as? SuzuhanaPlayerViewController {
             vc.onMenuExit = onMenuExit

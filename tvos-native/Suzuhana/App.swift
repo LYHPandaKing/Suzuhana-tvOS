@@ -175,7 +175,8 @@ enum Net {
 
     static func get(_ url: String, headers: [String: String] = [:]) async -> String? {
         guard let u = URL(string: url) else { return nil }
-        var req = URLRequest(url: u, timeoutInterval: 8)
+        var req = URLRequest(url: u, timeoutInterval: 15)
+        req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         req.setValue(ua, forHTTPHeaderField: "User-Agent")
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
@@ -193,7 +194,8 @@ enum Net {
     static func postForm(_ url: String, fields: [URLQueryItem],
                          headers: [String: String] = [:]) async -> String? {
         guard let u = URL(string: url) else { return nil }
-        var req = URLRequest(url: u, timeoutInterval: 8)
+        var req = URLRequest(url: u, timeoutInterval: 15)
+        req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         req.httpMethod = "POST"
         req.setValue(ua, forHTTPHeaderField: "User-Agent")
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
@@ -209,7 +211,8 @@ enum Net {
     static func postJSON(_ url: String, body: [String: Any],
                          headers: [String: String] = [:]) async -> Any? {
         guard let u = URL(string: url) else { return nil }
-        var req = URLRequest(url: u, timeoutInterval: 8)
+        var req = URLRequest(url: u, timeoutInterval: 15)
+        req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         req.httpMethod = "POST"
         req.setValue(ua, forHTTPHeaderField: "User-Agent")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -1528,8 +1531,8 @@ struct GridFocus: ViewModifier {
 // MARK: - Player request (player itself in Player.swift)
 
 struct PlayRequest: Identifiable {
-    let id = UUID()
-    let url: URL
+    var id = UUID()
+    var url: URL
     let title: String
     let bgmId: Int
     let episode: Int
