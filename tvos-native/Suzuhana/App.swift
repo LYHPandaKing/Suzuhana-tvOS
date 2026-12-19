@@ -3153,7 +3153,6 @@ struct MyView: View {
                     .disabled(store.favourites.isEmpty)
                 }
             }
-            .scrollContentBackground(.hidden)
             .opaquePage()
             .toolbar(.hidden, for: .navigationBar) // no floating grey title overlay
             .confirmationDialog(
@@ -3332,7 +3331,6 @@ struct RulesView: View {
                 }
             }
         }
-        .scrollContentBackground(.hidden)
         .opaquePage()
         .toolbar(.hidden, for: .navigationBar) // no floating grey title overlay
         .onAppear {

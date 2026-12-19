@@ -1110,7 +1110,7 @@ struct PlayerView: View {
             return
         }
         guard generation == switchGeneration else { return }
-        resolvingEpisodeName = 
+        resolvingEpisodeName = ""
         let next = PlayRequest(url: url,
                            title: "\(req.showTitle) \(episode.name)",
                            bgmId: req.bgmId,

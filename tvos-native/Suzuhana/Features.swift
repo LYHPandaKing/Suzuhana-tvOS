@@ -976,6 +976,9 @@ struct PlayerSubtitleView: View {
     @State private var keyword = ""
     @State private var searchedKeyword = ""
     @State private var confirmClearSavedName = false
+    @State private var tmdbKeyInput = ""
+    @State private var fanartKeyInput = ""
+    @State private var logoStatus = ""
 
     /// Aliases de-duplicated, without repeating the main title.
     private var dedupedAliases: [String] {

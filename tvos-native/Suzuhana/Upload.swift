@@ -800,7 +800,6 @@ struct DownloadTasksView: View {
                 Button(inSheet ? L.t("close") : L.t("back")) { dismiss() }
             }
         }
-        .scrollContentBackground(.hidden)
         .opaquePage()
         .toolbar(.hidden, for: .navigationBar) // no floating grey title overlay
         .onExitCommand {

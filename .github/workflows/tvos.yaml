@@ -83,7 +83,6 @@ jobs:
           name: tvos_outputs
           path: Kazumi_tvos_*.ipa
       - name: Build native SwiftUI tvOS app
-        continue-on-error: true
         run: |
           brew install xcodegen
           cd tvos-native
@@ -111,4 +110,4 @@ jobs:
         with:
           name: tvos_native_outputs
           path: Suzuhana_*.ipa
-          if-no-files-found: ignore
+          if-no-files-found: error
