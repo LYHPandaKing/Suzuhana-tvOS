@@ -1,4 +1,5 @@
 import Foundation
+import Security
 import SwiftUI
 import CoreImage.CIFilterBuiltins
 import AVFoundation
@@ -18,6 +19,36 @@ struct UploadRecord: Identifiable, Codable {
     let url: String
     let expiresAt: String
     let date: Date
+
+    enum CodingKeys: String, CodingKey {
+        case title, url, expiresAt, date
+    }
+}
+
+/// One element that decodes to nil instead of failing the
+/// whole array: a single corrupt/legacy entry in persisted
+/// tasks or records must not wipe every other entry.
+struct LossyDecodable<T: Decodable>: Decodable {
+    let value: T?
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        value = try? container.decode(T.self)
+    }
+}
+
+extension UploadRecord {
+    /// Tolerant: missing/legacy fields default instead of
+    /// failing (records with no URL are dropped by the loader).
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        title = String((try c.decodeIfPresent(
+            String.self, forKey: .title) ?? "").prefix(512))
+        url = String((try c.decodeIfPresent(
+            String.self, forKey: .url) ?? "").prefix(8192))
+        expiresAt = String((try c.decodeIfPresent(
+            String.self, forKey: .expiresAt) ?? "").prefix(64))
+        date = try c.decodeIfPresent(Date.self, forKey: .date) ?? Date()
+    }
 }
 
 /// One download-then-upload job. Persisted so failed/interrupted
@@ -47,6 +78,61 @@ struct DownloadTask: Identifiable, Codable {
     var englishTitle: String? = nil
     var japaneseTitle: String? = nil
     var fileName: String? = nil
+    // Re-resolve data for retry: a stored stream link is
+    // usually signed and expired by retry time, so the
+    // episode page / source identity is kept to obtain a
+    // fresh link instead of reusing the dead one.
+    var episodePageURL: String? = nil
+    var sourceReferer: String? = nil
+    var episodeTitle: String? = nil
+    var bgmId: Int? = nil
+    /// Attempts so far; > 0 means this run is a retry and the
+    /// stream must be re-resolved first.
+    var attempts: Int? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, stream, referer, state, progress, message
+        case url, expiresAt, date, sourceName, showTitle
+        case episodeName, episodeNumber, roadName, romajiTitle
+        case englishTitle, japaneseTitle, fileName
+        case episodePageURL, sourceReferer, episodeTitle, bgmId
+        case attempts
+    }
+
+    /// Strict identity: is this the same episode from the same
+    /// source and road? Empty/missing fields never count as a
+    /// match (the old loose matching treated an unknown show
+    /// or road as "same", so cancelling could hit another
+    /// road's download and de-duplication could merge distinct
+    /// episodes). A stream-link match still requires no
+    /// contradiction in source/episode.
+    func matchesIdentity(sourceName: String, showTitle: String,
+                         episodeName: String, episodeNumber: Int,
+                         roadName: String, stream: String) -> Bool {
+        func known(_ a: String?, _ b: String) -> Bool {
+            !(a ?? "").isEmpty && !b.isEmpty
+        }
+        if !stream.isEmpty, self.stream == stream {
+            if known(self.sourceName, sourceName),
+               self.sourceName != sourceName { return false }
+            if let n = self.episodeNumber, n > 0, episodeNumber > 0,
+               n != episodeNumber { return false }
+            if known(self.episodeName, episodeName),
+               self.episodeName != episodeName { return false }
+            return true
+        }
+        guard known(self.sourceName, sourceName),
+              self.sourceName == sourceName,
+              known(self.showTitle, showTitle),
+              self.showTitle == showTitle,
+              (self.roadName ?? "") == roadName
+        else { return false }
+        if let n = self.episodeNumber, n > 0, episodeNumber > 0 {
+            return n == episodeNumber
+        }
+        return known(self.episodeName, episodeName)
+            && self.episodeName == episodeName
+    }
 
     /// "[Source] Romaji Title - 01 [road]" file naming.
     var fileBaseName: String {
@@ -122,6 +208,67 @@ struct DownloadTask: Identifiable, Codable {
     var percent: Int { Int((min(max(progress, 0), 1) * 100).rounded()) }
 }
 
+extension DownloadTask {
+    /// Tolerant per-field decode: tasks saved by older builds
+    /// (missing newer fields) or with one damaged field still
+    /// load with defaults instead of failing the whole list.
+    /// Unknown states become .failed, never auto-run.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        func text(_ key: CodingKeys, _ cap: Int) throws -> String {
+            String((try c.decodeIfPresent(String.self, forKey: key)
+                    ?? "").prefix(cap))
+        }
+        func optText(_ key: CodingKeys, _ cap: Int) throws -> String? {
+            let v = try c.decodeIfPresent(String.self, forKey: key)
+            return v.map { String($0.prefix(cap)) }
+        }
+        let rawID = try text(.id, 128)
+        id = rawID.isEmpty ? UUID().uuidString : rawID
+        title = try text(.title, 512)
+        stream = try text(.stream, 8192)
+        referer = try text(.referer, 8192)
+        state = (try c.decodeIfPresent(String.self, forKey: .state))
+            .flatMap(State.init(rawValue:)) ?? .failed
+        let rawProgress = try c.decodeIfPresent(
+            Double.self, forKey: .progress) ?? 0
+        progress = rawProgress.isFinite
+            ? min(max(rawProgress, 0), 1) : 0
+        message = try text(.message, 512)
+        url = try optText(.url, 8192)
+        expiresAt = try optText(.expiresAt, 64)
+        date = try c.decodeIfPresent(Date.self, forKey: .date) ?? Date()
+        sourceName = try optText(.sourceName, 256)
+        showTitle = try optText(.showTitle, 512)
+        episodeName = try optText(.episodeName, 256)
+        episodeNumber = try c.decodeIfPresent(
+            Int.self, forKey: .episodeNumber)
+        roadName = try optText(.roadName, 256)
+        romajiTitle = try optText(.romajiTitle, 512)
+        englishTitle = try optText(.englishTitle, 512)
+        japaneseTitle = try optText(.japaneseTitle, 512)
+        fileName = try optText(.fileName, 512)
+        episodePageURL = try optText(.episodePageURL, 8192)
+        sourceReferer = try optText(.sourceReferer, 8192)
+        episodeTitle = try optText(.episodeTitle, 512)
+        bgmId = try c.decodeIfPresent(Int.self, forKey: .bgmId)
+        attempts = try c.decodeIfPresent(Int.self, forKey: .attempts)
+    }
+}
+
+/// Localised strings with no L10n key yet (written Chinese in
+/// the interface, like SuzuhanaUIText in Player.swift).
+enum UploadUIText {
+    static var queueFull: String {
+        switch L.lang {
+        case .zhHant: return "下載任務已達上限，請待現有任務完成後再加入。"
+        case .zhHans: return "下载任务已达上限，请待现有任务完成后再加入。"
+        case .en: return "Download queue is full. Wait for current tasks to finish."
+        case .ja: return "ダウンロードキューが上限に達しています。現在のタスクの完了をお待ちください。"
+        }
+    }
+}
+
 @MainActor
 final class UploadStore: ObservableObject {
     @Published var records: [UploadRecord] = [] { didSet { saveRecords() } }
@@ -147,6 +294,13 @@ final class UploadStore: ObservableObject {
     private var saveSuppressed = false
     private var lastProgressAt: [String: Date] = [:]
     private var lastProgressMark: [String: (state: DownloadTask.State, percent: Int)] = [:]
+    private var pruneTimer: Timer?
+    /// Queue bounds: at most this many active jobs, and only
+    /// the newest finished jobs/records are kept, so the
+    /// persisted lists cannot grow without limit.
+    static let maxActiveTasks = 10
+    static let maxKeptTasks = 50
+    static let maxKeptRecords = 100
 
     var busy: Bool { activeCount > 0 }
     var activeCount: Int { tasks.filter(\.isActive).count }
@@ -161,25 +315,56 @@ final class UploadStore: ObservableObject {
     var progressPercent: Int? { overallPercent }
 
     init() {
-        if let data = UserDefaults.standard.data(forKey: "uploads"),
-           let v = try? JSONDecoder().decode([UploadRecord].self, from: data) {
-            records = v
-        }
-        if let data = UserDefaults.standard.data(forKey: "downloadTasks"),
-           let v = try? JSONDecoder().decode([DownloadTask].self, from: data) {
-            // Anything mid-flight when the app exited was interrupted.
-            tasks = v.map { task in
+        // Per-entry tolerant load: one corrupt/legacy entry is
+        // skipped, the rest survive. Duplicate ids (which
+        // break list identity and generation tracking) are
+        // re-keyed, duplicate record URLs de-duplicated.
+        var seenURLs = Set<String>()
+        records = Self.loadLossy(UploadRecord.self, key: "uploads")
+            .filter { !$0.url.isEmpty && seenURLs.insert($0.url).inserted }
+            .prefix(Self.maxKeptRecords).map { $0 }
+        var seenIDs = Set<String>()
+        tasks = Self.loadLossy(DownloadTask.self, key: "downloadTasks")
+            .map { task in
                 var t = task
+                if !seenIDs.insert(t.id).inserted {
+                    t.id = UUID().uuidString
+                    seenIDs.insert(t.id)
+                }
+                // Anything mid-flight when the app exited was
+                // interrupted.
                 if t.isActive {
                     t.state = .failed
                     t.message = L.t("taskFailed")
+                    t.progress = 0
                 }
                 return t
             }
-        }
         loaded = true
         Self.sweepStaleTempFiles()
         pruneExpired()
+        // Expiry cleanup also while the app stays open, not
+        // only at launch / when the task list is opened.
+        pruneTimer = Timer.scheduledTimer(
+            withTimeInterval: 3600, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.pruneExpired() }
+        }
+    }
+    private static func loadLossy<T: Decodable>(
+        _ type: T.Type, key: String) -> [T] {
+        guard let data = UserDefaults.standard.data(forKey: key)
+        else { return [] }
+        if let v = try? JSONDecoder().decode(
+            [LossyDecodable<T>].self, from: data) {
+            return v.compactMap(\.value)
+        }
+        // Wholly unreadable payload: keep a copy instead of
+        // silently overwriting it with an empty list.
+        let backupKey = key + ".corrupt"
+        if UserDefaults.standard.data(forKey: backupKey) == nil {
+            UserDefaults.standard.set(data, forKey: backupKey)
+        }
+        return []
     }
     /// Temp files from a previous launch (killed mid-download,
     /// crash during remux / multipart) are never resumed, so
@@ -205,31 +390,62 @@ final class UploadStore: ObservableObject {
         return FileManager.default.temporaryDirectory
             .appendingPathComponent(name)
     }
-    /// Completed tasks past their expiry date are deleted
+    /// Completed tasks/records past their expiry are deleted
     /// automatically (the storage.to link is dead by then).
+    /// Entries whose expiry is missing/unparseable fall back
+    /// to age (anonymous links live ~3 days, so a week-old
+    /// entry with no readable expiry is certainly dead), and
+    /// finished history is trimmed to the newest entries.
+    /// Active jobs are never pruned.
     func pruneExpired() {
         let now = Date()
-        func expired(_ text: String?) -> Bool {
-            guard let text, !text.isEmpty,
-                  let date = Self.parseDate(text) else { return false }
-            return date < now
+        func expired(_ text: String?, since date: Date) -> Bool {
+            if let text, !text.isEmpty,
+               let expiry = Self.parseDate(text) {
+                return expiry <= now
+            }
+            return date.addingTimeInterval(7 * 86_400) <= now
         }
-        let keptTasks = tasks.filter { !($0.state == .done && expired($0.expiresAt)) }
-        if keptTasks.count != tasks.count { tasks = keptTasks }
-        let keptRecords = records.filter { !expired($0.expiresAt) }
+        var kept = tasks.filter {
+            $0.state != .done || !expired($0.expiresAt, since: $0.date)
+        }
+        // Trim finished history, newest first (list order),
+        // keeping every active job regardless of position.
+        var finishedKept = 0
+        kept = kept.filter { task in
+            if task.isActive { return true }
+            finishedKept += 1
+            return finishedKept <= Self.maxKeptTasks
+        }
+        if kept.count != tasks.count {
+            let removed = Set(tasks.map(\.id)).subtracting(kept.map(\.id))
+            tasks = kept
+            for id in removed where running[id] == nil {
+                generations[id] = nil
+                lastProgressAt[id] = nil
+                lastProgressMark[id] = nil
+            }
+        }
+        let keptRecords = records
+            .filter { !expired($0.expiresAt, since: $0.date) }
+            .prefix(Self.maxKeptRecords).map { $0 }
         if keptRecords.count != records.count { records = keptRecords }
     }
     static func parseDate(_ text: String) -> Date? {
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = iso.date(from: text) { return d }
+        if let d = iso.date(from: trimmed) { return d }
         iso.formatOptions = [.withInternetDateTime]
-        if let d = iso.date(from: text) { return d }
+        if let d = iso.date(from: trimmed) { return d }
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
-        for format in ["yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd"] {
+        f.timeZone = TimeZone(secondsFromGMT: 0)
+        for format in ["yyyy-MM-dd'T'HH:mm:ss.SSS",
+                       "yyyy-MM-dd'T'HH:mm:ss",
+                       "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd"] {
             f.dateFormat = format
-            if let d = f.date(from: text) { return d }
+            if let d = f.date(from: trimmed) { return d }
         }
         return nil
     }
@@ -265,7 +481,8 @@ final class UploadStore: ObservableObject {
         // a mid-flight percentage.
         let snapshot = tasks.map { task -> DownloadTask in
             var t = task
-            if t.isActive { t.progress = 0 }
+            if t.isActive || !t.progress.isFinite { t.progress = 0 }
+            t.progress = min(max(t.progress, 0), 1)
             return t
         }
         guard let data = try? JSONEncoder().encode(snapshot) else { return }
@@ -277,8 +494,24 @@ final class UploadStore: ObservableObject {
                  sourceName: String = "", showTitle: String = "",
                  episodeName: String = "", episodeNumber: Int = 0,
                  roadName: String = "", romajiTitle: String = "",
-                 englishTitle: String = "", japaneseTitle: String = "")
+                 englishTitle: String = "", japaneseTitle: String = "",
+                 episodePageURL: String = "",
+                 sourceReferer: String = "",
+                 episodeTitle: String = "", bgmId: Int = 0)
         -> DownloadTask {
+        // De-duplicate: the same episode from the same source
+        // and road already queued/downloading/uploading is
+        // returned as-is instead of downloading twice.
+        if let existing = tasks.first(where: {
+            $0.isActive && $0.matchesIdentity(
+                sourceName: sourceName, showTitle: showTitle,
+                episodeName: episodeName,
+                episodeNumber: episodeNumber, roadName: roadName,
+                stream: stream)
+        }) {
+            status = "\(L.t("downloadQueued"))：\(existing.displayTitle)"
+            return existing
+        }
         var task = DownloadTask(title: title, stream: stream, referer: referer)
         task.sourceName = sourceName.isEmpty ? nil : sourceName
         task.showTitle = showTitle.isEmpty ? nil : showTitle
@@ -288,6 +521,21 @@ final class UploadStore: ObservableObject {
         task.romajiTitle = romajiTitle.isEmpty ? nil : romajiTitle
         task.englishTitle = englishTitle.isEmpty ? nil : englishTitle
         task.japaneseTitle = japaneseTitle.isEmpty ? nil : japaneseTitle
+        task.episodePageURL = episodePageURL.isEmpty
+            ? nil : episodePageURL
+        task.sourceReferer = sourceReferer.isEmpty ? nil : sourceReferer
+        task.episodeTitle = episodeTitle.isEmpty ? nil : episodeTitle
+        task.bgmId = bgmId > 0 ? bgmId : nil
+        // Queue cap: refuse beyond the active limit instead of
+        // accumulating an unbounded backlog. The returned task
+        // is not inserted.
+        guard activeCount < Self.maxActiveTasks else {
+            status = UploadUIText.queueFull
+            task.state = .failed
+            task.message = UploadUIText.queueFull
+            return task
+        }
+        pruneExpired()
         tasks.insert(task, at: 0)
         status = "\(L.t("downloadQueued"))：\(title)"
         pump()
@@ -311,6 +559,7 @@ final class UploadStore: ObservableObject {
             file: file, filename: filename,
             contentType: "application/json", title: title)
         records.insert(record, at: 0)
+        pruneExpired()
         return record
     }
 
@@ -338,6 +587,10 @@ final class UploadStore: ObservableObject {
     func retry(_ id: String) {
         guard let task = tasks.first(where: { $0.id == id }),
               !task.isActive else { return }
+        guard activeCount < Self.maxActiveTasks else {
+            status = UploadUIText.queueFull
+            return
+        }
         // Same rule as cancel: if the previous attempt is
         // still unwinding, this retry just queues; pump()
         // is a no-op until the old task finishes, and the
@@ -351,6 +604,9 @@ final class UploadStore: ObservableObject {
             t.message = ""
             t.url = nil
             t.expiresAt = nil
+            // Marks the next run as a retry: it re-resolves a
+            // fresh stream link before downloading.
+            t.attempts = (t.attempts ?? 0) + 1
         }
         pump()
     }
@@ -426,6 +682,72 @@ final class UploadStore: ObservableObject {
         running[id] = (generation, job)
     }
 
+    /// Whether a retry has anything to re-resolve from: a
+    /// non-media episode page, or source + show identity for
+    /// a fresh search of the same road.
+    private static func canReresolve(_ task: DownloadTask) -> Bool {
+        if let page = task.episodePageURL, !page.isEmpty,
+           !Resolver.isMedia(page) { return true }
+        return !(task.sourceName ?? "").isEmpty
+            && !(task.showTitle ?? "").isEmpty
+    }
+
+    /// Fresh stream link for a retry, within one overall
+    /// deadline: re-resolve the stored episode page, else
+    /// re-search the same source requiring the same road and
+    /// the same episode (by name), then resolve that page.
+    private func reresolve(_ task: DownloadTask) async
+        -> (stream: String, referer: String,
+            episodePageURL: String?)? {
+        let deadline = Date().addingTimeInterval(60)
+        let pageReferer = task.sourceReferer ?? task.referer
+        if let page = task.episodePageURL, !page.isEmpty,
+           !Resolver.isMedia(page),
+           let stream = await Resolver.resolve(
+               page, referer: pageReferer) {
+            return (stream, pageReferer, page)
+        }
+        guard Date() < deadline,
+              let ruleName = task.sourceName, !ruleName.isEmpty,
+              let showTitle = task.showTitle, !showTitle.isEmpty,
+              let rule = RuleStore.shared.all.first(
+                  where: { $0.name == ruleName })
+        else { return nil }
+        var keywords: [String] = []
+        func addKeyword(_ k: String?) {
+            guard let k, !k.isEmpty else { return }
+            for v in [TitleVariants.simplified(k), k]
+            where !keywords.contains(v) { keywords.append(v) }
+        }
+        addKeyword(task.episodeTitle)
+        for v in TitleVariants.make(
+            title: showTitle, name: task.japaneseTitle ?? "") {
+            addKeyword(v)
+        }
+        for keyword in keywords.prefix(6) {
+            if Date() >= deadline { return nil }
+            let results = await RuleEngine.search(
+                rule: rule, keyword: keyword)
+            for result in results {
+                // Same road only, same episode by name (number
+                // only when the name is unknown).
+                if let road = task.roadName, !road.isEmpty,
+                   result.road != road { continue }
+                let episode = (task.episodeName ?? "").isEmpty
+                    ? result.episodes.first(
+                        where: { $0.number == (task.episodeNumber ?? -1) })
+                    : result.episodes.first(
+                        where: { $0.name == task.episodeName })
+                guard let episode, Date() < deadline,
+                      let stream = await Resolver.resolve(
+                          episode.url, referer: result.referer)
+                else { continue }
+                return (stream, result.referer, episode.url)
+            }
+        }
+        return nil
+    }
+
     private func run(_ id: String, generation: UInt64) async {
         guard isCurrent(id, generation),
               let task = tasks.first(where: { $0.id == id }),
@@ -436,9 +758,40 @@ final class UploadStore: ObservableObject {
                 t.progress = 0
                 t.message = "\(L.t("downloading")) 0%"
             }
+            // Retry: the stored stream link is usually signed
+            // and long expired, so obtain a fresh one from the
+            // episode page / source first. Only legacy tasks
+            // with no re-resolve data fall back to the stored
+            // link; if re-resolving was possible but failed,
+            // fail honestly instead of downloading a dead link.
+            var stream = task.stream
+            var referer = task.referer
+            if (task.attempts ?? 0) > 0 {
+                update(id, generation: generation, persist: false) { t in
+                    guard t.state == .downloading else { return }
+                    t.message = L.t("resolving")
+                }
+                if let fresh = await reresolve(task) {
+                    if Task.isCancelled || !isCurrent(id, generation) {
+                        throw CancellationError()
+                    }
+                    stream = fresh.stream
+                    referer = fresh.referer
+                    update(id, generation: generation) { t in
+                        t.stream = fresh.stream
+                        t.referer = fresh.referer
+                        if let page = fresh.episodePageURL {
+                            t.episodePageURL = page
+                        }
+                        t.message = "\(L.t("downloading")) 0%"
+                    }
+                } else if Self.canReresolve(task) {
+                    throw UploadError.message(L.t("resolveFail"))
+                }
+            }
             let (file, filename, contentType) = try await Self.download(
-                stream: task.stream, title: task.fileBaseName,
-                referer: task.referer,
+                stream: stream, title: task.fileBaseName,
+                referer: referer,
                 onConverting: { [weak self] in
                     Task { @MainActor in
                         self?.update(id, generation: generation,
@@ -492,6 +845,7 @@ final class UploadStore: ObservableObject {
                 t.message = L.t("taskDone")
             }
             status = L.t("uploadDone")
+            pruneExpired()
         } catch is CancellationError {
             update(id, generation: generation) { t in
                 if t.isActive {
@@ -1105,11 +1459,60 @@ final class UploadStore: ObservableObject {
 
     // MARK: storage.to anonymous upload
 
+    /// storage.to visitor identity, kept in the Keychain
+    /// (it identifies this device's anonymous uploads, like
+    /// the other tokens in the app). A token previously kept
+    /// in UserDefaults is migrated, preserving identity, and
+    /// the defaults copy removed once the Keychain holds it.
+    /// Cached in memory so a Keychain write failure cannot
+    /// mint a different identity on every request.
+    private static let visitorTokenLock = NSLock()
+    private static var cachedVisitorToken: String?
     static var visitorToken: String {
-        let key = "storageVisitorToken"
-        if let existing = UserDefaults.standard.string(forKey: key) { return existing }
-        let token = UUID().uuidString
-        UserDefaults.standard.set(token, forKey: key)
+        visitorTokenLock.lock()
+        defer { visitorTokenLock.unlock() }
+        if let cachedVisitorToken { return cachedVisitorToken }
+        let service = "com.suzuhana.tv.storage"
+        let account = "visitorToken"
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        var item: CFTypeRef?
+        var readQuery = query
+        readQuery[kSecReturnData as String] = true
+        readQuery[kSecMatchLimit as String] = kSecMatchLimitOne
+        if SecItemCopyMatching(readQuery as CFDictionary, &item)
+            == errSecSuccess,
+           let data = item as? Data,
+           let token = String(data: data, encoding: .utf8),
+           !token.isEmpty {
+            cachedVisitorToken = token
+            UserDefaults.standard.removeObject(
+                forKey: "storageVisitorToken")
+            return token
+        }
+        let legacy = UserDefaults.standard.string(
+            forKey: "storageVisitorToken")
+        let token = (legacy?.isEmpty == false)
+            ? legacy! : UUID().uuidString
+        if let data = token.data(using: .utf8) {
+            var attrs = query
+            attrs[kSecValueData as String] = data
+            let added = SecItemAdd(attrs as CFDictionary, nil)
+            let stored = added == errSecSuccess
+                || (added == errSecDuplicateItem
+                    && SecItemUpdate(
+                        query as CFDictionary,
+                        [kSecValueData as String: data]
+                            as CFDictionary) == errSecSuccess)
+            if stored {
+                UserDefaults.standard.removeObject(
+                    forKey: "storageVisitorToken")
+            }
+        }
+        cachedVisitorToken = token
         return token
     }
 

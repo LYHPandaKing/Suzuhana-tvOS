@@ -13,6 +13,19 @@ import UIKit
 // Each tab owns its NavigationStack(path:) so Menu/back pops one
 // level instead of dropping to the tvOS home screen.
 
+/// Four-language wording for strings that have no L10n.swift
+/// entry yet (that file is outside this change). Written
+/// Chinese for both Chinese variants, matching the app style.
+private func appText(_ zhHant: String, _ zhHans: String,
+                     _ en: String, _ ja: String) -> String {
+    switch L.lang {
+    case .zhHant: return zhHant
+    case .zhHans: return zhHans
+    case .en: return en
+    case .ja: return ja
+    }
+}
+
 // MARK: - Models
 
 struct BangumiItem: Identifiable, Codable, Hashable {
@@ -51,19 +64,33 @@ struct BangumiItem: Identifiable, Codable, Hashable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(Int.self, forKey: .id)
-        name = (try? c.decode(String.self, forKey: .name)) ?? ""
-        nameCn = try? c.decode(String.self, forKey: .nameCn)
-        summary = try? c.decode(String.self, forKey: .summary)
+        // Every other field is optional and length-capped: one
+        // malformed or oversized field (persisted data, import,
+        // remote catalogue) must not lose the whole record.
+        func text(_ key: CodingKeys, limit: Int) -> String? {
+            guard let value = try? c.decode(String.self, forKey: key)
+            else { return nil }
+            return String(value.prefix(limit))
+        }
+        name = text(.name, limit: 1_000) ?? ""
+        nameCn = text(.nameCn, limit: 1_000)
+        summary = text(.summary, limit: 20_000)
         images = try? c.decode(Images.self, forKey: .images)
-        airDate = try? c.decode(String.self, forKey: .airDate)
-        ratingScore = try? c.decode(Double.self, forKey: .ratingScore)
-        altTitles = (try? c.decode([String].self, forKey: .altTitles)) ?? []
-        titleEn = try? c.decode(String.self, forKey: .titleEn)
-        titleRomaji = try? c.decode(String.self, forKey: .titleRomaji)
-        titleJa = try? c.decode(String.self, forKey: .titleJa)
-        titleZhTw = try? c.decode(String.self, forKey: .titleZhTw)
-        summaryEn = try? c.decode(String.self, forKey: .summaryEn)
-        summaryJa = try? c.decode(String.self, forKey: .summaryJa)
+        airDate = text(.airDate, limit: 32)
+        if let rating = try? c.decode(Double.self, forKey: .ratingScore),
+           rating.isFinite {
+            ratingScore = min(max(rating, 0), 10)
+        } else {
+            ratingScore = nil
+        }
+        altTitles = ((try? c.decode([String].self, forKey: .altTitles)) ?? [])
+            .prefix(50).map { String($0.prefix(500)) }
+        titleEn = text(.titleEn, limit: 1_000)
+        titleRomaji = text(.titleRomaji, limit: 1_000)
+        titleJa = text(.titleJa, limit: 1_000)
+        titleZhTw = text(.titleZhTw, limit: 1_000)
+        summaryEn = text(.summaryEn, limit: 20_000)
+        summaryJa = text(.summaryJa, limit: 20_000)
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -123,7 +150,9 @@ struct BangumiItem: Identifiable, Codable, Hashable {
         return out
     }
     var cover: URL? {
-        URL(string: images?.large ?? images?.common ?? images?.medium ?? "")
+        let raw = images?.large ?? images?.common ?? images?.medium ?? ""
+        guard raw.count <= 2_048 else { return nil }
+        return URL(string: raw)
     }
 }
 
@@ -149,16 +178,63 @@ struct Episode: Identifiable, Hashable {
     var number: Int { Self.parseNumber(name) }
     /// First plausible episode number only: "12.5" is a special
     /// (0 = unknown, never synced), a leading year is skipped,
-    /// digits are never concatenated across the title.
+    /// digits are never concatenated across the title, and a
+    /// resolution is never an episode: "1080p 第12集",
+    /// "[720P] 12" and "1920x1080 第12集" all parse as 12,
+    /// while a bare "第1080集" still parses as 1080.
     static func parseNumber(_ name: String) -> Int {
         let pattern = #"(\d+)(?:\.(\d+))?"#
         guard let re = try? NSRegularExpression(pattern: pattern) else { return 0 }
         let ns = name as NSString
+        // UTF-16 units, so an emoji or other surrogate pair
+        // beside the number can never trap a Character init.
+        func unit(at index: Int) -> UInt16? {
+            guard index >= 0, index < ns.length else { return nil }
+            return ns.character(at: index)
+        }
+        func isDigit(_ value: UInt16?) -> Bool {
+            guard let value else { return false }
+            return (48...57).contains(Int(value))
+        }
         for m in re.matches(in: name, range: NSRange(location: 0, length: ns.length)) {
             guard let v = Int(ns.substring(with: m.range(at: 1))) else { continue }
+            let start = m.range.location
+            let end = m.range.location + m.range.length
+            // Resolution suffix / dimensions: 1080p, 720P60,
+            // 1920x1080 (both halves), 1280×720.
+            // p / P
+            if let next = unit(at: end), next == 112 || next == 80 {
+                continue
+            }
+            // x / X / × followed by a digit
+            if let next = unit(at: end),
+               next == 120 || next == 88 || next == 215,
+               isDigit(unit(at: end + 1)) {
+                continue
+            }
+            if let prev = unit(at: start - 1),
+               prev == 120 || prev == 88 || prev == 215,
+               isDigit(unit(at: start - 2)) {
+                continue
+            }
+            // Frame rate after a resolution: 720p60, 1080P24.
+            // ("EP12" is safe: the P there follows a letter.)
+            if let prev = unit(at: start - 1),
+               prev == 112 || prev == 80,
+               isDigit(unit(at: start - 2)) {
+                continue
+            }
+            // Explicit frame rate: 24fps, 60FPS.
+            if let next = unit(at: end), next == 102 || next == 70,
+               let second = unit(at: end + 1),
+               second == 112 || second == 80,
+               let third = unit(at: end + 2),
+               third == 115 || third == 83 {
+                continue
+            }
             if m.range(at: 2).location != NSNotFound { return 0 }
             if v >= 1900 && v <= 2100 { continue }
-            if v > 0 && v <= 5000 { return v }
+            if v > 0 && v <= 10_000 { return v }
         }
         return 0
     }
@@ -209,15 +285,43 @@ enum DanmakuTextConversion: String, Codable, CaseIterable {
 
 enum Net {
     static let ua = "Mozilla/5.0 (AppleTV; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15"
+    /// Hard cap on every response body read through Net
+    /// (catalogue, danmaku, source pages, covers, Bangumi
+    /// sync). The body is streamed and the transfer is
+    /// cancelled the moment the cap is exceeded, so a hostile
+    /// or broken endpoint cannot exhaust memory first and be
+    /// rejected afterwards.
+    static let maxResponseBytes = 8 * 1024 * 1024
 
-    static func get(_ url: String, headers: [String: String] = [:]) async -> String? {
-        guard let u = URL(string: url) else { return nil }
+    static func fetch(_ request: URLRequest)
+        async -> (Data, HTTPURLResponse)? {
+        let fetcher = BoundedNetFetcher(limit: maxResponseBytes)
+        return await withTaskCancellationHandler(handler: {
+            fetcher.cancel()
+        }, operation: {
+            await fetcher.start(request)
+        })
+    }
+
+    private static func request(_ url: String, method: String = "GET",
+                                headers: [String: String] = [:],
+                                body: Data? = nil) -> URLRequest? {
+        guard let u = URL(string: url),
+              let scheme = u.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else { return nil }
         var req = URLRequest(url: u, timeoutInterval: 15)
         req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        req.httpMethod = method
         req.setValue(ua, forHTTPHeaderField: "User-Agent")
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              (resp as? HTTPURLResponse).map({ (200..<400).contains($0.statusCode) }) ?? true
+        req.httpBody = body
+        return req
+    }
+
+    static func get(_ url: String, headers: [String: String] = [:]) async -> String? {
+        guard let req = request(url, headers: headers),
+              let (data, resp) = await fetch(req),
+              (200..<300).contains(resp.statusCode)
         else { return nil }
         return String(data: data, encoding: .utf8)
     }
@@ -230,33 +334,27 @@ enum Net {
 
     static func postForm(_ url: String, fields: [URLQueryItem],
                          headers: [String: String] = [:]) async -> String? {
-        guard let u = URL(string: url) else { return nil }
-        var req = URLRequest(url: u, timeoutInterval: 15)
-        req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        req.httpMethod = "POST"
-        req.setValue(ua, forHTTPHeaderField: "User-Agent")
-        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         var comps = URLComponents(); comps.queryItems = fields
-        req.httpBody = comps.percentEncodedQuery?.data(using: .utf8)
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              (resp as? HTTPURLResponse).map({ (200..<400).contains($0.statusCode) }) ?? true
+        var allHeaders = headers
+        allHeaders["Content-Type"] = "application/x-www-form-urlencoded"
+        guard let req = request(
+                url, method: "POST", headers: allHeaders,
+                body: comps.percentEncodedQuery?.data(using: .utf8)),
+              let (data, resp) = await fetch(req),
+              (200..<300).contains(resp.statusCode)
         else { return nil }
         return String(data: data, encoding: .utf8)
     }
 
     static func postJSON(_ url: String, body: [String: Any],
                          headers: [String: String] = [:]) async -> Any? {
-        guard let u = URL(string: url) else { return nil }
-        var req = URLRequest(url: u, timeoutInterval: 15)
-        req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        req.httpMethod = "POST"
-        req.setValue(ua, forHTTPHeaderField: "User-Agent")
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
-        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              (resp as? HTTPURLResponse).map({ (200..<400).contains($0.statusCode) }) ?? true
+        var allHeaders = headers
+        allHeaders["Content-Type"] = "application/json"
+        guard let payload = try? JSONSerialization.data(withJSONObject: body),
+              let req = request(url, method: "POST",
+                                headers: allHeaders, body: payload),
+              let (data, resp) = await fetch(req),
+              (200..<300).contains(resp.statusCode)
         else { return nil }
         return try? JSONSerialization.jsonObject(with: data)
     }
@@ -267,6 +365,140 @@ enum Net {
         var allowed = CharacterSet.alphanumerics
         allowed.insert(charactersIn: "-._~")
         return s.addingPercentEncoding(withAllowedCharacters: allowed) ?? s
+    }
+}
+
+/// Streaming fetcher behind Net.fetch: enforces the byte cap
+/// while downloading (declared length first, then chunk by
+/// chunk), honours task cancellation, and only follows
+/// http/https redirects, dropping credentials when a redirect
+/// crosses hosts or downgrades https to http.
+private final class BoundedNetFetcher: NSObject, URLSessionDataDelegate {
+    private let limit: Int
+    private let lock = NSLock()
+    private var data = Data()
+    private var response: HTTPURLResponse?
+    private var continuation: CheckedContinuation<(Data, HTTPURLResponse)?, Never>?
+    private var finished = false
+    private var cancelled = false
+    private var task: URLSessionDataTask?
+    private var session: URLSession?
+
+    init(limit: Int) { self.limit = limit }
+
+    func start(_ request: URLRequest) async -> (Data, HTTPURLResponse)? {
+        await withCheckedContinuation { cont in
+            lock.lock()
+            if cancelled {
+                lock.unlock()
+                cont.resume(returning: nil)
+                return
+            }
+            continuation = cont
+            let config = URLSessionConfiguration.ephemeral
+            config.timeoutIntervalForRequest = request.timeoutInterval
+            config.timeoutIntervalForResource =
+                max(30, request.timeoutInterval * 2)
+            let session = URLSession(configuration: config,
+                                     delegate: self, delegateQueue: nil)
+            self.session = session
+            let task = session.dataTask(with: request)
+            self.task = task
+            lock.unlock()
+            task.resume()
+        }
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let task = self.task
+        lock.unlock()
+        task?.cancel()
+        finish(nil)
+    }
+
+    private func finish(_ result: (Data, HTTPURLResponse)?) {
+        lock.lock()
+        guard !finished else { lock.unlock(); return }
+        finished = true
+        let cont = continuation
+        continuation = nil
+        let session = self.session
+        self.session = nil
+        task = nil
+        lock.unlock()
+        session?.invalidateAndCancel()
+        cont?.resume(returning: result)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard let http = response as? HTTPURLResponse else {
+            completionHandler(.cancel)
+            finish(nil)
+            return
+        }
+        if http.expectedContentLength > Int64(limit) {
+            completionHandler(.cancel)
+            finish(nil)
+            return
+        }
+        lock.lock()
+        self.response = http
+        data = Data()
+        lock.unlock()
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive chunk: Data) {
+        lock.lock()
+        data.append(chunk)
+        let overLimit = data.count > limit
+        lock.unlock()
+        if overLimit {
+            dataTask.cancel()
+            finish(nil)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didCompleteWithError error: Error?) {
+        lock.lock()
+        let result: (Data, HTTPURLResponse)?
+        if error == nil && !cancelled, let response {
+            result = (data, response)
+        } else {
+            result = nil
+        }
+        lock.unlock()
+        finish(result)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        guard let url = request.url,
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            // Refuse the redirect; the 3xx response itself is
+            // delivered and callers reject non-2xx statuses.
+            completionHandler(nil)
+            return
+        }
+        var next = request
+        let fromHost = response.url?.host?.lowercased()
+        let toHost = url.host?.lowercased()
+        let downgrade = response.url?.scheme?.lowercased() == "https"
+            && scheme == "http"
+        if fromHost != toHost || downgrade {
+            next.setValue(nil, forHTTPHeaderField: "Authorization")
+            next.setValue(nil, forHTTPHeaderField: "Cookie")
+        }
+        completionHandler(next)
     }
 }
 
@@ -291,6 +523,87 @@ struct DanmakuSettings: Codable, Equatable {
     /// nil means on (the readable default).
     var mergeDuplicates: Bool? = nil
     var mergeDuplicatesOn: Bool { mergeDuplicates ?? true }
+
+    /// Snap/clamp every numeric field to the values the
+    /// settings pickers actually offer, so a stored value
+    /// outside the offered set can never leave a picker with
+    /// no selection or the overlay with an impossible size.
+    mutating func clamp() {
+        func snap(_ value: Double, _ allowed: [Double],
+                  fallback: Double) -> Double {
+            guard value.isFinite else { return fallback }
+            return allowed.min(by: { abs($0 - value) < abs($1 - value) })
+                ?? fallback
+        }
+        area = snap(area, [1.0, 0.75, 0.5, 0.25, 0.125, 0.0625],
+                    fallback: 0.5)
+        speed = snap(speed, [0.7, 1.0, 1.4], fallback: 1.0)
+        fontSize = fontSize.isFinite
+            ? min(max(fontSize, 20), 56) : 34
+        opacity = opacity.isFinite
+            ? min(max(opacity, 0.1), 1.0) : 0.9
+        var seen = Set<String>()
+        blockedKeywords = blockedKeywords.compactMap { keyword in
+            let trimmed = keyword.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty, trimmed.count <= 100,
+                  seen.insert(trimmed).inserted else { return nil }
+            return trimmed
+        }
+        if blockedKeywords.count > 200 {
+            blockedKeywords = Array(blockedKeywords.prefix(200))
+        }
+    }
+}
+
+extension DanmakuSettings {
+    /// Per-field tolerant decoding: one malformed field falls
+    /// back to its default instead of discarding every
+    /// danmaku setting the user saved.
+    init(from decoder: Decoder) throws {
+        self.init()
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = (try? c.decode(Bool.self, forKey: .enabled)) ?? enabled
+        bold = (try? c.decode(Bool.self, forKey: .bold)) ?? bold
+        showTop = (try? c.decode(Bool.self, forKey: .showTop)) ?? showTop
+        showBottom = (try? c.decode(Bool.self, forKey: .showBottom))
+            ?? showBottom
+        showScroll = (try? c.decode(Bool.self, forKey: .showScroll))
+            ?? showScroll
+        area = (try? c.decode(Double.self, forKey: .area)) ?? area
+        speed = (try? c.decode(Double.self, forKey: .speed)) ?? speed
+        fontSize = (try? c.decode(Double.self, forKey: .fontSize))
+            ?? fontSize
+        opacity = (try? c.decode(Double.self, forKey: .opacity)) ?? opacity
+        blockedKeywords = (try? c.decode([String].self,
+                                         forKey: .blockedKeywords)) ?? []
+        textConversion = try? c.decode(DanmakuTextConversion.self,
+                                       forKey: .textConversion)
+        mergeDuplicates = try? c.decode(Bool.self,
+                                        forKey: .mergeDuplicates)
+        clamp()
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(enabled, forKey: .enabled)
+        try c.encode(bold, forKey: .bold)
+        try c.encode(showTop, forKey: .showTop)
+        try c.encode(showBottom, forKey: .showBottom)
+        try c.encode(showScroll, forKey: .showScroll)
+        try c.encode(area, forKey: .area)
+        try c.encode(speed, forKey: .speed)
+        try c.encode(fontSize, forKey: .fontSize)
+        try c.encode(opacity, forKey: .opacity)
+        try c.encode(blockedKeywords, forKey: .blockedKeywords)
+        try c.encodeIfPresent(textConversion, forKey: .textConversion)
+        try c.encodeIfPresent(mergeDuplicates, forKey: .mergeDuplicates)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case enabled, bold, showTop, showBottom, showScroll
+        case area, speed, fontSize, opacity, blockedKeywords
+        case textConversion, mergeDuplicates
+    }
 }
 
 // MARK: - App store (catalogue, favourites, history, settings)
@@ -310,24 +623,180 @@ final class AppStore: ObservableObject {
     @Published var recentHasMore = true
     @Published var searchShown = 18
     @Published var searchHasMore = false
-    @Published var popularItems: [BangumiItem] = []
-    @Published var popularHasMore = false
-    private var popularOffset = 0
     private var seasonOffset = 0
     private var prevSeasonOffset = 0
     private var recentOffset = 0
     private var searchOffset = 0
     private var lastFilter: (keyword: String, year: Int?,
                              country: String?, category: String?)?
+    /// Calendar loading (Recommend / Timeline).
     @Published var loading = false
+    @Published var searchLoading = false
+    @Published var seasonLoading = false
+    /// Failure flags distinct from "loaded but empty", so the
+    /// Recommend / Timeline pages can offer a real retry
+    /// instead of a blank list.
+    @Published var calendarFailed = false
+    @Published var seasonFailed = false
+    @Published var prevSeasonFailed = false
+    private var calendarInFlight = false
+    private var seasonInFlight = false
+    private var recentInFlight = false
+    private var seasonMoreInFlight = false
+    private var prevSeasonMoreInFlight = false
+    private var searchMoreInFlight = false
+    /// Bumped by every catalogue search / clear, so a stale
+    /// search can never write results, filter or loading
+    /// state over a newer one.
+    private var searchGeneration = 0
     @Published var message = ""
 
-    @Published var favourites: [BangumiItem] = [] { didSet { save(favourites, "favourites") } }
-    @Published var history: [HistoryEntry] = [] { didSet { save(history, "history") } }
+    // MARK: Tombstones (deleted favourites stay deleted)
+    //
+    // Removing a favourite (single toggle or clear-all)
+    // records its id here. Every path that could bring it
+    // back — Bangumi auto-import, backup import assigning
+    // store.favourites / watched / history / progress from
+    // Features.swift, periodic upload — is checked against
+    // this set on the App/Bangumi side. Only an explicit
+    // local action clears a tombstone: re-favouriting, or
+    // actually playing the show again (recordHistory /
+    // markWatched / saveProgress).
+
+    private var tombstoneCache: Set<Int> = []
+
+    /// Robust read: older or hand-edited defaults may hold
+    /// NSNumber or String elements; a strict [Int] cast
+    /// failing would silently drop every tombstone and let
+    /// deleted favourites resurrect on the next import.
+    static func storedTombstoneIds() -> Set<Int> {
+        guard let raw = UserDefaults.standard
+            .array(forKey: "bangumiTombstones") else { return [] }
+        var out = Set<Int>()
+        for element in raw {
+            if let number = element as? NSNumber {
+                out.insert(number.intValue)
+            } else if let text = element as? String,
+                      let value = Int(text) {
+                out.insert(value)
+            }
+            if out.count >= 10_000 { break }
+        }
+        return out.filter { $0 != 0 }
+    }
+    func isTombstoned(_ id: Int) -> Bool { tombstoneCache.contains(id) }
+    func tombstonedIds() -> Set<Int> { tombstoneCache }
+    private func persistTombstones() {
+        defaults.set(Array(tombstoneCache).sorted(),
+                     forKey: "bangumiTombstones")
+    }
+    func addTombstones(_ ids: [Int]) {
+        let fresh = ids.filter { $0 != 0 && !tombstoneCache.contains($0) }
+        guard !fresh.isEmpty else { return }
+        tombstoneCache.formUnion(fresh.prefix(
+            max(0, 10_000 - tombstoneCache.count)))
+        persistTombstones()
+    }
+    func clearTombstone(_ id: Int) {
+        guard tombstoneCache.remove(id) != nil else { return }
+        persistTombstones()
+    }
+    /// Dictionary guard for import-style assignments: a
+    /// tombstoned key that was absent stays absent, and one
+    /// that already existed (unfavourited but still watched)
+    /// keeps its old value instead of being expanded by an
+    /// import or a Bangumi setWatched.
+    private func tombstoneGuarded<V>(
+        _ new: [String: V], old: [String: V],
+        idOf: (String) -> Int?) -> [String: V] {
+        guard !tombstoneCache.isEmpty else { return new }
+        var out = new
+        for key in new.keys {
+            guard let id = idOf(key),
+                  tombstoneCache.contains(id) else { continue }
+            if let oldValue = old[key] {
+                out[key] = oldValue
+            } else {
+                out.removeValue(forKey: key)
+            }
+        }
+        return out
+    }
+    private static func keySubjectId(_ key: String) -> Int? {
+        Int(key.split(separator: "|").first ?? "")
+    }
+
+    @Published var favourites: [BangumiItem] = [] {
+        didSet {
+            // Last line of defence, whoever assigned: no
+            // duplicates, no tombstoned (deleted) favourites
+            // resurrected by Bangumi import or backup import.
+            var seen = Set<Int>()
+            let cleaned = favourites.filter {
+                $0.id != 0 && !tombstoneCache.contains($0.id)
+                    && seen.insert($0.id).inserted
+            }
+            let capped = Array(cleaned.prefix(5_000))
+            if capped.map(\.id) != favourites.map(\.id) {
+                favourites = capped
+            }
+            save(favourites, "favourites")
+        }
+    }
+    @Published var history: [HistoryEntry] = [] {
+        didSet {
+            var seen = Set<String>()
+            let oldKeys = Set(oldValue.map {
+                "\($0.item.id)|\($0.episodeName)|\($0.date.timeIntervalSince1970)"
+            })
+            var cleaned: [HistoryEntry] = []
+            var changed = false
+            for var entry in history {
+                let key = "\(entry.item.id)|\(entry.episodeName)"
+                guard entry.item.id != 0,
+                      seen.insert(key).inserted else {
+                    changed = true
+                    continue
+                }
+                // Imported history for a deleted favourite
+                // does not come back; history that already
+                // existed locally is kept.
+                let fullKey = "\(key)|\(entry.date.timeIntervalSince1970)"
+                if tombstoneCache.contains(entry.item.id),
+                   !oldKeys.contains(fullKey) {
+                    changed = true
+                    continue
+                }
+                if let pos = entry.position,
+                   !pos.isFinite || pos < 0 {
+                    entry.position = nil
+                    changed = true
+                }
+                cleaned.append(entry)
+                if cleaned.count >= 100 {
+                    if history.count > cleaned.count {
+                        changed = true
+                    }
+                    break
+                }
+            }
+            if changed {
+                history = cleaned
+            }
+            save(history, "history")
+        }
+    }
 
     // Settings (persisted)
     @Published var danmakuSettings = DanmakuSettings() {
-        didSet { save(danmakuSettings, "danmakuSettings") }
+        didSet {
+            var clamped = danmakuSettings
+            clamped.clamp()
+            if clamped != danmakuSettings {
+                danmakuSettings = clamped
+            }
+            save(danmakuSettings, "danmakuSettings")
+        }
     }
     var danmakuOn: Bool { danmakuSettings.enabled }
     /// Settings with the text-conversion default resolved: until
@@ -340,13 +809,37 @@ final class AppStore: ObservableObject {
         return s
     }
     @Published var progress: [String: Double] = [:] {
-        didSet { save(progress, "progress") }
+        didSet {
+            // A single NaN/infinite value would make the
+            // whole dictionary fail to encode and silently
+            // stop progress persisting at all.
+            let sanitized = progress.filter {
+                $0.value.isFinite && $0.value > 0
+                    && $0.value <= 86_400
+            }
+            let guarded = tombstoneGuarded(
+                sanitized, old: oldValue, idOf: Self.keySubjectId)
+            if guarded != progress { progress = guarded }
+            save(progress, "progress")
+        }
     }
     /// Total duration per progress key, so continue-watching
     /// progress bars show a real fraction instead of a guess.
     /// Older records have no duration and show text only.
     @Published var progressDurations: [String: Double] = [:] {
-        didSet { save(progressDurations, "progressDurations") }
+        didSet {
+            let sanitized = progressDurations.filter {
+                $0.value.isFinite && $0.value > 0
+                    && $0.value <= 86_400
+            }
+            let guarded = tombstoneGuarded(
+                sanitized, old: oldValue,
+                idOf: Self.keySubjectId)
+            if guarded != progressDurations {
+                progressDurations = guarded
+            }
+            save(progressDurations, "progressDurations")
+        }
     }
     func progressFraction(bgmId: Int, episodeName: String) -> Double? {
         let key = Self.progressKey(bgmId: bgmId, episodeName: episodeName)
@@ -357,12 +850,28 @@ final class AppStore: ObservableObject {
     /// Completed episodes per anime (Bangumi id -> episode
     /// numbers). Shown on the episode list for every source.
     @Published var watchedEpisodes: [String: [Int]] = [:] {
-        didSet { save(watchedEpisodes, "watchedEpisodes") }
+        didSet {
+            let guarded = tombstoneGuarded(
+                watchedEpisodes, old: oldValue,
+                idOf: { Int($0) })
+            if guarded != watchedEpisodes {
+                watchedEpisodes = guarded
+            }
+            save(watchedEpisodes, "watchedEpisodes")
+        }
     }
     /// When the local record for an anime last changed (epoch),
     /// used to tell which side is newer in a Bangumi conflict.
     @Published var localRecordUpdated: [String: Double] = [:] {
-        didSet { save(localRecordUpdated, "localRecordUpdated") }
+        didSet {
+            let guarded = tombstoneGuarded(
+                localRecordUpdated, old: oldValue,
+                idOf: { Int($0) })
+            if guarded != localRecordUpdated {
+                localRecordUpdated = guarded
+            }
+            save(localRecordUpdated, "localRecordUpdated")
+        }
     }
     func isWatched(bgmId: Int, episodeNumber: Int) -> Bool {
         watchedEpisodes["\(bgmId)"]?.contains(episodeNumber) ?? false
@@ -371,7 +880,11 @@ final class AppStore: ObservableObject {
         watchedEpisodes["\(bgmId)"]?.max() ?? 0
     }
     func markWatched(bgmId: Int, episodeNumber: Int, touch: Bool = true) {
-        guard bgmId > 0, episodeNumber > 0 else { return }
+        guard bgmId > 0, (1...10_000).contains(episodeNumber) else { return }
+        // Completing an episode is explicit local engagement:
+        // the show is being watched again, so it may be
+        // favourited / synced again.
+        clearTombstone(bgmId)
         var list = watchedEpisodes["\(bgmId)"] ?? []
         if !list.contains(episodeNumber) {
             list.append(episodeNumber)
@@ -379,10 +892,31 @@ final class AppStore: ObservableObject {
         }
         if touch { localRecordUpdated["\(bgmId)"] = Date().timeIntervalSince1970 }
     }
-    func setWatched(bgmId: Int, upTo episodeNumber: Int) {
+    /// Apply a Bangumi ep_status ("watched up to N") without
+    /// rewriting a non-continuous local record: existing
+    /// episodes are never deleted and gaps are never filled
+    /// in as watched. A fresh record becomes 1...N; an
+    /// existing {1, 3} with N = 5 becomes {1, 3, 5}.
+    /// `preservingExisting: false` is only for the user's
+    /// explicit conflict choice to overwrite local with the
+    /// Bangumi record, where the record really is replaced.
+    func setWatched(bgmId: Int, upTo episodeNumber: Int,
+                    preservingExisting: Bool = true) {
         guard bgmId > 0 else { return }
-        let capped = min(max(episodeNumber, 0), 5000)
-        watchedEpisodes["\(bgmId)"] = capped > 0 ? Array(1...capped) : []
+        let capped = min(max(episodeNumber, 0), 10_000)
+        let key = "\(bgmId)"
+        if !preservingExisting {
+            watchedEpisodes[key] = capped > 0 ? Array(1...capped) : []
+            return
+        }
+        guard capped > 0 else { return }
+        let existing = (watchedEpisodes[key] ?? [])
+            .filter { (1...10_000).contains($0) }
+        if existing.isEmpty {
+            watchedEpisodes[key] = Array(1...capped)
+        } else if !existing.contains(capped) {
+            watchedEpisodes[key] = (existing + [capped]).sorted()
+        }
     }
     func clearHistoryThorough() {
         let ids = Set(history.map { $0.item.id })
@@ -394,11 +928,10 @@ final class AppStore: ObservableObject {
     }
     func clearFavouritesThorough() {
         let ids = favourites.map { $0.id }
+        // Tombstones first, so no assignment below (or any
+        // later Bangumi / backup import) can resurrect them.
+        addTombstones(ids)
         favourites = []
-        // Tombstones stop Bangumi auto-import resurrecting them.
-        var tomb = Set(UserDefaults.standard.array(forKey: "bangumiTombstones") as? [Int] ?? [])
-        tomb.formUnion(ids)
-        UserDefaults.standard.set(Array(tomb), forKey: "bangumiTombstones")
         for id in ids {
             watchedEpisodes.removeValue(forKey: "\(id)")
             localRecordUpdated.removeValue(forKey: "\(id)")
@@ -406,12 +939,66 @@ final class AppStore: ObservableObject {
             progressDurations = progressDurations.filter { !$0.key.hasPrefix("\(id)|") }
         }
     }
-    @Published var defaultPlayer = "ask" { didSet { saveSetting(defaultPlayer, "defaultPlayer") } }
+    // MARK: Setting value clamping
+    //
+    // Every persisted setting is validated on the way in
+    // (init) and on every change (didSet): a stored value
+    // outside the offered set must never leave a segmented
+    // picker with no selection or playback with an
+    // impossible rate / size / offset.
+
+    static func clampedSetting(_ value: Double,
+                               _ range: ClosedRange<Double>,
+                               fallback: Double) -> Double {
+        value.isFinite
+            ? min(max(value, range.lowerBound), range.upperBound)
+            : fallback
+    }
+    static func snappedPlaybackRate(_ value: Double) -> Double {
+        guard value.isFinite else { return 1.0 }
+        let allowed = [0.75, 1.0, 1.25, 1.5, 2.0]
+        return allowed.min(by: { abs($0 - value) < abs($1 - value) })
+            ?? 1.0
+    }
+    static func validatedDefaultPlayer(_ value: String) -> String {
+        let allowed = ["ask", "internal"]
+            + ExternalPlayer.all.map(\.id)
+        return allowed.contains(value) ? value : "ask"
+    }
+    static func validatedVideoGravity(_ value: String) -> String {
+        ["aspect", "fill", "stretch"].contains(value) ? value : "aspect"
+    }
+    static func sanitizedEnabledRules(_ rules: Set<String>) -> Set<String> {
+        let valid = rules.filter { !$0.isEmpty && $0.count <= 128 }
+        guard valid.count > 1_000 else { return valid }
+        let priority = Dictionary(
+            RuleStore.priority.enumerated().map { ($0.element, $0.offset) },
+            uniquingKeysWith: { first, _ in first })
+        return Set(valid.sorted {
+            (priority[$0] ?? Int.max, $0) < (priority[$1] ?? Int.max, $1)
+        }.prefix(1_000))
+    }
+
+    @Published var defaultPlayer = "ask" {
+        didSet {
+            let valid = Self.validatedDefaultPlayer(defaultPlayer)
+            if valid != defaultPlayer { defaultPlayer = valid }
+            saveSetting(defaultPlayer, "defaultPlayer")
+        }
+    }
     @Published var playbackRate: Double = 1.0 {
-        didSet { saveSetting(playbackRate, "playbackRate") }
+        didSet {
+            let snapped = Self.snappedPlaybackRate(playbackRate)
+            if snapped != playbackRate { playbackRate = snapped }
+            saveSetting(playbackRate, "playbackRate")
+        }
     }
     @Published var videoGravity = "aspect" {
-        didSet { saveSetting(videoGravity, "videoGravity") }
+        didSet {
+            let valid = Self.validatedVideoGravity(videoGravity)
+            if valid != videoGravity { videoGravity = valid }
+            saveSetting(videoGravity, "videoGravity")
+        }
     }
     @Published var skipEnabled = true {
         didSet { saveSetting(skipEnabled, "skipEnabled") }
@@ -422,7 +1009,14 @@ final class AppStore: ObservableObject {
         didSet { saveSetting(subtitleEnabled, "subtitleEnabled") }
     }
     @Published var subtitleFontSize: Double = 40 {
-        didSet { saveSetting(subtitleFontSize, "subtitleFontSize") }
+        didSet {
+            let clamped = Self.clampedSetting(
+                subtitleFontSize, 24...72, fallback: 40)
+            if clamped != subtitleFontSize {
+                subtitleFontSize = clamped
+            }
+            saveSetting(subtitleFontSize, "subtitleFontSize")
+        }
     }
     // Dual subtitle tracks: primary (Chinese) + secondary
     // (Japanese), each with its own switch / size / time offset.
@@ -430,13 +1024,34 @@ final class AppStore: ObservableObject {
         didSet { saveSetting(secondarySubtitleEnabled, "secondarySubtitleEnabled") }
     }
     @Published var secondarySubtitleFontSize: Double = 32 {
-        didSet { saveSetting(secondarySubtitleFontSize, "secondarySubtitleFontSize") }
+        didSet {
+            let clamped = Self.clampedSetting(
+                secondarySubtitleFontSize, 20...64, fallback: 32)
+            if clamped != secondarySubtitleFontSize {
+                secondarySubtitleFontSize = clamped
+            }
+            saveSetting(secondarySubtitleFontSize,
+                        "secondarySubtitleFontSize")
+        }
     }
     @Published var subtitleOffset: Double = 0 {
-        didSet { saveSetting(subtitleOffset, "subtitleOffset") }
+        didSet {
+            let clamped = Self.clampedSetting(
+                subtitleOffset, -30...30, fallback: 0)
+            if clamped != subtitleOffset { subtitleOffset = clamped }
+            saveSetting(subtitleOffset, "subtitleOffset")
+        }
     }
     @Published var secondarySubtitleOffset: Double = 0 {
-        didSet { saveSetting(secondarySubtitleOffset, "secondarySubtitleOffset") }
+        didSet {
+            let clamped = Self.clampedSetting(
+                secondarySubtitleOffset, -30...30, fallback: 0)
+            if clamped != secondarySubtitleOffset {
+                secondarySubtitleOffset = clamped
+            }
+            saveSetting(secondarySubtitleOffset,
+                        "secondarySubtitleOffset")
+        }
     }
     /// Subtitle Simplified/Traditional conversion, same options as
     /// danmaku; nil = not chosen yet, follows the app language.
@@ -455,7 +1070,11 @@ final class AppStore: ObservableObject {
         didSet { L.lang = language; saveSetting(language.rawValue, "language") }
     }
     @Published var enabledRules: Set<String> = Set(RuleStore.priority) {
-        didSet { saveSetting(Array(enabledRules), "enabledRules") }
+        didSet {
+            let sanitized = Self.sanitizedEnabledRules(enabledRules)
+            if sanitized != enabledRules { enabledRules = sanitized }
+            saveSetting(Array(enabledRules).sorted(), "enabledRules")
+        }
     }
     /// Per-anime episode order: true = newest first (default),
     /// false = oldest first. Keyed by Bangumi id so it applies to
@@ -485,7 +1104,8 @@ final class AppStore: ObservableObject {
     func setSourceKeyword(_ keyword: String?, bgmId: Int, rule: String) {
         let key = "\(bgmId)|\(rule)"
         if let keyword, !keyword.trimmingCharacters(in: .whitespaces).isEmpty {
-            sourceKeywords[key] = keyword.trimmingCharacters(in: .whitespaces)
+            sourceKeywords[key] = String(
+                keyword.trimmingCharacters(in: .whitespaces).prefix(200))
         } else {
             sourceKeywords[key] = nil
         }
@@ -505,7 +1125,8 @@ final class AppStore: ObservableObject {
         guard bgmId > 0 else { return }
         let key = "\(bgmId)|\(kind)"
         if let name, !name.trimmingCharacters(in: .whitespaces).isEmpty {
-            playerSearchNames[key] = name.trimmingCharacters(in: .whitespaces)
+            playerSearchNames[key] = String(
+                name.trimmingCharacters(in: .whitespaces).prefix(200))
         } else {
             playerSearchNames[key] = nil
         }
@@ -514,28 +1135,109 @@ final class AppStore: ObservableObject {
     private let defaults = UserDefaults.standard
     private var loaded = false
 
+    /// Per-item tolerant array decoding: each element is
+    /// decoded on its own, so one malformed record in
+    /// favourites/history loses only itself, never the
+    /// whole list.
+    private static func decodeArray<T: Decodable>(
+        _ type: T.Type, from data: Data?, limit: Int) -> [T] {
+        guard let data, data.count <= 16 * 1024 * 1024,
+              let raw = (try? JSONSerialization.jsonObject(with: data))
+                as? [Any] else { return [] }
+        var out: [T] = []
+        for element in raw.prefix(limit) {
+            guard let wrapped = try? JSONSerialization.data(
+                    withJSONObject: [element]),
+                  let decoded = try? JSONDecoder().decode(
+                    [T].self, from: wrapped),
+                  let first = decoded.first else { continue }
+            out.append(first)
+        }
+        return out
+    }
+
+    /// Per-entry tolerant dictionary decoding, same idea:
+    /// one malformed value loses only its own entry.
+    private static func decodeDict<V: Decodable>(
+        _ type: V.Type, from data: Data?, limit: Int) -> [String: V] {
+        guard let data, data.count <= 16 * 1024 * 1024,
+              let raw = (try? JSONSerialization.jsonObject(with: data))
+                as? [String: Any] else { return [:] }
+        var out: [String: V] = [:]
+        for (key, element) in raw {
+            if out.count >= limit { break }
+            guard let wrapped = try? JSONSerialization.data(
+                    withJSONObject: [element]),
+                  let decoded = try? JSONDecoder().decode(
+                    [V].self, from: wrapped),
+                  let first = decoded.first else { continue }
+            out[key] = first
+        }
+        return out
+    }
+
     init() {
-        if let data = defaults.data(forKey: "favourites"),
-           let v = try? JSONDecoder().decode([BangumiItem].self, from: data) { favourites = v }
-        if let data = defaults.data(forKey: "history"),
-           let v = try? JSONDecoder().decode([HistoryEntry].self, from: data) { history = v }
+        // Tombstones first: persisted favourites are filtered
+        // against them below, so a favourite resurrected by
+        // an older build disappears again on launch.
+        tombstoneCache = Self.storedTombstoneIds()
+
+        var seenFav = Set<Int>()
+        favourites = Self.decodeArray(
+            BangumiItem.self, from: defaults.data(forKey: "favourites"),
+            limit: 5_000).filter {
+                $0.id != 0 && !tombstoneCache.contains($0.id)
+                    && seenFav.insert($0.id).inserted
+            }
+        var seenHistory = Set<String>()
+        history = Self.decodeArray(
+            HistoryEntry.self, from: defaults.data(forKey: "history"),
+            limit: 1_000).compactMap { entry in
+                var entry = entry
+                guard entry.item.id != 0,
+                      seenHistory.insert(
+                        "\(entry.item.id)|\(entry.episodeName)").inserted
+                else { return nil }
+                if let pos = entry.position,
+                   !pos.isFinite || pos < 0 {
+                    entry.position = nil
+                }
+                return entry
+            }
+        if history.count > 100 {
+            history = Array(history.prefix(100))
+        }
         if let data = defaults.data(forKey: "danmakuSettings"),
            let v = try? JSONDecoder().decode(DanmakuSettings.self, from: data) {
             danmakuSettings = v
         } else if defaults.object(forKey: "danmakuOn") != nil {
             danmakuSettings.enabled = defaults.bool(forKey: "danmakuOn")
         }
-        if let data = defaults.data(forKey: "progress"),
-           let v = try? JSONDecoder().decode([String: Double].self, from: data) { progress = v }
-        if let data = defaults.data(forKey: "progressDurations"),
-           let v = try? JSONDecoder().decode([String: Double].self, from: data) {
-            progressDurations = v
+        danmakuSettings.clamp()
+        progress = Self.decodeDict(
+            Double.self, from: defaults.data(forKey: "progress"),
+            limit: 20_000).filter {
+                Self.keySubjectId($0.key) != nil
+                    && $0.value.isFinite
+                    && $0.value > 0 && $0.value <= 86_400
+            }
+        progressDurations = Self.decodeDict(
+            Double.self, from: defaults.data(forKey: "progressDurations"),
+            limit: 20_000).filter {
+                Self.keySubjectId($0.key) != nil
+                    && $0.value.isFinite
+                    && $0.value > 0 && $0.value <= 86_400
+            }
+        if let v = defaults.string(forKey: "defaultPlayer") {
+            defaultPlayer = Self.validatedDefaultPlayer(v)
         }
-        if let v = defaults.string(forKey: "defaultPlayer") { defaultPlayer = v }
         if defaults.object(forKey: "playbackRate") != nil {
-            playbackRate = defaults.double(forKey: "playbackRate")
+            playbackRate = Self.snappedPlaybackRate(
+                defaults.double(forKey: "playbackRate"))
         }
-        if let v = defaults.string(forKey: "videoGravity") { videoGravity = v }
+        if let v = defaults.string(forKey: "videoGravity") {
+            videoGravity = Self.validatedVideoGravity(v)
+        }
         if defaults.object(forKey: "skipEnabled") != nil {
             skipEnabled = defaults.bool(forKey: "skipEnabled")
         }
@@ -543,7 +1245,9 @@ final class AppStore: ObservableObject {
             subtitleEnabled = defaults.bool(forKey: "subtitleEnabled")
         }
         if defaults.object(forKey: "subtitleFontSize") != nil {
-            subtitleFontSize = defaults.double(forKey: "subtitleFontSize")
+            subtitleFontSize = Self.clampedSetting(
+                defaults.double(forKey: "subtitleFontSize"),
+                24...72, fallback: 40)
         }
         if defaults.object(forKey: "secondarySubtitleEnabled") != nil {
             secondarySubtitleEnabled = defaults.bool(forKey: "secondarySubtitleEnabled")
@@ -558,10 +1262,16 @@ final class AppStore: ObservableObject {
             defaults.set(true, forKey: "subtitleDefaultOffV1")
         }
         if defaults.object(forKey: "secondarySubtitleFontSize") != nil {
-            secondarySubtitleFontSize = defaults.double(forKey: "secondarySubtitleFontSize")
+            secondarySubtitleFontSize = Self.clampedSetting(
+                defaults.double(forKey: "secondarySubtitleFontSize"),
+                20...64, fallback: 32)
         }
-        subtitleOffset = defaults.double(forKey: "subtitleOffset")
-        secondarySubtitleOffset = defaults.double(forKey: "secondarySubtitleOffset")
+        subtitleOffset = Self.clampedSetting(
+            defaults.double(forKey: "subtitleOffset"),
+            -30...30, fallback: 0)
+        secondarySubtitleOffset = Self.clampedSetting(
+            defaults.double(forKey: "secondarySubtitleOffset"),
+            -30...30, fallback: 0)
         if let v = defaults.string(forKey: "subtitleConversion"), !v.isEmpty {
             subtitleConversion = DanmakuTextConversion(rawValue: v)
         }
@@ -569,30 +1279,63 @@ final class AppStore: ObservableObject {
         if let v = defaults.string(forKey: "language"),
            let lang = AppLanguage(rawValue: v) { language = lang }
         L.lang = language
-        if let v = defaults.array(forKey: "enabledRules") as? [String] {
-            enabledRules = Set(v)
+        if let raw = defaults.array(forKey: "enabledRules") {
+            // Per-element: non-string entries are dropped,
+            // the rest survive. An explicitly empty list
+            // (all rules off) stays empty.
+            enabledRules = Self.sanitizedEnabledRules(
+                Set(raw.compactMap { $0 as? String }))
         }
-        if let data = defaults.data(forKey: "watchedEpisodes"),
-           let v = try? JSONDecoder().decode([String: [Int]].self, from: data) {
-            watchedEpisodes = v
+        watchedEpisodes = Self.decodeDict(
+            [Int].self, from: defaults.data(forKey: "watchedEpisodes"),
+            limit: 5_000).reduce(into: [String: [Int]]()) { out, pair in
+                guard let id = Int(pair.key), id > 0 else { return }
+                let valid = Array(Set(pair.value.filter {
+                    (1...10_000).contains($0)
+                }).sorted().prefix(10_000))
+                if !valid.isEmpty { out[pair.key] = valid }
+            }
+        let now = Date().timeIntervalSince1970
+        localRecordUpdated = Self.decodeDict(
+            Double.self, from: defaults.data(forKey: "localRecordUpdated"),
+            limit: 5_000).reduce(into: [String: Double]()) { out, pair in
+                guard let id = Int(pair.key), id > 0,
+                      pair.value.isFinite, pair.value > 0 else { return }
+                // A future timestamp would win every Bangumi
+                // conflict forever; clamp it to now.
+                out[pair.key] = min(pair.value, now)
+            }
+        episodeNewestFirst = Self.decodeDict(
+            Bool.self, from: defaults.data(forKey: "episodeNewestFirst"),
+            limit: 5_000).filter { (Int($0.key) ?? 0) > 0 }
+        func sanitizedNames(_ key: String) -> [String: String] {
+            Self.decodeDict(
+                String.self, from: defaults.data(forKey: key),
+                limit: 5_000).reduce(into: [String: String]()) {
+                    out, pair in
+                    let value = pair.value
+                        .trimmingCharacters(in: .whitespaces)
+                    guard pair.key.contains("|"), !value.isEmpty
+                    else { return }
+                    out[pair.key] = String(value.prefix(200))
+                }
         }
-        if let data = defaults.data(forKey: "localRecordUpdated"),
-           let v = try? JSONDecoder().decode([String: Double].self, from: data) {
-            localRecordUpdated = v
-        }
-        if let data = defaults.data(forKey: "episodeNewestFirst"),
-           let v = try? JSONDecoder().decode([String: Bool].self, from: data) {
-            episodeNewestFirst = v
-        }
-        if let data = defaults.data(forKey: "sourceKeywords"),
-           let v = try? JSONDecoder().decode([String: String].self, from: data) {
-            sourceKeywords = v
-        }
-        if let data = defaults.data(forKey: "playerSearchNames"),
-           let v = try? JSONDecoder().decode([String: String].self, from: data) {
-            playerSearchNames = v
-        }
+        sourceKeywords = sanitizedNames("sourceKeywords")
+        playerSearchNames = sanitizedNames("playerSearchNames")
         loaded = true
+        // Persist the clamped/validated scalar settings so
+        // the stored values themselves are back in range.
+        save(danmakuSettings, "danmakuSettings")
+        saveSetting(defaultPlayer, "defaultPlayer")
+        saveSetting(playbackRate, "playbackRate")
+        saveSetting(videoGravity, "videoGravity")
+        saveSetting(subtitleFontSize, "subtitleFontSize")
+        saveSetting(secondarySubtitleFontSize,
+                    "secondarySubtitleFontSize")
+        saveSetting(subtitleOffset, "subtitleOffset")
+        saveSetting(secondarySubtitleOffset, "secondarySubtitleOffset")
+        saveSetting(Array(enabledRules).sorted(), "enabledRules")
+        persistTombstones()
     }
 
     private var suspendSave = false
@@ -608,8 +1351,14 @@ final class AppStore: ObservableObject {
 
     func isFavourite(_ item: BangumiItem) -> Bool { favourites.contains { $0.id == item.id } }
     func toggleFavourite(_ item: BangumiItem) {
-        if isFavourite(item) { favourites.removeAll { $0.id == item.id } }
-        else {
+        if isFavourite(item) {
+            // Tombstone first: Bangumi auto-import and backup
+            // import must not resurrect a removed favourite.
+            addTombstones([item.id])
+            favourites.removeAll { $0.id == item.id }
+        } else {
+            // Explicit re-favourite clears the tombstone.
+            clearTombstone(item.id)
             favourites.insert(item, at: 0)
             Task { await BangumiSync.shared.syncFavourite(subjectId: item.id) }
         }
@@ -622,6 +1371,10 @@ final class AppStore: ObservableObject {
     }
     private var lastProgressPersist = Date.distantPast
     func saveProgress(bgmId: Int, episodeName: String, seconds: Double, duration: Double) {
+        guard bgmId > 0, seconds.isFinite, duration.isFinite else { return }
+        // Actually playing the show again is explicit local
+        // engagement, like recordHistory below.
+        clearTombstone(bgmId)
         // Called every 5 seconds during playback. Persisting
         // (JSON encode + defaults write) and republishing on
         // every call stalled the main thread and made danmaku
@@ -661,6 +1414,7 @@ final class AppStore: ObservableObject {
         }
     }
     func recordHistory(item: BangumiItem, episode: Episode, rule: String) {
+        if item.id > 0 { clearTombstone(item.id) }
         let pos = resumePosition(bgmId: item.id, episodeName: episode.name)
         history.removeAll { $0.item.id == item.id && $0.episodeName == episode.name }
         history.insert(HistoryEntry(item: item, episodeName: episode.name,
@@ -680,22 +1434,31 @@ final class AppStore: ObservableObject {
     var todayItems: [BangumiItem] { days.first { $0.id == todayId }?.items ?? [] }
 
     func loadCalendar() async {
-        guard days.isEmpty else { return }
+        guard days.isEmpty, !calendarInFlight else { return }
+        calendarInFlight = true
         loading = true
-        defer { loading = false }
+        defer {
+            calendarInFlight = false
+            loading = false
+        }
         guard let raw = await Net.json("https://api.bgm.tv/calendar",
                                        headers: ["User-Agent": "Suzuhana/1.0"]) as? [[String: Any]]
-        else { message = L.t("loadFail"); return }
+        else { calendarFailed = true; return }
         var parsed: [CalendarDay] = []
         for day in raw {
             let weekday = day["weekday"] as? [String: Any]
-            let wid = weekday?["id"] as? Int ?? 0
+            let wid = (weekday?["id"] as? NSNumber)?.intValue ?? 0
+            guard (1...7).contains(wid) else { continue }
             let label = weekday?["cn"] as? String ?? "星期\(wid)"
-            let list = (day["items"] as? [[String: Any]] ?? []).compactMap { decodeItem($0) }
+            let list = (day["items"] as? [[String: Any]] ?? [])
+                .compactMap { decodeItem($0) }
             parsed.append(CalendarDay(id: wid, label: label, items: list))
         }
-        days = parsed.sorted { $0.id < $1.id }
-        if days.isEmpty { message = L.t("loadFail") }
+        var seenDays = Set<Int>()
+        days = parsed
+            .filter { seenDays.insert($0.id).inserted }
+            .sorted { $0.id < $1.id }
+        calendarFailed = days.isEmpty
     }
 
     /// Most recently broadcast first: calendar shows are weekly,
@@ -714,9 +1477,14 @@ final class AppStore: ObservableObject {
     /// of currently-airing Japanese anime when the calendar
     /// list runs out.
     func loadMoreRecent() async {
+        guard !recentInFlight else { return }
         recentShown += 30
         guard recentShown > recentItems.count, recentHasMore else { return }
+        recentInFlight = true
+        defer { recentInFlight = false }
         let from = Self.dateString(daysAgo: 120)
+        // nil = failed: offset and hasMore stay put, so the
+        // Load more button remains as a retry.
         guard let page = await Self.bangumiBrowseResult(
             keyword: "", from: from, to: nil, tags: ["日本"],
             limit: 30, offset: recentOffset) else { return }
@@ -756,24 +1524,65 @@ final class AppStore: ObservableObject {
     /// meta tag, verified live), first 18 (6x3), then Load
     /// more adds 30 (5 rows x 6) at a time until exhausted.
     func loadSeason() async {
-        guard seasonItems.isEmpty else { return }
+        // Fetch whichever list is still missing, so a retry
+        // after a partial failure (this season loaded, last
+        // season failed, or vice versa) only redoes the
+        // failed half instead of being blocked entirely.
+        guard seasonItems.isEmpty || prevSeasonItems.isEmpty,
+              !seasonInFlight else { return }
+        seasonInFlight = true
+        seasonLoading = true
+        defer {
+            seasonInFlight = false
+            seasonLoading = false
+        }
         let cur = Self.seasonRange(offset: 0)
         let prev = Self.seasonRange(offset: -1)
-        async let a = Self.bangumiBrowse(keyword: "", from: cur.0, to: cur.1,
-                                         tags: ["日本"], limit: 18, offset: 0)
-        async let b = Self.bangumiBrowse(keyword: "", from: prev.0, to: prev.1,
-                                         tags: ["日本"], limit: 18, offset: 0)
-        seasonItems = await a
-        seasonOffset = seasonItems.count
-        seasonHasMore = seasonItems.count >= 18
-        let currentIds = Set(seasonItems.map(\.id))
-        prevSeasonItems = await b.filter { !currentIds.contains($0.id) }
-        prevSeasonOffset = 18
-        prevSeasonHasMore = prevSeasonItems.count >= 17
+        if seasonItems.isEmpty {
+            if let page = await Self.bangumiBrowseResult(
+                keyword: "", from: cur.0, to: cur.1,
+                tags: ["日本"], limit: 18, offset: 0) {
+                seasonItems = page
+                seasonOffset = page.count
+                seasonHasMore = page.count >= 18
+                seasonFailed = false
+            } else {
+                seasonFailed = true
+            }
+        }
+        if prevSeasonItems.isEmpty {
+            if let page = await Self.bangumiBrowseResult(
+                keyword: "", from: prev.0, to: prev.1,
+                tags: ["日本"], limit: 18, offset: 0) {
+                let currentIds = Set(seasonItems.map(\.id))
+                prevSeasonItems = page.filter {
+                    !currentIds.contains($0.id)
+                }
+                prevSeasonOffset = 18
+                prevSeasonHasMore = prevSeasonItems.count >= 17
+                prevSeasonFailed = false
+            } else {
+                prevSeasonFailed = true
+            }
+        }
     }
     func loadMoreSeason(previous: Bool) async {
+        if previous {
+            guard prevSeasonHasMore, !prevSeasonMoreInFlight
+            else { return }
+            prevSeasonMoreInFlight = true
+        } else {
+            guard seasonHasMore, !seasonMoreInFlight else { return }
+            seasonMoreInFlight = true
+        }
+        defer {
+            if previous { prevSeasonMoreInFlight = false }
+            else { seasonMoreInFlight = false }
+        }
         let range = Self.seasonRange(offset: previous ? -1 : 0)
         let offset = previous ? prevSeasonOffset : seasonOffset
+        // nil = failed: offset/hasMore unchanged, button
+        // stays as a retry.
         guard let page = await Self.bangumiBrowseResult(
             keyword: "", from: range.0, to: range.1, tags: ["日本"],
             limit: 30, offset: offset) else { return }
@@ -789,29 +1598,6 @@ final class AppStore: ObservableObject {
             seasonItems += page.filter { !known.contains($0.id) }
             seasonHasMore = page.count >= 30
         }
-    }
-
-    /// This season popular: Japanese anime of the current season
-    /// sorted by heat (bangumiBrowse sorts by heat), first 30,
-    /// Load more adds 30, same mechanism as recent updates.
-    func loadPopular() async {
-        guard popularItems.isEmpty else { return }
-        let range = Self.seasonRange(offset: 0)
-        popularItems = await Self.bangumiBrowse(
-            keyword: "", from: range.0, to: range.1,
-            tags: ["日本"], limit: 30, offset: 0)
-        popularOffset = popularItems.count
-        popularHasMore = popularItems.count >= 30
-    }
-    func loadMorePopular() async {
-        let range = Self.seasonRange(offset: 0)
-        guard let page = await Self.bangumiBrowseResult(
-            keyword: "", from: range.0, to: range.1,
-            tags: ["日本"], limit: 30, offset: popularOffset) else { return }
-        popularOffset += 30
-        let known = Set(popularItems.map(\.id))
-        popularItems += page.filter { !known.contains($0.id) }
-        popularHasMore = page.count >= 30
     }
 
     /// Bangumi v0 subject search with air-date range + meta tags
@@ -852,22 +1638,47 @@ final class AppStore: ObservableObject {
         }
     }
 
+    /// Clear every piece of search state, not just the
+    /// results: a leftover hasMore kept the Load more
+    /// button alive over an empty grid, and a leftover
+    /// lastFilter made it fetch the cleared filter again.
+    /// Bumping the generation also invalidates any search
+    /// still in flight.
+    func clearSearch() {
+        searchGeneration += 1
+        results = []
+        message = ""
+        searchHasMore = false
+        searchShown = 18
+        searchOffset = 0
+        lastFilter = nil
+        searchLoading = false
+    }
+
     func filterSearch(keyword: String, year: Int?, country: String?,
                       category: String?) async {
-        loading = true
-        defer { loading = false }
+        searchGeneration += 1
+        let generation = searchGeneration
+        searchLoading = true
+        defer {
+            if generation == searchGeneration {
+                searchLoading = false
+            }
+        }
         var tags: [String] = []
         if let country { tags.append(country) }
         if let category { tags.append(category) }
         lastFilter = (keyword, year, country, category)
         searchShown = 18
         searchOffset = 18
+        searchHasMore = false
         let found = await Self.bangumiBrowse(
             keyword: TitleVariants.simplified(keyword),
             from: year.map { "\($0)-01-01" },
             to: year.map { "\($0 + 1)-01-01" },
             tags: tags, limit: 18, offset: 0)
-        if Task.isCancelled { return }
+        guard !Task.isCancelled,
+              generation == searchGeneration else { return }
         results = found
         searchHasMore = results.count >= 18
         message = results.isEmpty ? L.t("noResult") : ""
@@ -877,6 +1688,10 @@ final class AppStore: ObservableObject {
     /// button sits after the last row and disappears when
     /// there is nothing more.
     func loadMoreSearch() async {
+        guard searchHasMore, !searchMoreInFlight else { return }
+        searchMoreInFlight = true
+        defer { searchMoreInFlight = false }
+        let generation = searchGeneration
         searchShown += 30
         if let filter = lastFilter {
             var tags: [String] = []
@@ -886,7 +1701,14 @@ final class AppStore: ObservableObject {
                 keyword: TitleVariants.simplified(filter.keyword),
                 from: filter.year.map { "\($0)-01-01" },
                 to: filter.year.map { "\($0 + 1)-01-01" },
-                tags: tags, limit: 30, offset: searchOffset) else { return }
+                tags: tags, limit: 30, offset: searchOffset) else {
+                // Failed: hasMore/offset unchanged, button
+                // remains as a retry.
+                return
+            }
+            // Cleared or re-searched while fetching: the
+            // page belongs to the old search, discard it.
+            guard generation == searchGeneration else { return }
             searchOffset += 30
             let known = Set(results.map(\.id))
             results += page.filter { !known.contains($0.id) }
@@ -902,9 +1724,16 @@ final class AppStore: ObservableObject {
     /// so 繁體 / 简体 / English / 日本語 all find the same show.
     func search(_ keyword: String) async {
         let kw = keyword.trimmingCharacters(in: .whitespaces)
-        guard !kw.isEmpty else { results = []; return }
-        loading = true
-        defer { loading = false }
+        guard !kw.isEmpty else { clearSearch(); return }
+        searchGeneration += 1
+        let generation = searchGeneration
+        searchLoading = true
+        searchHasMore = false
+        defer {
+            if generation == searchGeneration {
+                searchLoading = false
+            }
+        }
         var queries = [kw]
         for variant in [TitleVariants.simplified(kw), TitleVariants.traditional(kw)] {
             if !queries.contains(variant) { queries.append(variant) }
@@ -922,9 +1751,11 @@ final class AppStore: ObservableObject {
             group.addTask { await Self.kitsuSearch(kw) }
             for await list in group { list.forEach(add) }
         }
-        if Task.isCancelled { return }
+        guard !Task.isCancelled,
+              generation == searchGeneration else { return }
         lastFilter = nil
         searchShown = 18
+        searchOffset = 0
         results = merged
         searchHasMore = results.count > searchShown
         message = results.isEmpty ? "\(L.t("noResult"))「\(kw)」" : ""
@@ -1358,6 +2189,19 @@ struct ExternalPlayer: Identifiable {
         guard let u = URL(string: "\(scheme)://x-callback-url") else { return false }
         return UIApplication.shared.canOpenURL(u)
     }
+    /// Label that says when the player is not installed, so
+    /// a saved default whose app was removed still shows as
+    /// the current selection instead of a blank picker.
+    var selectionLabel: String {
+        installed ? name
+            : "\(name)（\(appText("未安裝", "未安装", "not installed", "未インストール"))）"
+    }
+    /// Installed players, plus the saved default even when
+    /// it is no longer installed: a Picker/dialog selection
+    /// value must always exist among its options.
+    static func selectable(defaultId: String) -> [ExternalPlayer] {
+        all.filter { $0.installed || $0.id == defaultId }
+    }
 }
 
 // MARK: - Shared views
@@ -1387,12 +2231,22 @@ struct CachedCoverImage: View {
     let url: URL?
     var title: String = ""
     @State private var image: UIImage?
+    /// Which URL the shown image belongs to. A cover for a
+    /// different URL is a different show's cover: it is
+    /// cleared immediately, and a failed load never leaves
+    /// the previous show's artwork on screen.
+    @State private var loadedURL: URL?
 
-    private static let cache = NSCache<NSURL, UIImage>()
+    private static let cache: NSCache<NSURL, UIImage> = {
+        let cache = NSCache<NSURL, UIImage>()
+        cache.countLimit = 200
+        cache.totalCostLimit = 64 * 1024 * 1024
+        return cache
+    }()
 
     var body: some View {
         Group {
-            if let image {
+            if let image, loadedURL == url {
                 Image(uiImage: image)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
@@ -1417,17 +2271,55 @@ struct CachedCoverImage: View {
     }
 
     private func load() async {
-        guard let url else { image = nil; return }
-        if let hit = Self.cache.object(forKey: url as NSURL) {
-            image = hit
+        guard let url else {
+            image = nil
+            loadedURL = nil
             return
         }
-        // Keep any previous image while loading a new URL so
-        // the cover does not flash to the placeholder.
-        guard let (data, _) = try? await URLSession.shared.data(from: url),
-              let loaded = UIImage(data: data) else { return }
-        Self.cache.setObject(loaded, forKey: url as NSURL)
-        if !Task.isCancelled { image = loaded }
+        if let hit = Self.cache.object(forKey: url as NSURL) {
+            image = hit
+            loadedURL = url
+            return
+        }
+        // Different cover than the one shown: clear the old
+        // image now instead of keeping it during the load
+        // (and forever if the load then fails).
+        if loadedURL != url {
+            image = nil
+            loadedURL = nil
+        }
+        var request = URLRequest(url: url, timeoutInterval: 15)
+        request.setValue(Net.ua, forHTTPHeaderField: "User-Agent")
+        guard let (data, response) = await Net.fetch(request),
+              (200..<300).contains(response.statusCode),
+              let loaded = UIImage(data: data) else {
+            if !Task.isCancelled, loadedURL != url {
+                image = nil
+                loadedURL = nil
+            }
+            return
+        }
+        Self.cache.setObject(loaded, forKey: url as NSURL,
+                             cost: data.count)
+        if !Task.isCancelled {
+            image = loaded
+            loadedURL = url
+        }
+    }
+}
+
+/// Empty state with a real way back. A button that does
+/// nothing looks focusable but strands the user; this one
+/// actually pops the page.
+struct EmptyStateView: View {
+    let message: String
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            Text(message).foregroundColor(.secondary)
+            Button(L.t("back")) { dismiss() }
+                .buttonStyle(.card)
+        }
     }
 }
 
@@ -1458,6 +2350,24 @@ struct MarqueeText: View {
     var fontSize: CGFloat = 25
     var weight: Font.Weight = .semibold
     var height: CGFloat = 40
+    var body: some View {
+        // Identity includes the text and metrics: when a
+        // reused cell gets a different title (language
+        // switch, re-sort, grid reuse) the inner view is
+        // recreated and scrolling restarts from zero
+        // instead of carrying the old title's offset and
+        // overflow into the new one.
+        MarqueeInner(text: text, fontSize: fontSize,
+                     weight: weight, height: height)
+            .id("\(text)\u{1}\(fontSize)\u{1}\(height)\u{1}\(weight)")
+    }
+}
+
+private struct MarqueeInner: View {
+    let text: String
+    var fontSize: CGFloat = 25
+    var weight: Font.Weight = .semibold
+    var height: CGFloat = 40
     @State private var offset: CGFloat = 0
     var body: some View {
         GeometryReader { geo in
@@ -1466,22 +2376,32 @@ struct MarqueeText: View {
                 .lineLimit(1).fixedSize()
                 .frame(height: geo.size.height, alignment: .center)
                 .offset(x: offset)
-                .onAppear {
-                    // Scroll only when the text is wider than its row.
-                    let uiWeight: UIFont.Weight = weight == .bold ? .bold
-                        : weight == .semibold ? .semibold : .regular
-                    let width = (text as NSString).size(
-                        withAttributes: [.font: UIFont.systemFont(ofSize: fontSize, weight: uiWeight)]).width
-                    let overflow = width - geo.size.width
-                    guard overflow > 0 else { return }
-                    withAnimation(.linear(duration: Double(overflow) / 30)
-                        .delay(1).repeatForever(autoreverses: true)) {
-                        offset = -overflow
-                    }
+                .onAppear { restart(width: geo.size.width) }
+                .onChange(of: geo.size.width) { newWidth in
+                    restart(width: newWidth)
                 }
         }
         .frame(height: height)
         .clipped()
+    }
+
+    private func restart(width: CGFloat) {
+        // Reset without animation first, then start the
+        // scroll for the current text/width.
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) { offset = 0 }
+        let uiWeight: UIFont.Weight = weight == .bold ? .bold
+            : weight == .semibold ? .semibold : .regular
+        let textWidth = (text as NSString).size(
+            withAttributes: [.font: UIFont.systemFont(
+                ofSize: fontSize, weight: uiWeight)]).width
+        let overflow = textWidth - width
+        guard overflow > 0, width > 0 else { return }
+        withAnimation(.linear(duration: Double(overflow) / 30)
+            .delay(1).repeatForever(autoreverses: true)) {
+            offset = -overflow
+        }
     }
 }
 
@@ -1641,6 +2561,59 @@ enum DetailRoute: Hashable {
     case episodes(String)   // SourceResult.id
 }
 
+/// Global cap on concurrent source-rule searches, shared by
+/// every detail page and single-rule re-search: enabling all
+/// 89 rules (or opening several shows) must not fire 89
+/// simultaneous searches at the network. FIFO by ticket so
+/// priority rules, queued first, run first. Polling instead
+/// of continuations keeps cancellation/deadline handling
+/// simple and deadlock-free.
+actor SourceSearchGate {
+    static let shared = SourceSearchGate()
+    private let limit = 6
+    private var active = 0
+    private var queue: [UUID] = []
+
+    func enqueue(_ ticket: UUID) {
+        if !queue.contains(ticket) { queue.append(ticket) }
+    }
+    func tryAcquire(_ ticket: UUID) -> Bool {
+        if !queue.contains(ticket) { queue.append(ticket) }
+        guard let index = queue.firstIndex(of: ticket),
+              index < max(0, limit - active) else { return false }
+        queue.remove(at: index)
+        active += 1
+        return true
+    }
+    func abandon(_ ticket: UUID) {
+        queue.removeAll { $0 == ticket }
+    }
+    func release() {
+        active = max(0, active - 1)
+    }
+}
+
+/// Result box for one rule search running unstructured: the
+/// UI waits only until the overall deadline (or
+/// cancellation), while the underlying search — which
+/// RuleEngine cannot cancel mid-request — keeps holding its
+/// gate slot until it really finishes, so the global
+/// concurrency cap is never exceeded in reality.
+private final class SourceSearchBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var result: [SourceResult]?
+    func set(_ value: [SourceResult]) {
+        lock.lock()
+        if result == nil { result = value }
+        lock.unlock()
+    }
+    func value() -> [SourceResult]? {
+        lock.lock()
+        defer { lock.unlock() }
+        return result
+    }
+}
+
 struct DetailView: View {
     let item: BangumiItem
     @EnvironmentObject var store: AppStore
@@ -1663,6 +2636,14 @@ struct DetailView: View {
     /// them instead of forcing a scroll past every dead rule.
     @State private var showUnavailable = false
     @State private var logoURL: URL?
+    /// Source-search generation + task: a newer search
+    /// (manual keyword, single-rule re-search) cancels and
+    /// supersedes the previous one, whose late results,
+    /// finished-rule marks and loading flag are discarded.
+    @State private var sourceGeneration = 0
+    @State private var sourceTask: Task<Void, Never>?
+    @FocusState private var startWatchFocused: Bool
+    @State private var didSetInitialFocus = false
 
     var shown: BangumiItem { detail ?? item }
     var groupedRules: [String] {
@@ -1777,6 +2758,7 @@ struct DetailView: View {
                             NavigationLink(value: DetailRoute.sources) {
                                 Label(L.t("startWatch"), systemImage: "play.fill")
                             }
+                            .focused($startWatchFocused)
                             Button {
                                 store.toggleFavourite(shown)
                             } label: {
@@ -1796,7 +2778,7 @@ struct DetailView: View {
                     TextField(L.t("keywordHint"), text: $manualKeyword)
                         .frame(maxWidth: 700)
                     Button(L.t("researchSources")) {
-                        Task { await loadSources(keyword: manualKeyword) }
+                        startLoadSources(keyword: manualKeyword)
                     }
                     .disabled(manualKeyword.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
@@ -1902,7 +2884,20 @@ struct DetailView: View {
         .task {
             manualKeyword = item.title
             await loadDetail()
-            await loadSources(keyword: nil)
+            if !Task.isCancelled {
+                startLoadSources(keyword: nil)
+            }
+        }
+        .onAppear {
+            // Initial focus is 開始觀看, once only: returning
+            // from the source/episode pages must restore the
+            // previous focus, not jump back here.
+            guard !didSetInitialFocus else { return }
+            didSetInitialFocus = true
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                startWatchFocused = true
+            }
         }
         .sheet(isPresented: $showFullSummary) {
             // Centred card with the cover, on a solid
@@ -1944,7 +2939,7 @@ struct DetailView: View {
                 current: store.sourceKeyword(bgmId: item.id, rule: editing.name) ?? ""
             ) { keyword in
                 editingRule = nil
-                Task { await researchRule(editing.name, keyword: keyword) }
+                startResearchRule(editing.name, keyword: keyword)
             }
         }
         .navigationDestination(for: DetailRoute.self) { route in
@@ -1963,7 +2958,12 @@ struct DetailView: View {
                 if let source = sources.first(where: { $0.id == sourceId }) {
                     EpisodeListView(item: shown, source: source)
                 } else {
-                    Button(L.t("noSource")) {}
+                    EmptyStateView(message: L.t("noSource"))
+                        .padding(48)
+                        .frame(maxWidth: .infinity,
+                               maxHeight: .infinity,
+                               alignment: .topLeading)
+                        .opaquePage()
                 }
             }
         }
@@ -2000,16 +3000,41 @@ struct DetailView: View {
                 }
             }
         }
-        // Fill en/romaji/ja titles + English synopsis from Kitsu.
-        if merged.titleEn == nil,
-           let found = await AppStore.kitsuSearch(merged.name).first {
-            merged.titleEn = found.titleEn
-            merged.titleRomaji = found.titleRomaji
-            merged.titleJa = found.titleJa
-            if merged.titleZhTw == nil { merged.titleZhTw = found.titleZhTw }
-            merged.summaryEn = found.summaryEn
-            for alt in found.altTitles where !merged.altTitles.contains(alt) {
-                merged.altTitles.append(alt)
+        if let date = obj["date"] as? String, !date.isEmpty {
+            merged.airDate = date
+        }
+        // Fill en/romaji/ja titles + English synopsis from
+        // Kitsu, but only from a verified match: the first
+        // Kitsu result for a Japanese title is often a
+        // different season or a similarly named show, and
+        // borrowing its titles/synopsis would mislabel this
+        // page and poison source-search keywords.
+        if merged.titleEn == nil || merged.titleRomaji == nil
+            || merged.titleJa == nil || merged.summaryEn == nil {
+            let candidates = await AppStore.kitsuSearch(merged.name)
+            if let found = candidates.first(where: {
+                Self.kitsuMatches($0, merged)
+            }) {
+                if merged.titleEn == nil {
+                    merged.titleEn = found.titleEn
+                }
+                if merged.titleRomaji == nil {
+                    merged.titleRomaji = found.titleRomaji
+                }
+                if merged.titleJa == nil {
+                    merged.titleJa = found.titleJa
+                }
+                if merged.titleZhTw == nil {
+                    merged.titleZhTw = found.titleZhTw
+                }
+                if merged.summaryEn == nil {
+                    merged.summaryEn = found.summaryEn
+                }
+                for alt in found.altTitles
+                where !merged.altTitles.contains(alt)
+                    && merged.altTitles.count < 50 {
+                    merged.altTitles.append(alt)
+                }
             }
         }
         detail = merged
@@ -2022,6 +3047,109 @@ struct DetailView: View {
         }
     }
 
+    /// Exact-title verification for a Kitsu candidate:
+    /// some known wording of this show must match some
+    /// known wording of the candidate exactly (ignoring
+    /// case, punctuation, spacing and 繁/簡), and the air
+    /// years must agree within a year when both are known.
+    static func kitsuMatches(_ candidate: BangumiItem,
+                             _ item: BangumiItem) -> Bool {
+        func normalized(_ value: String) -> String {
+            TitleVariants.simplified(value).lowercased()
+                .filter { $0.isLetter || $0.isNumber }
+        }
+        func titles(of value: BangumiItem) -> Set<String> {
+            var out = Set<String>()
+            for title in [value.name, value.nameCn, value.title,
+                          value.titleJa, value.titleRomaji,
+                          value.titleEn, value.titleZhTw]
+                .compactMap({ $0 }) + value.altTitles {
+                let key = normalized(title)
+                if key.count >= 2 { out.insert(key) }
+            }
+            return out
+        }
+        guard !titles(of: candidate)
+            .isDisjoint(with: titles(of: item)) else { return false }
+        func year(_ date: String?) -> Int? {
+            guard let date, date.count >= 4 else { return nil }
+            return Int(date.prefix(4))
+        }
+        if let itemYear = year(item.airDate),
+           let candidateYear = year(candidate.airDate),
+           abs(itemYear - candidateYear) > 1 {
+            return false
+        }
+        return true
+    }
+
+    /// Start a full source search, cancelling and
+    /// superseding any search already running.
+    func startLoadSources(keyword: String?) {
+        sourceTask?.cancel()
+        sourceGeneration += 1
+        let generation = sourceGeneration
+        sourceTask = Task {
+            await loadSources(keyword: keyword,
+                              generation: generation)
+        }
+    }
+
+    /// Save (or clear) one source's custom keyword and
+    /// re-search just that source, superseding any search
+    /// already running. The keyword is saved synchronously
+    /// in call order; only the search is generation-guarded.
+    func startResearchRule(_ ruleName: String, keyword: String?) {
+        store.setSourceKeyword(keyword, bgmId: item.id, rule: ruleName)
+        sourceTask?.cancel()
+        sourceGeneration += 1
+        let generation = sourceGeneration
+        sourceTask = Task {
+            await researchRule(ruleName, keyword: keyword,
+                               generation: generation)
+        }
+    }
+
+    /// Search one rule under the global concurrency cap and
+    /// the overall deadline. `finished` is false when the
+    /// deadline or cancellation cut the wait short, so the
+    /// caller does not mark the rule unavailable or cache a
+    /// partial result as if the search had completed.
+    static func searchRuleLimited(rule: SourceRule, variants: [String],
+                           ticket: UUID, deadline: Date)
+        async -> (results: [SourceResult], finished: Bool) {
+        var acquired = false
+        while !Task.isCancelled && Date() < deadline {
+            if await SourceSearchGate.shared.tryAcquire(ticket) {
+                acquired = true
+                break
+            }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        guard acquired else {
+            await SourceSearchGate.shared.abandon(ticket)
+            return ([], false)
+        }
+        let box = SourceSearchBox()
+        Task {
+            var found: [SourceResult] = []
+            for variant in variants {
+                if Date() >= deadline { break }
+                found = await RuleEngine.search(
+                    rule: rule, keyword: variant)
+                if !found.isEmpty { break }
+            }
+            await SourceSearchGate.shared.release()
+            box.set(found)
+        }
+        while !Task.isCancelled && Date() < deadline {
+            if let value = box.value() { return (value, true) }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        if let value = box.value() { return (value, true) }
+        return ([], false)
+    }
+
     /// Cache key includes this anime's custom per-source
     /// keywords, so changing one never serves stale results.
     func sourcesCacheKey(keyword: String?) -> String {
@@ -2032,7 +3160,8 @@ struct DetailView: View {
         return "\(item.id)|\(keyword ?? item.title)|\(store.enabledRules.sorted().joined(separator: ","))|\(custom)"
     }
 
-    func loadSources(keyword: String?) async {
+    func loadSources(keyword: String?, generation: Int) async {
+        guard generation == sourceGeneration else { return }
         let cacheKey = sourcesCacheKey(keyword: keyword)
         if let cached = SourceCache.shared.get(cacheKey) {
             sources = cached
@@ -2045,7 +3174,6 @@ struct DetailView: View {
         status = ""
         sources = []
         finishedRules = []
-        defer { loadingSources = false }
         var variants = keyword.map { [TitleVariants.simplified($0), $0] }
             ?? TitleVariants.make(title: item.title, name: item.name)
         if keyword == nil {
@@ -2061,12 +3189,32 @@ struct DetailView: View {
         let order = Dictionary(RuleStore.shared.all.enumerated()
             .map { ($0.element.name, $0.offset) },
             uniquingKeysWith: { first, _ in first })
+        // Overall deadline for the whole search, however many
+        // rules are enabled; results stream in as each rule
+        // finishes, priority rules first. A rule with a saved
+        // custom keyword for this anime is searched with that
+        // wording only.
+        let deadline = Date().addingTimeInterval(60)
+        var tickets: [String: UUID] = [:]
+        for rule in rules {
+            let ticket = UUID()
+            tickets[rule.name] = ticket
+            await SourceSearchGate.shared.enqueue(ticket)
+        }
+        // Superseded while queueing: abandon every ticket,
+        // or they would block the FIFO gate for all later
+        // searches.
+        guard !Task.isCancelled,
+              generation == sourceGeneration else {
+            for ticket in tickets.values {
+                await SourceSearchGate.shared.abandon(ticket)
+            }
+            return
+        }
         var seen = Set<String>()
-        // Stream results in as each rule finishes; priority rules
-        // are first in `rules` and all run in parallel (8s timeout).
-        // A rule with a saved custom keyword for this anime is
-        // searched with that wording only.
-        await withTaskGroup(of: (String, [SourceResult]).self) { group in
+        var allFinished = true
+        await withTaskGroup(
+            of: (String, [SourceResult], Bool).self) { group in
             for rule in rules {
                 let custom = store.sourceKeyword(bgmId: item.id, rule: rule.name)
                 let ruleVariants = custom.map { kw in
@@ -2075,16 +3223,24 @@ struct DetailView: View {
                             if !acc.contains(v) { acc.append(v) }
                         }
                 } ?? variants
+                let ticket = tickets[rule.name] ?? UUID()
                 group.addTask {
-                    for variant in ruleVariants {
-                        let results = await RuleEngine.search(rule: rule, keyword: variant)
-                        if !results.isEmpty { return (rule.name, results) }
-                    }
-                    return (rule.name, [])
+                    let outcome = await Self.searchRuleLimited(
+                        rule: rule, variants: ruleVariants,
+                        ticket: ticket, deadline: deadline)
+                    return (rule.name, outcome.results,
+                            outcome.finished)
                 }
             }
-            for await (ruleName, results) in group {
-                finishedRules.insert(ruleName)
+            for await (ruleName, results, finished) in group {
+                // Superseded search: discard everything,
+                // including its loading/status/cache writes.
+                guard generation == sourceGeneration else { continue }
+                if finished {
+                    finishedRules.insert(ruleName)
+                } else {
+                    allFinished = false
+                }
                 let fresh = results.filter { seen.insert($0.id).inserted }
                 if !fresh.isEmpty {
                     sources = (sources + fresh)
@@ -2092,20 +3248,29 @@ struct DetailView: View {
                 }
             }
         }
-        if !sources.isEmpty { SourceCache.shared.set(cacheKey, sources) }
-        if sources.isEmpty { status = L.t("noSource") }
+        guard generation == sourceGeneration else { return }
+        loadingSources = false
+        // Only a complete search is cached; a deadline-cut
+        // partial result must not suppress the remaining
+        // rules for the cache lifetime.
+        if allFinished && !sources.isEmpty {
+            SourceCache.shared.set(cacheKey, sources)
+        }
+        status = sources.isEmpty ? L.t("noSource") : ""
     }
 
-    /// Save (or clear, when nil) one source's custom keyword for
-    /// this anime and re-search just that source with it.
-    func researchRule(_ ruleName: String, keyword: String?) async {
-        store.setSourceKeyword(keyword, bgmId: item.id, rule: ruleName)
-        guard let rule = RuleStore.shared.all.first(where: { $0.name == ruleName })
+    /// Re-search just one source with its (already saved)
+    /// custom keyword, under the same concurrency cap,
+    /// deadline and generation guard as a full search.
+    func researchRule(_ ruleName: String, keyword: String?,
+                      generation: Int) async {
+        guard generation == sourceGeneration,
+              let rule = RuleStore.shared.all.first(
+                where: { $0.name == ruleName })
         else { return }
         sources.removeAll { $0.rule == ruleName }
         finishedRules.remove(ruleName)
         loadingSources = true
-        defer { loadingSources = false }
         let variants: [String]
         if let keyword, !keyword.isEmpty {
             variants = [TitleVariants.simplified(keyword), keyword]
@@ -2115,20 +3280,26 @@ struct DetailView: View {
         } else {
             variants = Array(TitleVariants.make(title: item.title, name: item.name).prefix(4))
         }
-        var found: [SourceResult] = []
-        for variant in variants {
-            found = await RuleEngine.search(rule: rule, keyword: variant)
-            if !found.isEmpty { break }
-        }
+        let ticket = UUID()
+        await SourceSearchGate.shared.enqueue(ticket)
+        let outcome = await Self.searchRuleLimited(
+            rule: rule, variants: variants, ticket: ticket,
+            deadline: Date().addingTimeInterval(60))
+        guard generation == sourceGeneration else { return }
+        loadingSources = false
         let order = Dictionary(RuleStore.shared.all.enumerated()
             .map { ($0.element.name, $0.offset) },
             uniquingKeysWith: { first, _ in first })
         let known = Set(sources.map(\.id))
-        sources = (sources + found.filter { !known.contains($0.id) })
-            .sorted { (order[$0.rule] ?? 999) < (order[$1.rule] ?? 999) }
-        finishedRules.insert(ruleName)
+        sources = (sources + outcome.results.filter {
+            !known.contains($0.id)
+        }).sorted { (order[$0.rule] ?? 999) < (order[$1.rule] ?? 999) }
+        if outcome.finished {
+            finishedRules.insert(ruleName)
+            SourceCache.shared.set(
+                sourcesCacheKey(keyword: nil), sources)
+        }
         status = sources.isEmpty ? L.t("noSource") : ""
-        SourceCache.shared.set(sourcesCacheKey(keyword: nil), sources)
     }
 
 }
@@ -2232,7 +3403,7 @@ struct SourceListView: View {
                     Text("\(L.t("availableSources")) (\(groupedRules.count))")
                         .font(.title3.bold())
                 } else if !loading && sources.isEmpty {
-                    Button(L.t("noSource")) {}
+                    EmptyStateView(message: L.t("noSource"))
                 }
                 ForEach(groupedRules, id: \.self) { rule in
                     let group = sources.filter { $0.rule == rule }
@@ -2328,7 +3499,9 @@ struct RoadListView: View {
             VStack(alignment: .leading, spacing: 16) {
                 Text(rule).font(.largeTitle.bold())
                 Text(L.t("pickRoad")).foregroundColor(.secondary)
-                if roads.isEmpty { Button(L.t("noSource")) {} }
+                if roads.isEmpty {
+                    EmptyStateView(message: L.t("noSource"))
+                }
                 ForEach(roads) { source in
                     NavigationLink(value: DetailRoute.episodes(source.id)) {
                         HStack(spacing: 24) {
@@ -2553,12 +3726,30 @@ struct EpisodeListView: View {
             Button(L.t("internalDanmaku")) {
                 if let picker { startInternal(picker) }
             }
-            ForEach(ExternalPlayer.all.filter(\.installed)) { player in
-                Button(player.name) {
-                    if let picker, let u = player.url(picker.stream) {
-                        UIApplication.shared.open(u)
+            ForEach(ExternalPlayer.selectable(
+                defaultId: store.defaultPlayer)) { player in
+                Button(player.selectionLabel) {
+                    guard let picker,
+                          let u = player.url(picker.stream) else {
+                        status = appText(
+                            "未能開啟外部播放器，請選擇其他播放方式。",
+                            "未能打开外部播放器，请选择其他播放方式。",
+                            "The external player could not be opened. Choose another player.",
+                            "外部プレーヤーを開けませんでした。別の再生方法を選んでください。")
+                        return
+                    }
+                    Task { @MainActor in
+                        let opened = await UIApplication.shared.open(u)
+                        if !opened {
+                            status = appText(
+                                "未能開啟外部播放器，請選擇其他播放方式。",
+                                "未能打开外部播放器，请选择其他播放方式。",
+                                "The external player could not be opened. Choose another player.",
+                                "外部プレーヤーを開けませんでした。別の再生方法を選んでください。")
+                        }
                     }
                 }
+                .disabled(!player.installed)
             }
             Button(L.t("cancel"), role: .cancel) {}
         } message: {
@@ -2680,7 +3871,10 @@ struct EpisodeListView: View {
         default:
             if let player = ExternalPlayer.all.first(where: { $0.id == store.defaultPlayer }),
                player.installed, let u = player.url(stream) {
-                _ = await UIApplication.shared.open(u)
+                // A failed open falls back to the picker
+                // instead of silently doing nothing.
+                let opened = await UIApplication.shared.open(u)
+                if !opened { picker = choice }
             } else {
                 picker = choice
             }
@@ -2688,7 +3882,10 @@ struct EpisodeListView: View {
     }
 
     func startInternal(_ choice: (episode: Episode, rule: String, stream: String, referer: String)) {
-        guard let url = URL(string: choice.stream) else { return }
+        guard let url = URL(string: choice.stream) else {
+            status = L.t("resolveFail")
+            return
+        }
         playing = PlayRequest(url: url,
                               title: "\(item.title) \(choice.episode.name)",
                               bgmId: item.id,
@@ -2772,12 +3969,28 @@ struct RecommendView: View {
                     }
                     .pickerStyle(.segmented)
                     .frame(maxWidth: 1080)
-                    if store.loading && store.days.isEmpty { ProgressView(L.t("loading")) }
-                    if !store.message.isEmpty && store.days.isEmpty && tab == 1 {
-                        Text(store.message).foregroundColor(.secondary)
-                        Button(L.t("reload")) { Task { await store.loadCalendar() } }
+                    if (store.loading && store.days.isEmpty && tab == 1)
+                        || (store.seasonLoading
+                            && store.seasonItems.isEmpty && tab == 0) {
+                        ProgressView(L.t("loading"))
+                    }
+                    if tab == 1 && store.calendarFailed
+                        && store.days.isEmpty {
+                        Text(L.t("loadFail"))
+                            .foregroundColor(.secondary)
+                        Button(L.t("retry")) {
+                            Task { await store.loadCalendar() }
+                        }
                     }
                     if tab == 0 {
+                        if store.seasonFailed
+                            && store.seasonItems.isEmpty {
+                            Text(L.t("loadFail"))
+                                .foregroundColor(.secondary)
+                            Button(L.t("retry")) {
+                                Task { await store.loadSeason() }
+                            }
+                        }
                         ItemGrid(items: store.seasonItems, focus: $gridFocus)
                         if store.seasonHasMore {
                             LoadMoreButton(action: {
@@ -2789,6 +4002,14 @@ struct RecommendView: View {
                             }, focus: $gridFocus)
                         }
                         Text(L.t("prevSeason")).font(.title2.bold()).padding(.top, 16)
+                        if store.prevSeasonFailed
+                            && store.prevSeasonItems.isEmpty {
+                            Text(L.t("loadFail"))
+                                .foregroundColor(.secondary)
+                            Button(L.t("retry")) {
+                                Task { await store.loadSeason() }
+                            }
+                        }
                         ItemGrid(items: store.prevSeasonItems, focus: $gridFocus)
                         if store.prevSeasonHasMore {
                             LoadMoreButton(action: {
@@ -2833,6 +4054,24 @@ struct TimelineView: View {
     @EnvironmentObject var store: AppStore
     @State private var path = NavigationPath()
     @State private var selectedDay: Int?
+
+    /// Weekday label in the app language and written
+    /// Chinese, not the simplified label from the API.
+    func dayLabel(_ day: CalendarDay) -> String {
+        let zhHant = ["星期一", "星期二", "星期三", "星期四",
+                      "星期五", "星期六", "星期日"]
+        let zhHans = ["星期一", "星期二", "星期三", "星期四",
+                      "星期五", "星期六", "星期日"]
+        let en = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+        let ja = ["月曜", "火曜", "水曜", "木曜", "金曜", "土曜", "日曜"]
+        guard (1...7).contains(day.id) else { return day.label }
+        switch L.lang {
+        case .zhHant: return zhHant[day.id - 1]
+        case .zhHans: return zhHans[day.id - 1]
+        case .en: return en[day.id - 1]
+        case .ja: return ja[day.id - 1]
+        }
+    }
     var body: some View {
         NavigationStack(path: $path) {
             ScrollView {
@@ -2841,12 +4080,19 @@ struct TimelineView: View {
                     HStack(spacing: 16) {
                         ForEach(store.days) { day in
                             SelectedChip(
-                                label: day.label,
+                                label: dayLabel(day),
                                 selected: (selectedDay ?? store.todayId) == day.id
                             ) { selectedDay = day.id }
                         }
                     }
                     if store.loading && store.days.isEmpty { ProgressView(L.t("loading")) }
+                    if store.calendarFailed && store.days.isEmpty {
+                        Text(L.t("loadFail"))
+                            .foregroundColor(.secondary)
+                        Button(L.t("retry")) {
+                            Task { await store.loadCalendar() }
+                        }
+                    }
                     ItemGrid(items: store.days.first {
                         $0.id == (selectedDay ?? store.todayId)
                     }?.items ?? [])
@@ -2873,9 +4119,51 @@ struct SearchView: View {
     /// previous one instead of racing it.
     @State private var searchTask: Task<Void, Never>?
 
+    // Bangumi meta_tags values (simplified, as the API
+    // expects); display labels are localized separately
+    // below and never sent to the API.
     let countries = ["日本", "中国", "欧美", "韩国"]
     let categories = ["科幻", "喜剧", "恋爱", "动作", "奇幻", "日常",
                       "悬疑", "校园", "冒险", "战斗", "治愈", "机战"]
+
+    func filterLabel(_ tag: String) -> String {
+        switch tag {
+        case "日本":
+            return appText("日本", "日本", "Japan", "日本")
+        case "中国":
+            return appText("中國", "中国", "China", "中国")
+        case "欧美":
+            return appText("歐美", "欧美", "Europe & US", "欧米")
+        case "韩国":
+            return appText("韓國", "韩国", "South Korea", "韓国")
+        case "科幻":
+            return appText("科幻", "科幻", "Sci-Fi", "SF")
+        case "喜剧":
+            return appText("喜劇", "喜剧", "Comedy", "コメディ")
+        case "恋爱":
+            return appText("戀愛", "恋爱", "Romance", "恋愛")
+        case "动作":
+            return appText("動作", "动作", "Action", "アクション")
+        case "奇幻":
+            return appText("奇幻", "奇幻", "Fantasy", "ファンタジー")
+        case "日常":
+            return appText("日常", "日常", "Slice of Life", "日常")
+        case "悬疑":
+            return appText("懸疑", "悬疑", "Mystery", "ミステリー")
+        case "校园":
+            return appText("校園", "校园", "School", "学園")
+        case "冒险":
+            return appText("冒險", "冒险", "Adventure", "冒険")
+        case "战斗":
+            return appText("戰鬥", "战斗", "Battle", "バトル")
+        case "治愈":
+            return appText("治癒", "治愈", "Healing", "癒し")
+        case "机战":
+            return appText("機戰", "机战", "Mecha", "ロボット")
+        default:
+            return tag
+        }
+    }
     var years: [Int] {
         let current = Calendar.current.component(.year, from: Date())
         return Array(stride(from: current, through: 2000, by: -1))
@@ -2884,8 +4172,9 @@ struct SearchView: View {
 
     var selectedSummary: String {
         [year.map { "\($0)" } ?? L.t("all"),
-         country ?? L.t("all"),
-         category ?? L.t("all")].joined(separator: " · ")
+         country.map { filterLabel($0) } ?? L.t("all"),
+         category.map { filterLabel($0) } ?? L.t("all")]
+            .joined(separator: " · ")
     }
 
     var body: some View {
@@ -2905,7 +4194,9 @@ struct SearchView: View {
                             Button(L.t("clear")) {
                                 searchTask?.cancel()
                                 query = ""; year = nil; country = nil; category = nil
-                                store.results = []; store.message = ""
+                                // Results, hasMore, filter and
+                                // loading all clear together.
+                                store.clearSearch()
                             }
                         }
                     }
@@ -2926,7 +4217,7 @@ struct SearchView: View {
                             country = nil; applyNow()
                         }
                         ForEach(countries, id: \.self) { c in
-                            chip(c, selected: country == c) {
+                            chip(filterLabel(c), selected: country == c) {
                                 country = c; applyNow()
                             }
                         }
@@ -2936,7 +4227,7 @@ struct SearchView: View {
                             category = nil; applyNow()
                         }
                         ForEach(categories, id: \.self) { c in
-                            chip(c, selected: category == c) {
+                            chip(filterLabel(c), selected: category == c) {
                                 category = c; applyNow()
                             }
                         }
@@ -2946,7 +4237,7 @@ struct SearchView: View {
                     HStack(spacing: 32) {
                         Text("\(L.t("selectedFilters"))：\(selectedSummary)")
                             .font(.headline)
-                        if store.loading {
+                        if store.searchLoading {
                             ProgressView()
                         } else if !store.results.isEmpty {
                             Text("\(L.t("resultCount")) \(store.results.count)\(store.searchHasMore ? "+" : "") \(L.t("titlesUnit"))")
@@ -3008,8 +4299,7 @@ struct SearchView: View {
             } else if !keyword.trimmingCharacters(in: .whitespaces).isEmpty {
                 await store.search(keyword)
             } else {
-                store.results = []
-                store.message = ""
+                store.clearSearch()
             }
         }
     }
@@ -3095,9 +4385,6 @@ struct CollectView: View {
                     if store.history.isEmpty {
                         Text(L.t("noHistory")).foregroundColor(.secondary)
                     }
-                    if store.favourites.isEmpty && store.history.isEmpty {
-                        Button(L.t("reload")) { Task { await store.loadCalendar() } }
-                    }
                     ForEach(store.history) { entry in
                         NavigationLink(value: entry.item) {
                             HStack(spacing: 24) {
@@ -3182,8 +4469,9 @@ struct MyView: View {
                         set: { store.defaultPlayer = $0 })) {
                         Text(L.t("askEach")).tag("ask")
                         Text(L.t("internal")).tag("internal")
-                        ForEach(ExternalPlayer.all.filter(\.installed)) { player in
-                            Text(player.name).tag(player.id)
+                        ForEach(ExternalPlayer.selectable(
+                            defaultId: store.defaultPlayer)) { player in
+                            Text(player.selectionLabel).tag(player.id)
                         }
                     }
                     .pickerStyle(.segmented)
@@ -3280,21 +4568,36 @@ struct RulesView: View {
     /// Enabled-first order snapshotted on entry, so toggling a
     /// rule does not make its row jump away under the focus.
     @State private var orderSnapshot: [String] = []
+    /// Filter membership snapshotted when the filter is
+    /// picked (or the rule set changes), not recomputed on
+    /// every toggle: in the enabled-only list, turning a
+    /// rule off used to delete its row from under the focus
+    /// immediately. The row now stays, showing its new
+    /// state, until the filter is picked again.
+    @State private var membershipSnapshot: Set<String> = []
+    @State private var confirmEnableAll = false
+
+    func refreshMembership() {
+        membershipSnapshot = Set(rules.all.filter { rule in
+            switch ruleFilter {
+            case 1: return store.enabledRules.contains(rule.name)
+            case 2: return !store.enabledRules.contains(rule.name)
+            default: return true
+            }
+        }.map(\.name))
+    }
 
     var displayedRules: [SourceRule] {
         let order = Dictionary(orderSnapshot.enumerated()
             .map { ($0.element, $0.offset) },
             uniquingKeysWith: { first, _ in first })
         return rules.all
-            .filter { rule in
-                switch ruleFilter {
-                case 1: return store.enabledRules.contains(rule.name)
-                case 2: return !store.enabledRules.contains(rule.name)
-                default: return true
-                }
-            }
+            .filter { membershipSnapshot.contains($0.name) }
             .sorted {
-                (order[$0.name] ?? 999) < (order[$1.name] ?? 999)
+                let a = order[$0.name] ?? 999
+                let b = order[$1.name] ?? 999
+                if a != b { return a < b }
+                return $0.name < $1.name
             }
     }
 
@@ -3373,10 +4676,14 @@ struct RulesView: View {
                 }
                 .pickerStyle(.segmented)
                 Button(L.t("enableAll")) {
-                    store.enabledRules = Set(rules.all.map { $0.name })
+                    confirmEnableAll = true
                 }
+                .disabled(rules.all.allSatisfy {
+                    store.enabledRules.contains($0.name)
+                })
                 Button(L.t("priorityOnly")) {
                     store.enabledRules = Set(RuleStore.priority)
+                    refreshMembership()
                 }
                 ForEach(displayedRules, id: \.name) { rule in
                     // 開／關 in words instead of the system
@@ -3407,6 +4714,22 @@ struct RulesView: View {
         }
         .opaquePage()
         .toolbar(.hidden, for: .navigationBar) // no floating grey title overlay
+        .confirmationDialog(
+            L.t("enableAll"),
+            isPresented: $confirmEnableAll,
+            titleVisibility: .visible) {
+            Button(L.t("enableAll")) {
+                store.enabledRules = Set(rules.all.map { $0.name })
+                refreshMembership()
+            }
+            Button(L.t("cancel"), role: .cancel) {}
+        } message: {
+            Text(appText(
+                "將開啟全部 \(rules.all.count) 條來源規則。來源搜尋會更慢，亦會向更多網站發出請求。確定要全部開啟嗎？",
+                "将开启全部 \(rules.all.count) 条来源规则。来源搜索会更慢，亦会向更多网站发出请求。确定要全部开启吗？",
+                "This enables all \(rules.all.count) source rules. Source searches will be slower and will query more sites. Enable them all?",
+                "全 \(rules.all.count) 件のソースルールを有効にします。検索が遅くなり、より多くのサイトへ問い合わせます。すべて有効にしますか？"))
+        }
         .onAppear {
             if orderSnapshot.isEmpty {
                 orderSnapshot = rules.all
@@ -3418,6 +4741,23 @@ struct RulesView: View {
                     }
                     .map(\.name)
             }
+            refreshMembership()
+        }
+        .onChange(of: ruleFilter) { _ in
+            refreshMembership()
+        }
+        .onChange(of: rules.all.map(\.name)) { _ in
+            // Rule set updated/imported: re-snapshot order
+            // and membership for the new set.
+            orderSnapshot = rules.all
+                .sorted {
+                    let a = store.enabledRules.contains($0.name)
+                    let b = store.enabledRules.contains($1.name)
+                    if a != b { return a }
+                    return $0.name < $1.name
+                }
+                .map(\.name)
+            refreshMembership()
         }
     }
 }

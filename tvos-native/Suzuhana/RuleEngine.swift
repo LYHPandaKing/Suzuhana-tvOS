@@ -1211,6 +1211,10 @@ final class RuleStore: ObservableObject {
               let data = try? JSONEncoder().encode(cleaned) else {
             return false
         }
+        if let old = try? Data(contentsOf: cacheURL), !old.isEmpty {
+            try? old.write(to: cacheURL.appendingPathExtension("bak"),
+                           options: .atomic)
+        }
         all = Self.sorted(cleaned)
         try? data.write(to: cacheURL, options: .atomic)
         updatedAt = Date()
@@ -1302,6 +1306,13 @@ final class RuleStore: ObservableObject {
             status = L.t("ruleUpdateFail"); return
         }
         if let rules = Self.decodeRules(data) {
+            // A pasted URL must not silently shrink a healthy
+            // set to a handful of rules; single-rule import
+            // below merges instead.
+            guard rules.count >= 10,
+                  all.count < 20 || rules.count * 2 >= all.count else {
+                status = L.t("ruleUpdateFail"); return
+            }
             if persist(rules) {
                 status = "\(L.t("rulesUpdated")) \(all.count)"
             } else {

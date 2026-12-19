@@ -63,10 +63,15 @@ final class BangumiSync: ObservableObject {
     var isLoggedIn: Bool { Self.token() != nil && !username.isEmpty }
 
     init() {
-        username = UserDefaults.standard.string(forKey: "bangumiUsername") ?? ""
-        nickname = UserDefaults.standard.string(forKey: "bangumiNickname") ?? ""
+        username = String((UserDefaults.standard
+            .string(forKey: "bangumiUsername") ?? "").prefix(128))
+        nickname = String((UserDefaults.standard
+            .string(forKey: "bangumiNickname") ?? "").prefix(128))
         let lastSync = UserDefaults.standard.double(forKey: "bangumiLastSyncAt")
-        if lastSync > 0 { lastSyncDate = Date(timeIntervalSince1970: lastSync) }
+        if lastSync.isFinite && lastSync > 0 {
+            lastSyncDate = Date(timeIntervalSince1970:
+                min(lastSync, Date().timeIntervalSince1970))
+        }
         if Self.token() == nil { username = ""; nickname = "" }
     }
 
@@ -154,9 +159,12 @@ final class BangumiSync: ObservableObject {
         req.setValue("Suzuhana/1.0", forHTTPHeaderField: "User-Agent")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if let body { req.httpBody = try? JSONSerialization.data(withJSONObject: body) }
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              let http = resp as? HTTPURLResponse,
-              data.count <= 8 * 1024 * 1024 else { return (0, [:]) }
+        // Net.fetch streams with a hard 8 MB cap and cancels
+        // the transfer when it is exceeded, instead of
+        // loading an unbounded body and rejecting it after.
+        guard let (data, http) = await Net.fetch(req) else {
+            return (0, [:])
+        }
         if data.isEmpty { return (http.statusCode, [:]) }
         guard let obj = (try? JSONSerialization.jsonObject(with: data))
                 as? [String: Any] else {
@@ -288,6 +296,13 @@ final class BangumiSync: ObservableObject {
     private func syncFavouriteCore(subjectId: Int,
                                    bypassConflictPause: Bool) async -> Bool {
         guard isLoggedIn, subjectId > 0 else { return false }
+        // Deleted favourite: never re-add it to the Bangumi
+        // collection. Skipping is intentional, not a failure.
+        // (Explicit re-favourite / playback clears the
+        // tombstone in AppStore before calling here.)
+        if AppStore.storedTombstoneIds().contains(subjectId) {
+            return true
+        }
         if uploadsPaused && !bypassConflictPause {
             noteUploadsPaused()
             return false
@@ -387,6 +402,9 @@ final class BangumiSync: ObservableObject {
                                  reportDone: Bool) async -> Bool {
         guard isLoggedIn, subjectId > 0,
               (1...10_000).contains(episodeNumber) else { return false }
+        if AppStore.storedTombstoneIds().contains(subjectId) {
+            return true
+        }
         if uploadsPaused && !bypassConflictPause {
             noteUploadsPaused()
             return false
@@ -443,8 +461,10 @@ final class BangumiSync: ObservableObject {
         defer { endBusy() }
         setStatus("")
         var allSucceeded = true
+        let tombstones = AppStore.storedTombstoneIds()
         var seenFavourites = Set<Int>()
-        for item in favourites where item.id > 0 {
+        for item in favourites
+        where item.id > 0 && !tombstones.contains(item.id) {
             guard seenFavourites.insert(item.id).inserted else { continue }
             if await !syncFavouriteCore(subjectId: item.id,
                                         bypassConflictPause: false) {
@@ -452,8 +472,12 @@ final class BangumiSync: ObservableObject {
             }
         }
         var latest: [Int: Int] = [:]
-        for entry in history where entry.item.id > 0 {
-            let number = Int(entry.episodeName.filter { $0.isNumber }) ?? 0
+        for entry in history
+        where entry.item.id > 0 && !tombstones.contains(entry.item.id) {
+            // Episode.parseNumber, never digit concatenation:
+            // "1080p 第12集" is episode 12, "12.5" is a
+            // special and is not synced.
+            let number = Episode.parseNumber(entry.episodeName)
             guard (1...10_000).contains(number) else { continue }
             if number > (latest[entry.item.id] ?? 0) {
                 latest[entry.item.id] = number
@@ -733,10 +757,38 @@ extension BangumiSync {
 
     private var baseline: [String: Int] {
         get {
-            (UserDefaults.standard.dictionary(forKey: "bangumiBaselineEp")
-                as? [String: Int]) ?? [:]
+            // Per-entry tolerant read: one malformed entry
+            // must not discard the whole baseline (which
+            // would turn every subject into a conflict).
+            guard let raw = UserDefaults.standard
+                .dictionary(forKey: "bangumiBaselineEp")
+            else { return [:] }
+            var out: [String: Int] = [:]
+            for (key, value) in raw {
+                guard let id = Int(key), id > 0 else { continue }
+                let episode: Int?
+                if let number = value as? NSNumber {
+                    episode = number.intValue
+                } else if let text = value as? String {
+                    episode = Int(text)
+                } else {
+                    episode = nil
+                }
+                if let episode, (0...10_000).contains(episode) {
+                    out[key] = episode
+                }
+                if out.count >= 10_000 { break }
+            }
+            return out
         }
-        set { UserDefaults.standard.set(newValue, forKey: "bangumiBaselineEp") }
+        set {
+            let cleaned = newValue.filter {
+                (Int($0.key) ?? 0) > 0
+                    && (0...10_000).contains($0.value)
+            }
+            UserDefaults.standard.set(cleaned,
+                                      forKey: "bangumiBaselineEp")
+        }
     }
 
     /// On every app launch: import Bangumi records. Where both
@@ -789,6 +841,7 @@ extension BangumiSync {
         }
         var base = baseline
         var allSucceeded = true
+        let tombstones = store.tombstonedIds()
         for entry in remote {
             let sid = entry.item.id
             let remoteEp = entry.epStatus
@@ -796,9 +849,20 @@ extension BangumiSync {
                 allSucceeded = false
                 continue
             }
+            // Deleted favourite: do not resurrect it, do not
+            // import its progress, do not queue a conflict
+            // for it, and drop any conflict queued before it
+            // was deleted. The baseline is left untouched.
+            if tombstones.contains(sid) {
+                if conflicts.contains(where: { $0.subjectId == sid }) {
+                    conflicts.removeAll { $0.subjectId == sid }
+                    conflictTotal = conflictResolved + conflicts.count
+                }
+                continue
+            }
             let historyEp = store.history
                 .filter { $0.item.id == sid }
-                .map { Int($0.episodeName.filter { $0.isNumber }) ?? 0 }
+                .map { Episode.parseNumber($0.episodeName) }
                 .filter { (1...10_000).contains($0) }
                 .max() ?? 0
             let watchedEp = store.watchedMax(bgmId: sid)
@@ -900,8 +964,12 @@ extension BangumiSync {
     func resolveConflict(_ conflict: BangumiConflict,
                          overwriteLocal: Bool, store: AppStore) async {
         if overwriteLocal {
+            // The user's explicit choice to overwrite local:
+            // the record really is replaced, unlike a plain
+            // import which preserves non-continuous episodes.
             store.setWatched(bgmId: conflict.subjectId,
-                             upTo: conflict.remoteEpisode)
+                             upTo: conflict.remoteEpisode,
+                             preservingExisting: false)
             var base = baseline
             base["\(conflict.subjectId)"] = conflict.remoteEpisode
             baseline = base
@@ -944,8 +1012,10 @@ extension BangumiSync {
             guard isLoggedIn, !uploadsPaused else { continue }
             var attempted = false
             var allSucceeded = true
+            let tombstones = store.tombstonedIds()
             for sidText in store.watchedEpisodes.keys.sorted() {
                 guard let sid = Int(sidText), sid > 0,
+                      !tombstones.contains(sid),
                       let maxEp = store.watchedEpisodes[sidText]?.max(),
                       (1...10_000).contains(maxEp),
                       (baseline[sidText] ?? 0) < maxEp

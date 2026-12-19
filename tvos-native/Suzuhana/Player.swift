@@ -858,6 +858,17 @@ struct PlayerView: View {
     @State private var resolveFailed = false
     @State private var playbackFailed = false
     @State private var switchGeneration = 0
+    /// Bumped on every episode switch / exit. Danmaku and
+    /// AniSkip loads capture it and drop their result if it
+    /// changed, so a slow load for the previous episode can
+    /// never overwrite the current episode's data.
+    @State private var loadGeneration = 0
+    /// Which request `playerRef` belongs to. After an episode
+    /// switch the old player is still referenced until the new
+    /// controller reports ready; flushing progress or reading
+    /// a position from it would write the old episode's time
+    /// into the new episode.
+    @State private var playerRefID: UUID?
     @State private var reloading = false
     @State private var confirmCancelDownload = false
     @State private var logoURL: URL?
@@ -868,32 +879,65 @@ struct PlayerView: View {
     private var req: PlayRequest { current ?? request }
 
     /// Active download of THIS episode from THIS source, if
-    /// any (queued / downloading / uploading). Matched by
-    /// stream link, or source + show + episode (+ road when
-    /// both sides name one), so a download started from the
-    /// episode list counts too, not only from the player.
+    /// any (queued / downloading / uploading), matched
+    /// strictly (see DownloadTask.matchesIdentity) so a
+    /// download started from the episode list counts too,
+    /// but another road's download never does.
     private var activeCurrentDownload: DownloadTask? {
         uploads.tasks.first { task in
-            guard task.isActive else { return false }
-            if !req.stream.isEmpty, task.stream == req.stream {
-                return true
-            }
-            guard (task.sourceName ?? "") == req.rule,
-                  !req.rule.isEmpty else { return false }
-            let sameShow = (task.showTitle ?? "") == req.showTitle
-                || (task.showTitle ?? "").isEmpty
-                || req.showTitle.isEmpty
-            let sameEpisode: Bool
-            if let n = task.episodeNumber, n > 0, req.episode > 0 {
-                sameEpisode = n == req.episode
-            } else {
-                sameEpisode = (task.episodeName ?? "") == req.episodeName
-                    && !req.episodeName.isEmpty
-            }
-            let sameRoad = (task.roadName ?? "") == req.road
-                || (task.roadName ?? "").isEmpty || req.road.isEmpty
-            return sameShow && sameEpisode && sameRoad
+            task.isActive && task.matchesIdentity(
+                sourceName: req.rule, showTitle: req.showTitle,
+                episodeName: req.episodeName,
+                episodeNumber: req.episode, roadName: req.road,
+                stream: req.stream)
         }
+    }
+
+    /// Write the current position out immediately on exit /
+    /// episode switch instead of waiting for the periodic
+    /// save (which only persists every 30 s): leaving within
+    /// that window used to lose the last stretch, and the
+    /// completion mark could be missed entirely.
+    private func flushProgress() {
+        guard let player = playerRef, playerRefID == req.id
+        else { return }
+        let seconds = CMTimeGetSeconds(player.currentTime())
+        guard seconds.isFinite, seconds > 0 else { return }
+        var duration = CMTimeGetSeconds(
+            player.currentItem?.duration ?? .zero)
+        if !duration.isFinite || duration <= 0 { duration = 0 }
+        store.saveProgress(bgmId: req.bgmId,
+                           episodeName: req.episodeName,
+                           seconds: seconds, duration: duration)
+        // saveProgress throttles persistence; reassigning the
+        // dictionaries forces their didSet save right now.
+        store.progress = store.progress
+        store.progressDurations = store.progressDurations
+        store.history = store.history
+    }
+
+    /// Load danmaku for the current episode if enabled and
+    /// none is loaded yet. Called on entry and again when
+    /// danmaku is switched on mid-playback (transport toggle
+    /// or settings sheet), which previously left the overlay
+    /// empty until the episode was re-entered.
+    private func loadDanmakuIfNeeded() async {
+        guard store.danmakuOn, danmaku.isEmpty else { return }
+        let generation = loadGeneration
+        let target = req
+        // Saved wording for this anime wins.
+        let keyword = store.playerSearchName(
+            bgmId: target.bgmId, kind: "danmaku") ?? target.showTitle
+        var items = await Danmaku.fetch(title: keyword,
+                                        episode: target.episode)
+        if items.isEmpty, keyword != target.showTitle {
+            items = await Danmaku.fetch(title: target.showTitle,
+                                        episode: target.episode)
+        }
+        guard generation == loadGeneration,
+              req.id == target.id, store.danmakuOn,
+              danmaku.isEmpty else { return }
+        danmaku = items
     }
 
     private func reconvert() {
@@ -932,6 +976,7 @@ struct PlayerView: View {
                 aiEnabled: store.aiSubtitleEnabled,
                 onAIStatus: { aiStatus = $0 },
                 playbackRate: store.playbackRate,
+                language: store.language,
                 currentDownloadActive: activeCurrentDownload != nil,
                 debugInfoOn: showDebugInfo,
                 videoGravity: store.videoGravity,
@@ -960,7 +1005,11 @@ struct PlayerView: View {
                                     roadName: req.road,
                                     romajiTitle: req.romajiTitle,
                                     englishTitle: req.englishTitle,
-                                    japaneseTitle: req.japaneseTitle)
+                                    japaneseTitle: req.japaneseTitle,
+                                    episodePageURL: req.episodePageURL,
+                                    sourceReferer: req.sourceReferer,
+                                    episodeTitle: req.episodeTitle,
+                                    bgmId: req.bgmId)
                 },
                 onMenuExit: {
                     // Controls already hidden: this Menu press exits
@@ -974,10 +1023,19 @@ struct PlayerView: View {
                         controlsVisible = visible
                     }
                 },
-                onPlayerReady: { p in DispatchQueue.main.async { playerRef = p; playbackFailed = false } },
-                onProgress: { seconds, duration in
-                    store.saveProgress(bgmId: req.bgmId,
-                                       episodeName: req.episodeName,
+                onPlayerReady: { [requestID = req.id] p in
+                    DispatchQueue.main.async {
+                        playerRef = p
+                        playerRefID = requestID
+                        playbackFailed = false
+                    }
+                },
+                onProgress: { [target = req] seconds, duration in
+                    // Captured, not re-read: a late tick from the
+                    // previous episode's player must save against
+                    // that episode, not the one just switched to.
+                    store.saveProgress(bgmId: target.bgmId,
+                                       episodeName: target.episodeName,
                                        seconds: seconds, duration: duration)
                 })
             .id(req.id)
@@ -1129,21 +1187,36 @@ struct PlayerView: View {
             }
         }
         .onChange(of: store.subtitleConversion) { _ in reconvert() }
-        .task(id: showDebugInfo) {
+        .onChange(of: store.danmakuOn) { on in
+            if on { Task { await loadDanmakuIfNeeded() } }
+        }
+        .task(id: "\(showDebugInfo)-\(req.id.uuidString)") {
+            // Clear first: reopening the card or switching
+            // episode must never show the previous episode's
+            // measurements while the first snapshot is taken.
+            debugRows = []
+            debugError = ""
             guard showDebugInfo else { return }
             while !Task.isCancelled {
-                let snap = DebugInfoSnapshot.make(
-                    player: playerRef, streamURL: req.url)
-                debugRows = snap.rows
-                debugError = snap.error
+                if playerRefID == req.id {
+                    let snap = DebugInfoSnapshot.make(
+                        player: playerRef, streamURL: req.url)
+                    debugRows = snap.rows
+                    debugError = snap.error
+                } else {
+                    debugRows = []
+                    debugError = ""
+                }
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
         }
         .onDisappear {
-            // Invalidate any in-flight reload/switch so it
+            flushProgress()
+            // Invalidate any in-flight reload/switch/load so it
             // cannot swap a new item in and start audio
             // after the player has been dismissed.
             switchGeneration += 1
+            loadGeneration += 1
             reloading = false
             playerRef?.pause()
         }
@@ -1162,23 +1235,20 @@ struct PlayerView: View {
         .task(id: req.id) {
             danmaku = []
             skipIntervals = []
-            if store.danmakuOn {
-                // Saved wording for this anime wins.
-                let keyword = store.playerSearchName(
-                    bgmId: req.bgmId, kind: "danmaku") ?? req.showTitle
-                danmaku = await Danmaku.fetch(title: keyword,
-                                              episode: req.episode)
-                if danmaku.isEmpty, keyword != req.showTitle {
-                    danmaku = await Danmaku.fetch(title: req.showTitle,
-                                                  episode: req.episode)
-                }
-            }
+            let generation = loadGeneration
+            let target = req
+            await loadDanmakuIfNeeded()
             if store.skipEnabled {
-                skipIntervals = await AniSkip.fetch(
-                    bgmId: req.bgmId,
-                    japaneseTitle: req.japaneseTitle,
-                    showTitle: req.showTitle,
-                    episode: req.episode)
+                let intervals = await AniSkip.fetch(
+                    bgmId: target.bgmId,
+                    japaneseTitle: target.japaneseTitle,
+                    showTitle: target.showTitle,
+                    episode: target.episode)
+                // A switch during the fetch must not let the
+                // previous episode's intervals land here.
+                guard generation == loadGeneration,
+                      req.id == target.id else { return }
+                skipIntervals = intervals
             }
         }
     }
@@ -1203,8 +1273,8 @@ struct PlayerView: View {
                                     initialKeyword: req.showTitle,
                                     initialEpisode: req.episode,
                                     animeId: req.bgmId,
-                                    aliasTitles: req.aliasTitles) { items in
-                    danmaku = items
+                                    aliasTitles: req.aliasTitles) { [sheetID = req.id] items in
+                    if req.id == sheetID { danmaku = items }
                 }
                 .environmentObject(store)
             case .downloads:
@@ -1218,7 +1288,8 @@ struct PlayerView: View {
                     aliasTitles: req.aliasTitles,
                     primaryCount: subtitleCues.count,
                     secondaryCount: secondaryCues.count,
-                    aiStatus: aiStatus) { track, cues, name in
+                    aiStatus: aiStatus) { [sheetID = req.id] track, cues, name in
+                    guard req.id == sheetID else { return }
                     switch track {
                     case .primary:
                         subtitleCues = cues
@@ -1254,13 +1325,20 @@ struct PlayerView: View {
         guard !reloading else { return }
         reloading = true
         defer { reloading = false }
-        let position = playerRef.map {
+        let ownPlayer = playerRefID == req.id ? playerRef : nil
+        let position = ownPlayer.map {
             CMTimeGetSeconds($0.currentTime())
         } ?? req.resumeTime
-        let wasPlaying = (playerRef?.rate ?? 0) > 0
-            || playerRef?.timeControlStatus == .waitingToPlayAtSpecifiedRate
+        let wasPlaying = (ownPlayer?.rate ?? 0) > 0
+            || ownPlayer?.timeControlStatus == .waitingToPlayAtSpecifiedRate
         switchGeneration += 1
         let generation = switchGeneration
+        // One overall deadline for the whole reload (search +
+        // resolve + probe + swap). Each stage used to have its
+        // own generous timeout, so a slow source could leave
+        // the resolving overlay up for minutes.
+        let deadline = Date().addingTimeInterval(60)
+        func remaining() -> Double { deadline.timeIntervalSinceNow }
         resolvingEpisodeName = req.episodeName
         resolveFailed = false
         func fail() async {
@@ -1292,25 +1370,31 @@ struct PlayerView: View {
             }
             for alias in req.aliasTitles.prefix(3) { addKeyword(alias) }
             search: for keyword in keywords.prefix(8) {
+                if remaining() <= 15 { break }
                 let results = await RuleEngine.search(
                     rule: rule, keyword: keyword)
                 guard generation == switchGeneration else { return }
-                // Best match: same source title, same road,
-                // and it must contain this episode.
+                // The road must be the same road: another road
+                // of the same show is a different line (other
+                // subtitles / cut), and silently swapping to it
+                // changed what the user was watching. The
+                // episode must match by name, not just number.
                 let ranked = results.compactMap {
                     result -> (Int, SourceResult, Episode)? in
-                    guard let ep = result.episodes.first(
-                        where: { $0.name == req.episodeName })
-                        ?? result.episodes.first(
+                    guard req.road.isEmpty
+                            || result.road == req.road else { return nil }
+                    let ep = req.episodeName.isEmpty
+                        ? result.episodes.first(
                             where: { $0.number == req.episode })
-                    else { return nil }
+                        : result.episodes.first(
+                            where: { $0.name == req.episodeName })
+                    guard let ep else { return nil }
                     var score = 0
                     if result.title == req.episodeTitle { score += 4 }
                     if result.road == req.road { score += 2 }
-                    if ep.name == req.episodeName { score += 1 }
                     return (score, result, ep)
                 }.sorted { $0.0 > $1.0 }
-                if let best = ranked.first, best.0 >= 5 {
+                if let best = ranked.first {
                     fresh = (best.2, best.1.referer,
                              best.1.episodes, best.1.road)
                     break search
@@ -1327,7 +1411,7 @@ struct PlayerView: View {
                          req.sourceReferer, req.episodes, req.road)
             }
         }
-        guard let fresh else { await fail(); return }
+        guard let fresh, remaining() > 12 else { await fail(); return }
         // 2) Re-resolve the freshly obtained episode link,
         //    same call as first entry.
         guard let stream = await Resolver.resolve(
@@ -1341,10 +1425,12 @@ struct PlayerView: View {
         //    playback is untouched until this succeeds.
         let assetReferer = fresh.referer.isEmpty
             ? fresh.episode.url : fresh.referer
+        guard remaining() > 12 else { await fail(); return }
         let item = StreamAsset.make(url: url, referer: assetReferer)
         let probe = AVPlayer(playerItem: item)
         probe.isMuted = true
-        let ready = await StreamAsset.waitReady(item, timeout: 20)
+        let ready = await StreamAsset.waitReady(
+            item, timeout: min(20, remaining() - 10))
         guard generation == switchGeneration else {
             probe.replaceCurrentItem(with: nil); return
         }
@@ -1353,10 +1439,19 @@ struct PlayerView: View {
             await fail(); return
         }
         if position.isFinite && position > 5 {
-            _ = await item.seek(
+            let sought = await item.seek(
                 to: CMTime(seconds: position, preferredTimescale: 600),
                 toleranceBefore: CMTime(seconds: 2, preferredTimescale: 600),
                 toleranceAfter: CMTime(seconds: 2, preferredTimescale: 600))
+            if !sought {
+                _ = await item.seek(
+                    to: CMTime(seconds: position,
+                               preferredTimescale: 600),
+                    toleranceBefore: CMTime(seconds: 5,
+                                            preferredTimescale: 600),
+                    toleranceAfter: CMTime(seconds: 5,
+                                           preferredTimescale: 600))
+            }
         }
         probe.replaceCurrentItem(with: nil)
         // 4) Swap into the same player: danmaku, subtitles,
@@ -1374,12 +1469,12 @@ struct PlayerView: View {
             ? position : req.resumeTime
         next.preloadedItem = nil
         resolvingEpisodeName = ""
-        if let player = playerRef {
+        if let player = ownPlayer {
             let oldItem = player.currentItem
             player.replaceCurrentItem(with: item)
             if wasPlaying { player.play() }
             let swappedReady = await StreamAsset.waitReady(
-                item, timeout: 10)
+                item, timeout: max(3, min(10, remaining())))
             guard generation == switchGeneration else { return }
             if !swappedReady, let oldItem {
                 player.replaceCurrentItem(with: oldItem)
@@ -1410,19 +1505,36 @@ struct PlayerView: View {
     /// leaving the player.
     private func switchEpisode(_ episode: Episode) async {
         guard episode.name != req.episodeName else { return }
+        // Same road only: the episode must come from the
+        // current road's list (a stale sheet after a reload
+        // must not jump to another line's episode).
+        guard req.episodes.contains(where: {
+            $0.name == episode.name && $0.url == episode.url
+        }) else { return }
+        // Persist where the old episode was left before moving.
+        flushProgress()
         switchGeneration += 1
         let generation = switchGeneration
         resolvingEpisodeName = episode.name
         resolveFailed = false
         playbackFailed = false
-        guard let stream = await Resolver.resolve(
-                episode.url, referer: req.sourceReferer),
-              let url = URL(string: stream) else {
+        func fail() async {
             guard generation == switchGeneration else { return }
             resolvingEpisodeName = ""
             resolveFailed = true
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             if generation == switchGeneration { resolveFailed = false }
+        }
+        // Overall deadline: a resolve that drags past it is
+        // reported as failed instead of leaving the overlay up
+        // (and a late success must not switch episodes after
+        // the user has given up / moved on).
+        let deadline = Date().addingTimeInterval(45)
+        guard let stream = await Resolver.resolve(
+                episode.url, referer: req.sourceReferer),
+              let url = URL(string: stream),
+              Date() < deadline else {
+            await fail()
             return
         }
         guard generation == switchGeneration else { return }
@@ -1452,6 +1564,13 @@ struct PlayerView: View {
         secondaryCues = []
         secondaryName = ""
         reconvert()
+        // Invalidate the old episode's in-flight danmaku /
+        // AniSkip loads and clear its data before the new
+        // controller renders, so nothing from the old episode
+        // shows (or lands) on the new one.
+        loadGeneration += 1
+        danmaku = []
+        skipIntervals = []
         current = next
     }
 }
@@ -1566,10 +1685,11 @@ enum DebugInfoSnapshot {
         var assetTracks = item.tracks.compactMap(\.assetTrack)
         if assetTracks.isEmpty { assetTracks = item.asset.tracks }
         for track in assetTracks {
-            let codec = track.formatDescriptions.first.map {
-                codecName(CMFormatDescriptionGetMediaSubType(
-                    $0 as! CMFormatDescription))
-            } ?? ""
+            let codec = track.formatDescriptions.first
+                .flatMap { $0 as? CMFormatDescription }
+                .map {
+                    codecName(CMFormatDescriptionGetMediaSubType($0))
+                } ?? ""
             if track.mediaType == .video {
                 let natural = track.naturalSize
                     .applying(track.preferredTransform)
@@ -1582,9 +1702,10 @@ enum DebugInfoSnapshot {
             } else if track.mediaType == .audio,
                       audioCodec.isEmpty {
                 audioCodec = codec
-                if let fd = track.formatDescriptions.first,
+                if let fd = track.formatDescriptions.first
+                       as? CMFormatDescription,
                    let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(
-                       fd as! CMFormatDescription)?.pointee,
+                       fd)?.pointee,
                    asbd.mSampleRate > 0 {
                     let khz = asbd.mSampleRate / 1000
                     audioCodec += String(
@@ -1699,6 +1820,7 @@ struct PlayerControllerView: UIViewControllerRepresentable {
     let aiEnabled: Bool
     let onAIStatus: (String) -> Void
     let playbackRate: Double
+    let language: AppLanguage
     let currentDownloadActive: Bool
     let debugInfoOn: Bool
     let videoGravity: String
@@ -1829,21 +1951,49 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         /// Value the built transport menu currently shows.
         var builtDownloadActive: Bool?
         var onProgress: (Double, Double) -> Void = { _, _ in }
+        /// Last values actually pushed to the player. SwiftUI
+        /// updates this controller on every store publish
+        /// (progress saves, download progress…); re-setting
+        /// `player.rate` each time stomped on rate changes the
+        /// system/user made in between and could hiccup
+        /// playback, so only real changes are applied.
+        private var appliedRate: Double?
+        private var appliedGravity: String?
+        private var appliedSubtitleFontSize: Double?
+        private var appliedSecondaryFontSize: Double?
+        var language: AppLanguage?
+        /// Resume seek still pending/failed: progress must not
+        /// be saved from near the start over the saved resume
+        /// position until the seek lands (or the guard lapses).
+        var resumeTarget: Double?
+        var resumeGuardUntil: Date?
 
         func applyPlaybackSettings() {
             guard let player, let vc = viewController else { return }
-            player.defaultRate = Float(playbackRate)
-            if player.rate > 0 { player.rate = Float(playbackRate) }
-            switch videoGravity {
-            case "fill": vc.videoGravity = .resizeAspectFill
-            case "stretch": vc.videoGravity = .resize
-            default: vc.videoGravity = .resizeAspect
+            if appliedRate != playbackRate {
+                appliedRate = playbackRate
+                player.defaultRate = Float(playbackRate)
+                if player.rate > 0 { player.rate = Float(playbackRate) }
             }
-            subtitleLabel?.font = .boldSystemFont(
-                ofSize: CGFloat(subtitleFontSize))
+            if appliedGravity != videoGravity {
+                appliedGravity = videoGravity
+                switch videoGravity {
+                case "fill": vc.videoGravity = .resizeAspectFill
+                case "stretch": vc.videoGravity = .resize
+                default: vc.videoGravity = .resizeAspect
+                }
+            }
+            if appliedSubtitleFontSize != subtitleFontSize {
+                appliedSubtitleFontSize = subtitleFontSize
+                subtitleLabel?.font = .boldSystemFont(
+                    ofSize: CGFloat(subtitleFontSize))
+            }
             if !subtitleEnabled { subtitleLabel?.text = nil }
-            secondaryLabel?.font = .boldSystemFont(
-                ofSize: CGFloat(secondaryFontSize))
+            if appliedSecondaryFontSize != secondaryFontSize {
+                appliedSecondaryFontSize = secondaryFontSize
+                secondaryLabel?.font = .boldSystemFont(
+                    ofSize: CGFloat(secondaryFontSize))
+            }
             if !secondaryEnabled { secondaryLabel?.text = nil }
             aiLabel?.isHidden = !aiEnabled
             // AI experiment: attach/detach audio extraction with
@@ -1877,17 +2027,22 @@ struct PlayerControllerView: UIViewControllerRepresentable {
                     if cues[mid].start <= effective { lo = mid + 1 }
                     else { hi = mid }
                 }
-                var cue: SubtitleCue?
-                if lo > 0 {
-                    // Walk back a few for overlapping cues.
-                    for i in stride(from: lo - 1,
-                                    through: max(0, lo - 4), by: -1)
-                    where effective <= cues[i].end {
-                        cue = cues[i]
-                        break
+                // Overlapping cues (dialogue + sign/song line)
+                // all show, in start order, de-duplicated;
+                // picking only the latest dropped the others.
+                var texts: [String] = []
+                var i = lo - 1
+                while i >= 0, lo - i <= 32 {
+                    let cue = cues[i]
+                    if effective >= cue.start, effective <= cue.end,
+                       !cue.text.isEmpty, !texts.contains(cue.text) {
+                        texts.insert(cue.text, at: 0)
                     }
+                    i -= 1
                 }
-                if label.text != cue?.text { label.text = cue?.text }
+                let text = texts.isEmpty ? nil
+                    : texts.suffix(4).joined(separator: "\n")
+                if label.text != text { label.text = text }
             } else if label.text != nil {
                 label.text = nil
             }
@@ -1908,6 +2063,7 @@ struct PlayerControllerView: UIViewControllerRepresentable {
                 _ in handler()
             }
             action.discoverabilityTitle = title
+            lastImageNames[ObjectIdentifier(action)] = systemImage
             return action
         }
 
@@ -1940,8 +2096,16 @@ struct PlayerControllerView: UIViewControllerRepresentable {
             action.title = title
             action.discoverabilityTitle = title
         }
+        /// Image name currently on each action, so refreshes
+        /// only touch the image when it actually changes
+        /// (re-setting it on every store publish rebuilt the
+        /// transport item's appearance for nothing).
+        private var lastImageNames: [ObjectIdentifier: String] = [:]
         private func setImage(_ action: UIAction?, _ name: String) {
-            guard let action else { return }
+            guard let action,
+                  lastImageNames[ObjectIdentifier(action)] != name
+            else { return }
+            lastImageNames[ObjectIdentifier(action)] = name
             action.image = UIImage(systemName: name)
         }
         private func setState(_ action: UIAction?, _ on: Bool) {
@@ -1968,6 +2132,17 @@ struct PlayerControllerView: UIViewControllerRepresentable {
             }
             setAttributes(episodesAction,
                           episodes.isEmpty ? [.hidden] : [])
+            setTitle(episodesAction, L.t("episodeList"))
+            setTitle(subtitleAction, L.t("externalSubtitle"))
+            setTitle(reloadAction, L.t("reloadStream"))
+            setTitle(danmakuSettingsAction, L.t("danmakuSettings"))
+            setTitle(downloadTasksAction, L.t("downloadTasks"))
+            for (value, action) in aspectActions {
+                setTitle(action, L.t(value == "fill"
+                    ? "aspectFill"
+                    : value == "stretch"
+                        ? "aspectStretch" : "aspectOriginal"))
+            }
             setTitle(danmakuAction,
                      "\(L.t("danmaku")) \(L.t(danmakuEnabled ? "on" : "off"))")
             setImage(danmakuAction, danmakuEnabled
@@ -1990,13 +2165,14 @@ struct PlayerControllerView: UIViewControllerRepresentable {
             builtDownloadActive = currentDownloadActive
         }
 
-        func rebuildTransportItems() {
+        func rebuildTransportItems(force: Bool = false) {
             guard let vc = viewController else { return }
-            if transportBuilt {
+            if transportBuilt, !force {
                 refreshTransportState()
                 return
             }
             transportBuilt = true
+            lastImageNames = [:]
             // Skip opening/ending: present from the start,
             // hidden until inside the AniSkip interval.
             let skip = transportAction(
@@ -2180,11 +2356,25 @@ struct PlayerControllerView: UIViewControllerRepresentable {
             let seconds = CMTimeGetSeconds(time)
             guard seconds.isFinite else { return }
             // Progress saving every 5 seconds (10 x 0.5s ticks).
+            // Resume guard evaluated every tick, so it clears
+            // as soon as the seek lands.
+            var resumeBlocked = false
+            if let target = resumeTarget {
+                if seconds >= target - 10
+                    || (resumeGuardUntil.map { Date() > $0 } ?? true) {
+                    resumeTarget = nil
+                    resumeGuardUntil = nil
+                } else {
+                    resumeBlocked = true
+                }
+            }
             tickCount += 1
             if tickCount % 10 == 0 {
-                let duration = CMTimeGetSeconds(
-                    player.currentItem?.duration ?? .zero)
-                onProgress(seconds, duration.isFinite ? duration : 0)
+                if !resumeBlocked {
+                    let duration = CMTimeGetSeconds(
+                        player.currentItem?.duration ?? .zero)
+                    onProgress(seconds, duration.isFinite ? duration : 0)
+                }
             }
             // Skip button appears/disappears with the interval.
             let active = skipIntervals.map(adjusted).first {
@@ -2222,6 +2412,7 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         coordinator.aiEnabled = aiEnabled
         coordinator.onAIStatus = onAIStatus
         coordinator.playbackRate = playbackRate
+        coordinator.language = language
         coordinator.videoGravity = videoGravity
         coordinator.sheetContent = sheetContent
         coordinator.episodes = request.episodes
@@ -2312,13 +2503,45 @@ struct PlayerControllerView: UIViewControllerRepresentable {
 
         // Resume only once ready: seeking an unloaded item
         // with zero tolerance could fail the item outright.
+        // The seek result is verified and retried with growing
+        // tolerance; until it lands, the coordinator blocks
+        // progress saving so playback from the start cannot
+        // overwrite the saved resume position.
         if request.resumeTime > 5 {
-            let target = CMTime(seconds: request.resumeTime,
-                                preferredTimescale: 600)
-            Task { @MainActor in
-                if await StreamAsset.waitReady(item, timeout: 25) {
-                    await item.seek(to: target, toleranceBefore: .zero,
-                                    toleranceAfter: .zero)
+            coordinator.resumeTarget = request.resumeTime
+            coordinator.resumeGuardUntil =
+                Date().addingTimeInterval(45)
+            let resume = request.resumeTime
+            Task { @MainActor [weak coordinator] in
+                guard await StreamAsset.waitReady(item, timeout: 25)
+                else {
+                    coordinator?.resumeTarget = nil
+                    coordinator?.resumeGuardUntil = nil
+                    return
+                }
+                // A shorter cut than the saved position was
+                // taken from: land before the end instead of
+                // seeking past it and failing every retry.
+                var effective = resume
+                let duration = CMTimeGetSeconds(item.duration)
+                if duration.isFinite, duration > 30 {
+                    effective = min(resume, duration - 15)
+                }
+                coordinator?.resumeTarget = effective
+                let target = CMTime(seconds: effective,
+                                    preferredTimescale: 600)
+                for tolerance in [0.0, 1.0, 3.0] {
+                    if Task.isCancelled { break }
+                    let ok = await item.seek(
+                        to: target,
+                        toleranceBefore: CMTime(
+                            seconds: tolerance, preferredTimescale: 600),
+                        toleranceAfter: CMTime(
+                            seconds: tolerance, preferredTimescale: 600))
+                    let now = CMTimeGetSeconds(item.currentTime())
+                    if ok, now.isFinite, abs(now - effective) <= 10 {
+                        break
+                    }
                 }
             }
         }
@@ -2371,6 +2594,10 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         coordinator.danmakuEnabled = settings.enabled
         coordinator.playbackRate = playbackRate
         coordinator.videoGravity = videoGravity
+        if coordinator.language != language {
+            coordinator.language = language
+            coordinator.rebuildTransportItems(force: true)
+        }
         coordinator.refreshTransportState()
         coordinator.observeCurrentItem()
         coordinator.applyPlaybackSettings()
@@ -2382,6 +2609,18 @@ struct PlayerControllerView: UIViewControllerRepresentable {
 
     static func dismantleUIViewController(_ vc: AVPlayerViewController,
                                           coordinator: Coordinator) {
+        // Last position out before teardown (episode switch or
+        // exit); onProgress is bound to this episode.
+        if let player = coordinator.player {
+            let seconds = CMTimeGetSeconds(player.currentTime())
+            if seconds.isFinite, seconds > 0,
+               coordinator.resumeTarget == nil {
+                let duration = CMTimeGetSeconds(
+                    player.currentItem?.duration ?? .zero)
+                coordinator.onProgress(
+                    seconds, duration.isFinite ? duration : 0)
+            }
+        }
         if let observer = coordinator.timeObserver {
             coordinator.player?.removeTimeObserver(observer)
         }
@@ -2420,15 +2659,31 @@ final class SuzuhanaPlayerViewController: AVPlayerViewController {
         noteInteraction()
     }
 
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        // No timer may outlive the player: the paused re-check
+        // loop otherwise kept rescheduling after exit.
+        hideTimer?.invalidate()
+        hideTimer = nil
+    }
+
     private func noteInteraction() {
         controlsVisible = true
+        scheduleHide()
+    }
+
+    private func scheduleHide() {
         hideTimer?.invalidate()
         hideTimer = Timer.scheduledTimer(withTimeInterval: 6, repeats: false) {
             [weak self] _ in
             guard let self else { return }
-            if self.player?.rate == 0 {
-                // Paused: system keeps controls up; check again later.
-                self.noteInteraction()
+            if self.presentedViewController != nil
+                || self.player?.timeControlStatus == .paused {
+                // A sheet is up (controls must still be visible
+                // when it closes, or the next Menu press would
+                // exit instead of hiding) or playback is paused
+                // (the system keeps controls up): check again.
+                self.scheduleHide()
             } else {
                 self.controlsVisible = false
             }
@@ -2447,6 +2702,7 @@ final class SuzuhanaPlayerViewController: AVPlayerViewController {
                 // First Menu press: only collapse the floating UI.
                 controlsVisible = false
                 hideTimer?.invalidate()
+                hideTimer = nil
                 super.pressesBegan(presses, with: event)
             } else {
                 // Controls already hidden: exit playback.

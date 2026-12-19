@@ -417,6 +417,14 @@ enum LookupCache {
                         as? [String: Double]) ?? [:]
         values[entry] = value
         expiries[entry] = Date().timeIntervalSince1970 + ttl
+        let now = Date().timeIntervalSince1970
+        for k in expiries.filter({ $0.value <= now }).keys {
+            values[k] = nil; expiries[k] = nil
+        }
+        while values.count > 500,
+              let oldest = expiries.min(by: { $0.value < $1.value })?.key {
+            values[oldest] = nil; expiries[oldest] = nil
+        }
         UserDefaults.standard.set(values, forKey: key)
         UserDefaults.standard.set(expiries, forKey: key + "Expiry")
     }
@@ -904,14 +912,15 @@ enum SubtitleParser {
     }
 
     private static func stripTags(_ s: String) -> String {
-        var out = s
-        while let open = out.firstIndex(of: "<"),
-              let close = out[open...].firstIndex(of: ">") {
-            out.removeSubrange(open...close)
-        }
-        while let open = out.firstIndex(of: "{"),
-              let close = out[open...].firstIndex(of: "}") {
-            out.removeSubrange(open...close)
+        var out = ""
+        out.reserveCapacity(s.count)
+        var skip: Character? = nil
+        for ch in s.prefix(10000) {
+            if let close = skip {
+                if ch == close { skip = nil }
+            } else if ch == "<" { skip = ">" }
+            else if ch == "{" { skip = "}" }
+            else { out.append(ch) }
         }
         return out.replacingOccurrences(of: "\\N", with: "\n")
             .replacingOccurrences(of: "\\n", with: "\n")
@@ -943,16 +952,27 @@ enum SubtitleParser {
 
     private static func parseASS(_ raw: String) -> [SubtitleCue] {
         var cues: [SubtitleCue] = []
+        var startIdx = 1, endIdx = 2, textIdx = 9
         for line in raw.replacingOccurrences(of: "\r\n", with: "\n")
             .split(separator: "\n").map(String.init) {
+            if line.hasPrefix("Format:") {
+                let cols = line.dropFirst("Format:".count)
+                    .split(separator: ",").map {
+                        $0.trimmingCharacters(in: .whitespaces).lowercased()
+                    }
+                if let i = cols.firstIndex(of: "start") { startIdx = i }
+                if let i = cols.firstIndex(of: "end") { endIdx = i }
+                if let i = cols.firstIndex(of: "text") { textIdx = i }
+                continue
+            }
             guard line.hasPrefix("Dialogue:") else { continue }
             let fields = line.dropFirst("Dialogue:".count)
-                .split(separator: ",", maxSplits: 9,
+                .split(separator: ",", maxSplits: max(textIdx, 9),
                        omittingEmptySubsequences: false).map(String.init)
-            guard fields.count >= 10,
-                  let start = time(fields[1]),
-                  let end = time(fields[2]) else { continue }
-            let text = stripTags(fields[9])
+            guard fields.count > max(startIdx, endIdx, textIdx),
+                  let start = time(fields[startIdx]),
+                  let end = time(fields[endIdx]) else { continue }
+            let text = stripTags(fields[textIdx])
             if !text.isEmpty, start.isFinite, end.isFinite,
                start >= 0, end >= start, end < 24 * 3600 {
                 cues.append(SubtitleCue(start: start, end: end, text: text))
@@ -1417,8 +1437,8 @@ struct SubtitleTrackControls: View {
             canDecrease: offset > -30,
             canIncrease: offset < 30,
             resetLabel: L.t("subtitleOffsetReset"),
-            onDecrease: { offset = max(-30, offset - 0.5) },
-            onIncrease: { offset = min(30, offset + 0.5) },
+            onDecrease: { offset = max(-30, offset - 0.1) },
+            onIncrease: { offset = min(30, offset + 0.1) },
             onReset: { offset = 0 })
     }
 }
