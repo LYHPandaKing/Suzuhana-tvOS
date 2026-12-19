@@ -458,7 +458,7 @@ enum AnimeLogo {
     }
     static func fetch(bgmId: Int, japaneseTitle: String,
                       showTitle: String) async -> URL? {
-        await AniSkip.fetch(bgmId: bgmId, japaneseTitle: japaneseTitle,
+        await AniSkip.fetchLogo(bgmId: bgmId, japaneseTitle: japaneseTitle,
                             showTitle: showTitle)
     }
     private static func read(_ account: String) -> String? {
@@ -613,6 +613,14 @@ enum AniSkip {
     }
 
     static func fetch(bgmId: Int, japaneseTitle: String,
+                      showTitle: String, episode: Int) async -> [SkipInterval] {
+        guard let mal = await malId(bgmId: bgmId,
+                                    japaneseTitle: japaneseTitle,
+                                    showTitle: showTitle) else { return [] }
+        return await skipTimes(malId: mal, episode: episode)
+    }
+
+    static func fetchLogo(bgmId: Int, japaneseTitle: String,
                       showTitle: String) async -> URL? {
         let cacheKey = "logoCacheV2"
         let entryKey = "\(bgmId)-\(L.lang.rawValue)-\(AnimeLogo.tmdbKey == nil ? 0 : 1)\(AnimeLogo.fanartKey == nil ? 0 : 1)"
@@ -655,9 +663,9 @@ enum AniSkip {
             let mappings = map["mappings"] as? [String: Any] ?? [:]
             // Language-specific logo via optional TMDB key. The
             // key goes only to api.themoviedb.org (fixed host).
+            let tmdbId: String = (mappings["themoviedb_id"] as? String)
+                ?? (mappings["themoviedb_id"] as? Int).map(String.init) ?? ""
             if found == nil, let key = AnimeLogo.tmdbKey,
-               let tmdbId: String = (mappings["themoviedb_id"] as? String)
-                ?? (mappings["themoviedb_id"] as? Int).map(String.init) ?? "",
                !tmdbId.isEmpty, tmdbId.allSatisfy({ $0.isNumber }) {
                 let (imgsObj, imgsReachable) = await FeatureNet.json(
                     "https://api.themoviedb.org/3/tv/\(tmdbId)/images?api_key=\(FeatureNet.enc(key))&include_image_language=zh,en,ja,null")
