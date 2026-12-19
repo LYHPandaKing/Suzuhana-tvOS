@@ -861,6 +861,9 @@ struct PlayerView: View {
     @State private var reloading = false
     @State private var confirmCancelDownload = false
     @State private var logoURL: URL?
+    @State private var showDebugInfo = false
+    @State private var debugRows: [(String, String)] = []
+    @State private var debugError = ""
 
     private var req: PlayRequest { current ?? request }
 
@@ -907,7 +910,7 @@ struct PlayerView: View {
     }
 
     enum PlayerSheet: Int, Identifiable {
-        case info, danmaku, downloads, subtitle, episodes
+        case danmaku, downloads, subtitle, episodes
         var id: Int { rawValue }
     }
 
@@ -930,11 +933,13 @@ struct PlayerView: View {
                 onAIStatus: { aiStatus = $0 },
                 playbackRate: store.playbackRate,
                 currentDownloadActive: activeCurrentDownload != nil,
+                debugInfoOn: showDebugInfo,
                 videoGravity: store.videoGravity,
                 sheetContent: { which in AnyView(sheetView(which)) },
                 onRateChange: { store.playbackRate = $0 },
                 onDanmakuToggle: { store.danmakuSettings.enabled = $0 },
                 onReload: { Task { await reloadStream() } },
+                onToggleDebugInfo: { showDebugInfo.toggle() },
                 onPlaybackFailed: { playbackFailed = true },
                 onGravityChange: { store.videoGravity = $0 },
                 onDownloadCurrent: {
@@ -1040,6 +1045,55 @@ struct PlayerView: View {
             // Fade together with the built-in floating UI.
             .opacity(controlsVisible ? 1 : 0)
             .animation(.easeInOut(duration: 0.35), value: controlsVisible)
+
+            if showDebugInfo {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(L.t("debugInfo"))
+                            .font(.title2.bold()).foregroundColor(.white)
+                        Spacer()
+                        Circle().fill(Color.green)
+                            .frame(width: 14, height: 14)
+                        Text(L.t("debugEverySecond"))
+                            .font(.headline)
+                            .foregroundColor(.white.opacity(0.85))
+                    }
+                    ForEach(Array(debugRows.enumerated()),
+                            id: \.offset) { _, row in
+                        HStack(alignment: .firstTextBaseline,
+                               spacing: 24) {
+                            Text(row.0)
+                                .foregroundColor(.white.opacity(0.75))
+                            Spacer(minLength: 24)
+                            Text(row.1)
+                                .foregroundColor(.white)
+                                .multilineTextAlignment(.trailing)
+                        }
+                        .font(.headline)
+                    }
+                    if !debugError.isEmpty {
+                        Text(debugError)
+                            .font(.subheadline)
+                            .foregroundColor(.red)
+                            .lineLimit(2)
+                    }
+                    Divider().background(Color.white.opacity(0.4))
+                    Text(L.t("debugToggleHint"))
+                        .font(.subheadline)
+                        .foregroundColor(.white.opacity(0.75))
+                }
+                .padding(.horizontal, 28).padding(.vertical, 20)
+                .frame(width: 680, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 20)
+                        .fill(Color.black.opacity(0.45))
+                        .shadow(color: .black.opacity(0.5),
+                                radius: 12, x: 0, y: 4))
+                .padding(.trailing, 48).padding(.top, 36)
+                .frame(maxWidth: .infinity, maxHeight: .infinity,
+                       alignment: .topTrailing)
+                .allowsHitTesting(false)
+            }
             if !resolvingEpisodeName.isEmpty || resolveFailed || playbackFailed {
                 VStack(spacing: 18) {
                     if playbackFailed && resolvingEpisodeName.isEmpty {
@@ -1075,6 +1129,16 @@ struct PlayerView: View {
             }
         }
         .onChange(of: store.subtitleConversion) { _ in reconvert() }
+        .task(id: showDebugInfo) {
+            guard showDebugInfo else { return }
+            while !Task.isCancelled {
+                let snap = DebugInfoSnapshot.make(
+                    player: playerRef, streamURL: req.url)
+                debugRows = snap.rows
+                debugError = snap.error
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+        }
         .confirmationDialog(
             L.t("cancelDownloadCurrentConfirm"),
             isPresented: $confirmCancelDownload,
@@ -1121,20 +1185,6 @@ struct PlayerView: View {
     private func sheetView(_ which: PlayerSheet) -> some View {
         switch which {
 
-            case .info:
-                MediaInfoView(
-                    title: req.title,
-                    subtitle: [req.showTitle, req.episodeName,
-                               req.rule, req.road]
-                        .filter { !$0.isEmpty }
-                        .joined(separator: " · "),
-                    player: playerRef,
-                    streamURL: req.url, referer: req.referer,
-                    danmakuCount: danmaku.count,
-                    downloadSummary: uploads.totalCount > 0
-                        ? "\(L.t("downloadingCount"))：\(uploads.activeCount) / \(uploads.totalCount)"
-                            + (uploads.overallPercent.map { " · \($0)%" } ?? "")
-                        : nil)
             case .episodes:
                 PlayerEpisodeListView(request: req) { episode in
                     Task { await switchEpisode(episode) }
@@ -1467,450 +1517,154 @@ struct PlayerEpisodeListView: View {
     }
 }
 
-/// Video information as value cards (mockup-5). Every card is
-/// always present: a measured value when the source provides
-/// one, otherwise 「此來源未提供」 — never a blank page.
-struct MediaInfoView: View {
-    let title: String
-    var subtitle: String = ""
-    let player: AVPlayer?
-    var streamURL: URL? = nil
-    var referer: String = ""
-    var danmakuCount: Int? = nil
-    var downloadSummary: String? = nil
-    @Environment(\.dismiss) var dismiss
-    @State private var resolution: String?
-    @State private var codec: String?
-    @State private var bitrate: String?
-    @State private var durationText: String?
-    @State private var fileSize: String?
-    @State private var loading = true
-    @State private var audioOptions: [AVMediaSelectionOption] = []
-    @State private var subtitleOptions: [AVMediaSelectionOption] = []
-    @State private var debugRows: [(String, String)] = []
-    @State private var trackRows: [String] = []
-    @State private var errorRows: [String] = []
-
-    private var cards: [(label: String, value: String?)] {
-        var list: [(String, String?)] = [
-            (L.t("resolution"), resolution),
-            (L.t("codec"), codec),
-            (L.t("bitrate"), bitrate),
-            (L.t("duration"), durationText),
-            (L.t("fileSize"), fileSize),
-        ]
-        if let danmakuCount {
-            list.append((L.t("danmakuCount"),
-                         "\(danmakuCount) \(L.t("countUnit"))"))
+/// Debug overlay snapshot (YouTube "Stats for nerds"
+/// style): measured AVPlayerItem values only, refreshed
+/// once a second while the card is shown. Replaces the
+/// old full-screen media-info page.
+enum DebugInfoSnapshot {
+    static func make(player: AVPlayer?, streamURL: URL?)
+        -> (rows: [(String, String)], error: String) {
+        let dash = "—"
+        guard let player, let item = player.currentItem else {
+            return ([(L.t("debugStatus"), dash)], "")
         }
-        if let downloadSummary {
-            list.append((L.t("downloadTasks"), downloadSummary))
+        func mmss(_ v: Double) -> String {
+            v.isFinite && v >= 0 ? EpisodeListView.mmss(v) : dash
         }
-        return list
-    }
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 28) {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(L.t("mediaInfo")).font(.largeTitle.bold())
-                    Text(subtitle.isEmpty ? title : subtitle)
-                        .font(.headline)
-                        .foregroundColor(.secondary)
-                    if loading {
-                        HStack(spacing: 16) {
-                            ProgressView()
-                            Text(L.t("loading"))
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                }
-                LazyVGrid(
-                    columns: [GridItem(.flexible(), spacing: 28),
-                              GridItem(.flexible(), spacing: 28)],
-                    spacing: 28) {
-                    ForEach(Array(cards.enumerated()), id: \.offset) { _, card in
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(card.label)
-                                .font(.subheadline)
-                                .foregroundColor(.secondary)
-                            Text(card.value ?? SuzuhanaUIText.notProvided)
-                                .font(.title3.bold())
-                                .foregroundColor(card.value == nil
-                                    ? .secondary : .primary)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(28)
-                        .background(
-                            RoundedRectangle(cornerRadius: 20)
-                                .fill(Color.white.opacity(0.08)))
-                    }
-                }
-                if !audioOptions.isEmpty {
-                    VStack(alignment: .leading, spacing: 14) {
-                        Text(L.t("audioTrack")).font(.title3.bold())
-                        ForEach(Array(audioOptions.enumerated()),
-                                id: \.offset) { _, opt in
-                            Button(opt.displayName) {
-                                select(opt, audible: true)
-                            }
-                            .buttonStyle(.card)
-                        }
-                    }
-                }
-                if !subtitleOptions.isEmpty {
-                    VStack(alignment: .leading, spacing: 14) {
-                        Text(L.t("subtitleTrack")).font(.title3.bold())
-                        Button(L.t("subtitleOff")) {
-                            select(nil, audible: false)
-                        }
-                        .buttonStyle(.card)
-                        ForEach(Array(subtitleOptions.enumerated()),
-                                id: \.offset) { _, opt in
-                            Button(opt.displayName) {
-                                select(opt, audible: false)
-                            }
-                            .buttonStyle(.card)
-                        }
-                    }
-                }
-                if !debugRows.isEmpty {
-                    VStack(alignment: .leading, spacing: 14) {
-                        Text("除錯資訊（AVPlayerItem 元資料）")
-                            .font(.title3.bold())
-                        ForEach(Array(debugRows.enumerated()),
-                                id: \.offset) { _, row in
-                            HStack(alignment: .top, spacing: 24) {
-                                Text(row.0)
-                                    .foregroundColor(.secondary)
-                                    .frame(width: 420, alignment: .leading)
-                                Text(row.1)
-                                    .frame(maxWidth: .infinity,
-                                           alignment: .leading)
-                            }
-                            .font(.body)
-                        }
-                        Text("Safari 網頁檢視器需連接 Mac 開發工具排查，app 內無法開啟；此頁即時顯示 AVPlayerViewController／AVPlayerItem 元資料、存取與錯誤紀錄。")
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
-                    }
-                }
-                if !trackRows.isEmpty {
-                    VStack(alignment: .leading, spacing: 14) {
-                        Text("軌道詳情").font(.title3.bold())
-                        ForEach(Array(trackRows.enumerated()),
-                                id: \.offset) { _, row in
-                            Text(row).font(.body)
-                        }
-                    }
-                }
-                if !errorRows.isEmpty {
-                    VStack(alignment: .leading, spacing: 14) {
-                        Text("錯誤紀錄").font(.title3.bold())
-                        ForEach(Array(errorRows.enumerated()),
-                                id: \.offset) { _, row in
-                            Text(row).font(.body)
-                                .foregroundColor(.red)
-                        }
-                    }
-                }
-                HStack(spacing: 28) {
-                    Button(L.t("close")) { dismiss() }
-                        .buttonStyle(.card)
-                    Button(SuzuhanaUIText.refresh) {
-                        Task { await refresh() }
-                    }
-                    .buttonStyle(.card)
-                    Text(SuzuhanaUIText.menuCloseHint)
-                        .foregroundColor(.secondary)
-                }
-                .focusSection()
-            }
-            .padding(64)
-            .frame(maxWidth: .infinity, alignment: .leading)
+        let status: String
+        switch item.status {
+        case .readyToPlay: status = "readyToPlay"
+        case .failed: status = "failed"
+        default: status = "unknown"
         }
-        .task { await refresh() }
-    }
-
-    /// Real values from the playing item: presentation size /
-    /// video track natural size, track estimated data rates,
-    /// format-description codecs (video / audio), access-log
-    /// observed bitrate, and (for HLS) the master playlist
-    /// variant list. Anything still unknown stays nil and the
-    /// card shows 「此來源未提供」.
-    private func refresh() async {
-        loading = true
-        defer { loading = false }
-        // playerRef was set during makeUIViewController and
-        // SwiftUI dropped that state write, so player was nil
-        // and every card showed 「此來源未提供」 with no debug
-        // section. Fall back to loading the stream asset
-        // directly (with headers) so info always appears.
-        let item: AVPlayerItem
-        if let current = player?.currentItem {
-            item = current
-        } else if let streamURL {
-            item = StreamAsset.make(url: streamURL, referer: referer)
-            _ = await StreamAsset.waitReady(item, timeout: 15)
-        } else {
-            debugRows = [("項目狀態", "無播放項目")]
-            return
+        let playState: String
+        switch player.timeControlStatus {
+        case .playing: playState = L.t("debugPlaying")
+        case .paused: playState = L.t("debugPaused")
+        case .waitingToPlayAtSpecifiedRate:
+            playState = L.t("debugWaiting")
+        @unknown default: playState = dash
         }
-        _ = try? await item.asset.load(.duration)
-        _ = try? await item.asset.loadTracks(withMediaType: .video)
-        _ = try? await item.asset.loadTracks(withMediaType: .audio)
-        if item.presentationSize.width <= 0 {
-            _ = await StreamAsset.waitReady(item, timeout: 10)
-        }
-        var size = item.presentationSize
-        var videoBitrate: Double = 0
-        var audioBitrate: Double = 0
-        var videoCodec = ""
-        var audioCodec = ""
-        var assetTracks = item.tracks.compactMap(\.assetTrack)
-        if assetTracks.isEmpty {
-            assetTracks = item.asset.tracks
-        }
-        for assetTrack in assetTracks {
-            let trackCodec = assetTrack.formatDescriptions.first.map {
-                Self.codecName(CMFormatDescriptionGetMediaSubType(
-                    $0 as! CMFormatDescription))
-            } ?? ""
-            if assetTrack.mediaType == .video {
-                let natural = assetTrack.naturalSize
-                    .applying(assetTrack.preferredTransform)
-                if abs(natural.width) > 0 {
-                    size = CGSize(width: abs(natural.width),
-                                  height: abs(natural.height))
-                }
-                videoBitrate = max(videoBitrate,
-                                   Double(assetTrack.estimatedDataRate))
-                if videoCodec.isEmpty { videoCodec = trackCodec }
-            } else if assetTrack.mediaType == .audio {
-                audioBitrate = max(audioBitrate,
-                                   Double(assetTrack.estimatedDataRate))
-                if audioCodec.isEmpty { audioCodec = trackCodec }
-            }
-        }
-        var totalBitrate = videoBitrate + audioBitrate
-        var transferredMB: Double?
-        if let event = item.accessLog()?.events.last {
-            if event.observedBitrate > 0 {
-                totalBitrate = max(totalBitrate, event.observedBitrate)
-            }
-            if event.numberOfBytesTransferred > 0 {
-                transferredMB = Double(event.numberOfBytesTransferred)
-                    / 1_000_000
-            }
-        }
-        // HLS master playlist variants (resolution / bandwidth /
-        // codecs), when the stream is HLS.
-        if let streamURL,
-           streamURL.absoluteString.lowercased().contains(".m3u8"),
-           let (data, _) = try? await URLSession.shared.data(
-               for: { var r = URLRequest(url: streamURL)
-                      r.setValue(Net.ua, forHTTPHeaderField: "User-Agent")
-                      if !referer.isEmpty {
-                          r.setValue(referer, forHTTPHeaderField: "Referer")
-                      }
-                      return r }()),
-           let playlist = String(data: data, encoding: .utf8) {
-            var best: (w: Int, h: Int, bw: Int, codecs: String)?
-            for line in playlist.components(separatedBy: .newlines)
-            where line.hasPrefix("#EXT-X-STREAM-INF") {
-                let bw = Self.intAttribute("BANDWIDTH", in: line)
-                let res = Self.stringAttribute("RESOLUTION", in: line)
-                let parts = res.split(separator: "x").compactMap { Int($0) }
-                let codecs = Self.stringAttribute("CODECS", in: line)
-                if parts.count == 2, bw >= (best?.bw ?? 0) {
-                    best = (parts[0], parts[1], bw, codecs)
-                }
-            }
-            if let best {
-                if size.width <= 0 {
-                    size = CGSize(width: best.w, height: best.h)
-                }
-                totalBitrate = max(totalBitrate, Double(best.bw))
-                if videoCodec.isEmpty, !best.codecs.isEmpty {
-                    videoCodec = best.codecs
-                }
-            }
-        }
-        resolution = size.width > 0
-            ? "\(Int(size.width)) × \(Int(size.height))" : nil
-        let codecParts = [videoCodec, audioCodec].filter { !$0.isEmpty }
-        codec = codecParts.isEmpty ? nil : codecParts.joined(separator: " / ")
+        let rate = String(format: "%.2g×", player.rate)
+        let now = CMTimeGetSeconds(item.currentTime())
         var duration = CMTimeGetSeconds(item.duration)
         if !duration.isFinite || duration <= 0 {
             duration = CMTimeGetSeconds(item.asset.duration)
         }
-        durationText = duration.isFinite && duration > 0
-            ? EpisodeListView.mmss(duration) : nil
-        bitrate = totalBitrate > 0
-            ? String(format: "%.1f Mbps", totalBitrate / 1_000_000) : nil
-        if let transferredMB {
-            fileSize = String(format: "%.0f MB+", transferredMB)
-        } else if totalBitrate > 0, duration.isFinite, duration > 0 {
-            fileSize = String(
-                format: "≈%.0f MB", totalBitrate * duration / 8 / 1_000_000)
-        } else {
-            fileSize = nil
-        }
-        if let group = item.asset.mediaSelectionGroup(
-            forMediaCharacteristic: .audible), !group.options.isEmpty {
-            audioOptions = group.options
-        }
-        if let group = item.asset.mediaSelectionGroup(
-            forMediaCharacteristic: .legible), !group.options.isEmpty {
-            subtitleOptions = group.options
-        }
-        collectDebug(item: item, assetTracks: assetTracks)
-    }
-
-    /// AVPlayerViewController / AVPlayerItem debug metadata:
-    /// playback state, buffered/seekable ranges, access log
-    /// (bitrates, bytes, segments, stalls), error log, and
-    /// per-track format descriptions. All measured values.
-    private func collectDebug(item: AVPlayerItem,
-                              assetTracks: [AVAssetTrack]) {
-        var rows: [(String, String)] = []
-        func add(_ label: String, _ value: String) {
-            if !value.isEmpty { rows.append((label, value)) }
-        }
-        let statusText: String
-        switch item.status {
-        case .readyToPlay: statusText = "readyToPlay"
-        case .failed: statusText = "failed"
-        default: statusText = "unknown"
-        }
-        add("項目狀態", statusText)
-        if let err = item.error {
-            add("項目錯誤", "\(err.localizedDescription)")
-        }
-        if let player {
-            let tcs: String
-            switch player.timeControlStatus {
-            case .playing: tcs = "playing"
-            case .paused: tcs = "paused"
-            case .waitingToPlayAtSpecifiedRate:
-                tcs = "waiting（\(player.reasonForWaitingToPlay?.rawValue ?? "-")）"
-            @unknown default: tcs = "-"
-            }
-            add("播放狀態", "\(tcs)・rate \(player.rate)")
-            if player.currentItem?.preferredPeakBitRate ?? 0 > 0 {
-                add("峰值碼率上限", String(
-                    format: "%.1f Mbps",
-                    (player.currentItem?.preferredPeakBitRate ?? 0) / 1_000_000))
+        var size = item.presentationSize
+        var fps: Float = 0
+        var videoCodec = ""
+        var audioCodec = ""
+        var assetTracks = item.tracks.compactMap(\.assetTrack)
+        if assetTracks.isEmpty { assetTracks = item.asset.tracks }
+        for track in assetTracks {
+            let codec = track.formatDescriptions.first.map {
+                codecName(CMFormatDescriptionGetMediaSubType(
+                    $0 as! CMFormatDescription))
+            } ?? ""
+            if track.mediaType == .video {
+                let natural = track.naturalSize
+                    .applying(track.preferredTransform)
+                if abs(natural.width) > 0 {
+                    size = CGSize(width: abs(natural.width),
+                                  height: abs(natural.height))
+                }
+                fps = max(fps, track.nominalFrameRate)
+                if videoCodec.isEmpty { videoCodec = codec }
+            } else if track.mediaType == .audio,
+                      audioCodec.isEmpty {
+                audioCodec = codec
+                if let fd = track.formatDescriptions.first,
+                   let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(
+                       fd as! CMFormatDescription)?.pointee,
+                   asbd.mSampleRate > 0 {
+                    let khz = asbd.mSampleRate / 1000
+                    audioCodec += String(
+                        format: " %.0fkHz %dch", khz,
+                        asbd.mChannelsPerFrame)
+                }
             }
         }
-        add("可持續播放", item.isPlaybackLikelyToKeepUp ? "是" : "否")
-        add("緩衝", "empty=\(item.isPlaybackBufferEmpty) full=\(item.isPlaybackBufferFull)")
-        let now = CMTimeGetSeconds(item.currentTime())
-        if now.isFinite {
-            add("目前位置", EpisodeListView.mmss(now))
+        let resolution = size.width > 0
+            ? "\(Int(size.width)) × \(Int(size.height))"
+                + (fps > 0 ? String(format: " · %.2f fps", fps) : "")
+            : dash
+        let codecs = [videoCodec, audioCodec]
+            .filter { !$0.isEmpty }.joined(separator: " / ")
+        let event = item.accessLog()?.events.last
+        func mbps(_ v: Double?) -> String {
+            guard let v, v > 0 else { return dash }
+            return String(format: "%.2f Mbps", v / 1_000_000)
         }
-        func ranges(_ list: [NSValue]) -> String {
-            list.map { v in
-                let r = v.timeRangeValue
-                let a = CMTimeGetSeconds(r.start)
-                let b = a + CMTimeGetSeconds(r.duration)
-                return String(format: "%.0f–%.0fs", a, b)
-            }.joined(separator: "、")
+        // Buffered range covering (or just ahead of) now.
+        var buffered = dash
+        let ranges = item.loadedTimeRanges.map { v -> (Double, Double) in
+            let r = v.timeRangeValue
+            let a = CMTimeGetSeconds(r.start)
+            return (a, a + CMTimeGetSeconds(r.duration))
+        }.filter { $0.1.isFinite }
+        if let r = ranges.first(where: { now >= $0.0 - 1 && now <= $0.1 })
+            ?? ranges.first(where: { $0.0 > now }) {
+            let ahead = max(0, r.1 - now)
+            buffered = "\(L.t("debugBufferedTo")) \(mmss(r.1))"
+                + "（\(L.t("debugAhead")) \(Int(ahead.rounded()))"
+                + "\(L.t("debugSeconds"))）"
         }
-        add("已緩衝範圍", ranges(item.loadedTimeRanges))
-        add("可搜尋範圍", ranges(item.seekableTimeRanges))
-        if let host = streamURL?.host {
-            add("串流主機", host)
-        }
-        if let event = item.accessLog()?.events.last {
-            if event.observedBitrate > 0 {
-                add("實測碼率", String(format: "%.2f Mbps",
-                                       event.observedBitrate / 1_000_000))
-            }
-            if event.indicatedBitrate > 0 {
-                add("指示碼率", String(format: "%.2f Mbps",
-                                       event.indicatedBitrate / 1_000_000))
-            }
-            if event.switchBitrate > 0 {
-                add("切換碼率", String(format: "%.2f Mbps",
-                                       event.switchBitrate / 1_000_000))
+        var downloaded = dash
+        if let event {
+            var parts: [String] = []
+            if event.numberOfSegmentsDownloaded > 0 {
+                parts.append("\(event.numberOfSegmentsDownloaded) "
+                             + L.t("debugSegments"))
             }
             if event.numberOfBytesTransferred > 0 {
-                add("已傳輸", String(
+                parts.append(String(
                     format: "%.1f MB",
                     Double(event.numberOfBytesTransferred) / 1_000_000))
             }
-            if event.numberOfSegmentsDownloaded > 0 {
-                add("已下載片段", "\(event.numberOfSegmentsDownloaded)")
+            if !parts.isEmpty {
+                downloaded = parts.joined(separator: " · ")
             }
-            add("卡頓次數", "\(event.numberOfStalls)")
+        }
+        var stalls = dash
+        if let event {
+            stalls = "\(event.numberOfStalls) \(L.t("debugTimes"))"
             if event.startupTime > 0 {
-                add("啟動時間", String(format: "%.2fs", event.startupTime))
-            }
-            if event.durationWatched > 0 {
-                add("已觀看", String(format: "%.0fs", event.durationWatched))
+                stalls += String(format: " · %@ %.2f%@",
+                                 L.t("debugStartup"),
+                                 event.startupTime,
+                                 L.t("debugSeconds"))
             }
         }
-        let metaCount = item.asset.commonMetadata.count
-            + item.asset.metadata.count
-        add("資產元資料", "\(metaCount) 項")
-        debugRows = rows
-
-        var tracks: [String] = []
-        for t in assetTracks {
-            var parts = ["\(t.mediaType.rawValue) #\(t.trackID)"]
-            if t.mediaType == .video {
-                let n = t.naturalSize.applying(t.preferredTransform)
-                parts.append("\(Int(abs(n.width)))×\(Int(abs(n.height)))")
-                if t.nominalFrameRate > 0 {
-                    parts.append(String(format: "%.2f fps",
-                                        t.nominalFrameRate))
-                }
-            }
-            if t.estimatedDataRate > 0 {
-                parts.append(String(format: "%.2f Mbps",
-                                    Double(t.estimatedDataRate) / 1_000_000))
-            }
-            for fd in t.formatDescriptions {
-                let desc = fd as! CMFormatDescription
-                var codec = Self.codecName(
-                    CMFormatDescriptionGetMediaSubType(desc))
-                if t.mediaType == .video {
-                    let d = CMVideoFormatDescriptionGetDimensions(desc)
-                    if d.width > 0 { codec += " \(d.width)×\(d.height)" }
-                } else if t.mediaType == .audio,
-                          let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc)?.pointee {
-                    codec += " \(Int(asbd.mSampleRate))Hz \(asbd.mChannelsPerFrame)ch"
-                }
-                if !codec.isEmpty { parts.append(codec) }
-            }
-            if !t.isEnabled { parts.append("（未啟用）") }
-            tracks.append(parts.joined(separator: "・"))
+        let rows: [(String, String)] = [
+            (L.t("debugStatus"),
+             "\(status) · \(playState) · \(rate)"),
+            (L.t("debugPosition"),
+             "\(mmss(now)) / \(mmss(duration))"),
+            (L.t("resolution"), resolution),
+            (L.t("codec"), codecs.isEmpty ? dash : codecs),
+            (L.t("debugObservedBitrate"), mbps(event?.observedBitrate)),
+            (L.t("debugIndicatedBitrate"), mbps(event?.indicatedBitrate)),
+            (L.t("debugBuffer"), buffered),
+            (L.t("debugDownloaded"), downloaded),
+            (L.t("debugStalls"), stalls),
+            (L.t("debugHost"), streamURL?.host ?? dash),
+        ]
+        var error = ""
+        if let err = item.error {
+            error = err.localizedDescription
+        } else if let e = item.errorLog()?.events.last {
+            error = "[\(e.errorDomain) \(e.errorStatusCode)]"
+                + (e.errorComment.map { " \($0)" } ?? "")
         }
-        if !audioOptions.isEmpty {
-            tracks.append("音軌選項 \(audioOptions.count) 條："
-                + audioOptions.map(\.displayName).joined(separator: "、"))
-        }
-        if !subtitleOptions.isEmpty {
-            tracks.append("字幕軌選項 \(subtitleOptions.count) 條："
-                + subtitleOptions.map(\.displayName).joined(separator: "、"))
-        }
-        trackRows = tracks
-
-        errorRows = (item.errorLog()?.events ?? []).suffix(5).map { e in
-            var line = ""
-            if let date = e.date { line += "\(date) " }
-            line += "[\(e.errorDomain) \(e.errorStatusCode)]"
-            if let comment = e.errorComment, !comment.isEmpty {
-                line += " \(comment)"
-            }
-            return line
-        }
+        return (rows, error)
     }
 
     private static func codecName(_ subtype: UInt32) -> String {
-        let bytes = [UInt8((subtype >> 24) & 0xFF), UInt8((subtype >> 16) & 0xFF),
-                     UInt8((subtype >> 8) & 0xFF), UInt8(subtype & 0xFF)]
+        let bytes = [UInt8((subtype >> 24) & 0xFF),
+                     UInt8((subtype >> 16) & 0xFF),
+                     UInt8((subtype >> 8) & 0xFF),
+                     UInt8(subtype & 0xFF)]
         let code = String(bytes: bytes, encoding: .ascii) ?? ""
         switch code {
         case "avc1", "h264": return "H.264"
@@ -1918,23 +1672,6 @@ struct MediaInfoView: View {
         case "mp4a": return "AAC"
         default: return code
         }
-    }
-    private static func intAttribute(_ name: String, in line: String) -> Int {
-        Int(stringAttribute(name, in: line)) ?? 0
-    }
-    private static func stringAttribute(_ name: String, in line: String) -> String {
-        guard let range = line.range(of: name + "=") else { return "" }
-        let rest = line[range.upperBound...]
-        if rest.hasPrefix("\"") {
-            return String(rest.dropFirst().prefix { $0 != "\"" })
-        }
-        return String(rest.prefix { $0 != "," })
-    }
-    private func select(_ option: AVMediaSelectionOption?, audible: Bool) {
-        guard let item = player?.currentItem,
-              let group = item.asset.mediaSelectionGroup(
-                forMediaCharacteristic: audible ? .audible : .legible) else { return }
-        item.select(option, in: group)
     }
 }
 
@@ -1955,11 +1692,13 @@ struct PlayerControllerView: UIViewControllerRepresentable {
     let onAIStatus: (String) -> Void
     let playbackRate: Double
     let currentDownloadActive: Bool
+    let debugInfoOn: Bool
     let videoGravity: String
     let sheetContent: (PlayerView.PlayerSheet) -> AnyView
     let onRateChange: (Double) -> Void
     let onDanmakuToggle: (Bool) -> Void
     let onReload: () -> Void
+    let onToggleDebugInfo: () -> Void
     let onPlaybackFailed: () -> Void
     let onGravityChange: (String) -> Void
     let onDownloadCurrent: () -> Void
@@ -2003,6 +1742,8 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         var danmakuEnabled = true
         var onDanmakuToggle: (Bool) -> Void = { _ in }
         var onReload: () -> Void = {}
+        var onToggleDebugInfo: () -> Void = {}
+        var debugInfoOn = false
         var onPlaybackFailed: () -> Void = {}
         var itemObservers: [NSKeyValueObservation] = []
         var notificationObservers: [NSObjectProtocol] = []
@@ -2162,38 +1903,121 @@ struct PlayerControllerView: UIViewControllerRepresentable {
             return action
         }
 
+        // Transport items are built exactly once and then
+        // mutated in place. Reassigning
+        // transportBarCustomMenuItems after an action
+        // (danmaku toggle, speed, aspect, download flip)
+        // rebuilt the bar and AVKit reset remote focus to
+        // the first item (episodes) every time. UIAction
+        // title/image/state/attributes are mutable, so the
+        // same objects stay in the bar and focus stays on
+        // the item the user just used. The skip action is
+        // always present but hidden outside its interval,
+        // for the same reason.
+        private var transportBuilt = false
+        private var skipAction: UIAction?
+        private var episodesAction: UIAction?
+        private var danmakuAction: UIAction?
+        private var subtitleAction: UIAction?
+        private var reloadAction: UIAction?
+        private var infoAction: UIAction?
+        private var danmakuSettingsAction: UIAction?
+        private var speedActions: [(Double, UIAction)] = []
+        private var aspectActions: [(String, UIAction)] = []
+        private var downloadCurrentAction: UIAction?
+        private var downloadTasksAction: UIAction?
+
+        private func setTitle(_ action: UIAction?, _ title: String) {
+            guard let action, action.title != title else { return }
+            action.title = title
+            action.discoverabilityTitle = title
+        }
+        private func setImage(_ action: UIAction?, _ name: String) {
+            guard let action else { return }
+            action.image = UIImage(systemName: name)
+        }
+        private func setState(_ action: UIAction?, _ on: Bool) {
+            guard let action else { return }
+            let state: UIMenuElement.State = on ? .on : .off
+            if action.state != state { action.state = state }
+        }
+        private func setAttributes(_ action: UIAction?,
+                                   _ attrs: UIMenuElement.Attributes) {
+            guard let action, action.attributes != attrs else { return }
+            action.attributes = attrs
+        }
+
+        /// Reflect current state on the already-built items
+        /// without touching the bar itself.
+        func refreshTransportState() {
+            guard transportBuilt else { return }
+            if let skip = currentSkip {
+                setTitle(skipAction, L.t(skip.isOpening
+                    ? "skipOpening" : "skipEnding"))
+                setAttributes(skipAction, [])
+            } else {
+                setAttributes(skipAction, [.hidden])
+            }
+            setAttributes(episodesAction,
+                          episodes.isEmpty ? [.hidden] : [])
+            setTitle(danmakuAction,
+                     "\(L.t("danmaku")) \(L.t(danmakuEnabled ? "on" : "off"))")
+            setImage(danmakuAction, danmakuEnabled
+                ? "text.bubble.fill" : "text.bubble")
+            setTitle(infoAction,
+                     "\(L.t("mediaInfo")) \(L.t(debugInfoOn ? "on" : "off"))")
+            setState(infoAction, debugInfoOn)
+            for (rate, action) in speedActions {
+                setState(action, rate == playbackRate)
+            }
+            for (value, action) in aspectActions {
+                setState(action, value == videoGravity)
+            }
+            setTitle(downloadCurrentAction, L.t(currentDownloadActive
+                ? "cancelDownloadCurrent" : "downloadCurrent"))
+            setImage(downloadCurrentAction, currentDownloadActive
+                ? "xmark.circle" : "arrow.down.to.line")
+            setAttributes(downloadCurrentAction,
+                          currentDownloadActive ? [.destructive] : [])
+            builtDownloadActive = currentDownloadActive
+        }
+
         func rebuildTransportItems() {
             guard let vc = viewController else { return }
-            var items: [UIMenuElement] = []
-            // Skip opening/ending: only present inside the
-            // AniSkip interval, in the same transport-bar row.
-            if let skip = currentSkip {
-                items.append(transportAction(
-                    title: L.t(skip.isOpening ? "skipOpening" : "skipEnding"),
-                    systemImage: "forward.end.fill") { [weak self] in
-                    guard let self, let player = self.player else { return }
-                    let target = self.adjustedEnd(skip)
-                    player.seek(to: CMTime(seconds: target + 0.5,
-                                           preferredTimescale: 600),
-                                toleranceBefore: .zero, toleranceAfter: .zero)
-                    self.currentSkip = nil
-                    self.rebuildTransportItems()
-                })
+            if transportBuilt {
+                refreshTransportState()
+                return
             }
+            transportBuilt = true
+            // Skip opening/ending: present from the start,
+            // hidden until inside the AniSkip interval.
+            let skip = transportAction(
+                title: L.t("skipOpening"),
+                systemImage: "forward.end.fill") { [weak self] in
+                guard let self, let player = self.player,
+                      let current = self.currentSkip else { return }
+                let target = self.adjustedEnd(current)
+                player.seek(to: CMTime(seconds: target + 0.5,
+                                       preferredTimescale: 600),
+                            toleranceBefore: .zero, toleranceAfter: .zero)
+                self.currentSkip = nil
+                self.refreshTransportState()
+            }
+            skip.attributes = [.hidden]
+            skipAction = skip
             // Top level kept to four distinct icons (the old
             // row had three near-identical speech bubbles and
             // two list icons): episodes, danmaku on/off,
             // subtitles, and a More menu holding the rest
             // (reload included) with full text labels. Same
             // UIKit row.
-            if !episodes.isEmpty {
-                items.append(transportAction(
-                    title: L.t("episodeList"),
-                    systemImage: "list.number") { [weak self] in
-                    self?.presentSheet(.episodes)
-                })
+            let episodesItem = transportAction(
+                title: L.t("episodeList"),
+                systemImage: "list.number") { [weak self] in
+                self?.presentSheet(.episodes)
             }
-            items.append(transportAction(
+            episodesAction = episodesItem
+            let danmakuItem = transportAction(
                 title: "\(L.t("danmaku")) \(L.t(danmakuEnabled ? "on" : "off"))",
                 systemImage: danmakuEnabled
                     ? "text.bubble.fill" : "text.bubble") { [weak self] in
@@ -2205,97 +2029,118 @@ struct PlayerControllerView: UIViewControllerRepresentable {
                     self.overlay?.settings = s
                 }
                 self.overlay?.setNeedsDisplay()
-                self.rebuildTransportItems()
-            })
-            items.append(transportAction(
+                self.refreshTransportState()
+            }
+            danmakuAction = danmakuItem
+            let subtitleItem = transportAction(
                 title: L.t("externalSubtitle"),
                 systemImage: "captions.bubble") { [weak self] in
                 self?.presentSheet(.subtitle)
-            })
+            }
+            subtitleAction = subtitleItem
             let rates: [Double] = [0.75, 1.0, 1.25, 1.5, 2.0]
-            let speedMenu = UIMenu(
-                title: "\(L.t("playbackSpeed")) \(rateLabel(playbackRate))",
-                image: UIImage(systemName: "gauge.with.dots.needle.50percent"),
-                children: rates.map { rate in
-                    UIAction(title: rateLabel(rate),
-                             state: rate == playbackRate ? .on : .off) { [weak self] _ in
-                        guard let self else { return }
-                        self.playbackRate = rate
-                        self.onRateChange(rate)
-                        self.applyPlaybackSettings()
-                        self.rebuildTransportItems()
-                    }
+            speedActions = rates.map { rate in
+                (rate, UIAction(title: rateLabel(rate),
+                                state: rate == playbackRate ? .on : .off) {
+                    [weak self] _ in
+                    guard let self else { return }
+                    self.playbackRate = rate
+                    self.onRateChange(rate)
+                    self.applyPlaybackSettings()
+                    self.refreshTransportState()
                 })
+            }
+            // Submenu titles carry no current value: UIMenu
+            // titles are immutable, so a value baked in at
+            // build time would go stale. The checkmark on
+            // the chosen child shows the current value.
+            let speedMenu = UIMenu(
+                title: L.t("playbackSpeed"),
+                image: UIImage(systemName: "gauge.with.dots.needle.50percent"),
+                children: speedActions.map(\.1))
             let gravities: [(String, String)] = [
                 ("aspect", L.t("aspectOriginal")),
                 ("fill", L.t("aspectFill")),
                 ("stretch", L.t("aspectStretch")),
             ]
-            let aspectMenu = UIMenu(
-                title: "\(L.t("aspectRatio")) \(gravities.first { $0.0 == videoGravity }?.1 ?? "")",
-                image: UIImage(systemName: "aspectratio"),
-                children: gravities.map { value, label in
-                    UIAction(title: label,
-                             state: value == videoGravity ? .on : .off) { [weak self] _ in
-                        guard let self else { return }
-                        self.videoGravity = value
-                        self.onGravityChange(value)
-                        self.applyPlaybackSettings()
-                        self.rebuildTransportItems()
-                    }
+            aspectActions = gravities.map { value, label in
+                (value, UIAction(title: label,
+                                 state: value == videoGravity ? .on : .off) {
+                    [weak self] _ in
+                    guard let self else { return }
+                    self.videoGravity = value
+                    self.onGravityChange(value)
+                    self.applyPlaybackSettings()
+                    self.refreshTransportState()
                 })
+            }
+            let aspectMenu = UIMenu(
+                title: L.t("aspectRatio"),
+                image: UIImage(systemName: "aspectratio"),
+                children: aspectActions.map(\.1))
             // Download this episode + download tasks merged
             // into one Download submenu. While this episode
             // from this source is downloading, the first item
             // turns red and reads "cancel download of this
             // episode" (the handler then asks to confirm).
+            let downloadCurrent = transportAction(
+                title: L.t(currentDownloadActive
+                    ? "cancelDownloadCurrent" : "downloadCurrent"),
+                systemImage: currentDownloadActive
+                    ? "xmark.circle" : "arrow.down.to.line",
+                destructive: currentDownloadActive) { [weak self] in
+                self?.onDownloadCurrent()
+            }
+            downloadCurrentAction = downloadCurrent
+            let downloadTasks = transportAction(
+                title: L.t("downloadTasks"),
+                systemImage: "tray.full") { [weak self] in
+                self?.presentSheet(.downloads)
+            }
+            downloadTasksAction = downloadTasks
             let downloadMenu = UIMenu(
                 title: L.t("download"),
                 image: UIImage(systemName: "arrow.down.to.line"),
-                children: [
-                    transportAction(
-                        title: L.t(currentDownloadActive
-                            ? "cancelDownloadCurrent"
-                            : "downloadCurrent"),
-                        systemImage: currentDownloadActive
-                            ? "xmark.circle" : "arrow.down.to.line",
-                        destructive: currentDownloadActive) {
-                        [weak self] in
-                        self?.onDownloadCurrent()
-                    },
-                    transportAction(
-                        title: L.t("downloadTasks"),
-                        systemImage: "tray.full") { [weak self] in
-                        self?.presentSheet(.downloads)
-                    },
-                ])
+                children: [downloadCurrent, downloadTasks])
+            let reload = transportAction(
+                title: L.t("reloadStream"),
+                systemImage: "arrow.clockwise.circle") { [weak self] in
+                self?.onReload()
+            }
+            reloadAction = reload
+            // Media info is now the top-right debug overlay,
+            // toggled here; no full-screen page, no sheet.
+            let info = transportAction(
+                title: "\(L.t("mediaInfo")) \(L.t(debugInfoOn ? "on" : "off"))",
+                systemImage: "info.circle") { [weak self] in
+                guard let self else { return }
+                self.debugInfoOn.toggle()
+                self.onToggleDebugInfo()
+                self.refreshTransportState()
+            }
+            info.state = debugInfoOn ? .on : .off
+            infoAction = info
+            let danmakuSettings = transportAction(
+                title: L.t("danmakuSettings"),
+                systemImage: "slider.horizontal.3") { [weak self] in
+                self?.presentSheet(.danmaku)
+            }
+            danmakuSettingsAction = danmakuSettings
             let more = UIMenu(
                 title: L.t("more"),
                 image: UIImage(systemName: "ellipsis.circle"),
                 children: [
-                    transportAction(
-                        title: L.t("reloadStream"),
-                        systemImage: "arrow.clockwise.circle") {
-                        [weak self] in
-                        self?.onReload()
-                    },
-                    transportAction(
-                        title: L.t("mediaInfo"),
-                        systemImage: "info.circle") { [weak self] in
-                        self?.presentSheet(.info)
-                    },
-                    transportAction(
-                        title: L.t("danmakuSettings"),
-                        systemImage: "slider.horizontal.3") { [weak self] in
-                        self?.presentSheet(.danmaku)
-                    },
+                    reload,
+                    info,
+                    danmakuSettings,
                     speedMenu,
                     aspectMenu,
                     downloadMenu,
                 ])
-            items.append(more)
-            builtDownloadActive = currentDownloadActive
-            vc.transportBarCustomMenuItems = items
+            vc.transportBarCustomMenuItems = [
+                skip, episodesItem, danmakuItem, subtitleItem, more,
+            ]
+            refreshTransportState()
         }
 
         private func rateLabel(_ rate: Double) -> String {
@@ -2339,7 +2184,7 @@ struct PlayerControllerView: UIViewControllerRepresentable {
             }
             if active != currentSkip {
                 currentSkip = active
-                rebuildTransportItems()
+                refreshTransportState()
             }
             // Dual external subtitle lines (UIKit label overlays,
             // primary Chinese below, secondary Japanese above).
@@ -2375,6 +2220,8 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         coordinator.onRateChange = onRateChange
         coordinator.onDanmakuToggle = onDanmakuToggle
         coordinator.onReload = onReload
+        coordinator.onToggleDebugInfo = onToggleDebugInfo
+        coordinator.debugInfoOn = debugInfoOn
         coordinator.onPlaybackFailed = onPlaybackFailed
         coordinator.danmakuEnabled = settings.enabled
         coordinator.onGravityChange = onGravityChange
@@ -2502,29 +2349,21 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         coordinator.onRateChange = onRateChange
         coordinator.onDanmakuToggle = onDanmakuToggle
         coordinator.onReload = onReload
+        coordinator.onToggleDebugInfo = onToggleDebugInfo
+        coordinator.debugInfoOn = debugInfoOn
         coordinator.onPlaybackFailed = onPlaybackFailed
         coordinator.onGravityChange = onGravityChange
         coordinator.onDownloadCurrent = onDownloadCurrent
         coordinator.currentDownloadActive = currentDownloadActive
         coordinator.onProgress = onProgress
-        if coordinator.danmakuEnabled != settings.enabled {
-            coordinator.danmakuEnabled = settings.enabled
-            coordinator.rebuildTransportItems()
-        }
-        if coordinator.playbackRate != playbackRate
-            || coordinator.videoGravity != videoGravity {
-            coordinator.playbackRate = playbackRate
-            coordinator.videoGravity = videoGravity
-            coordinator.rebuildTransportItems()
-        }
-        // Download started/finished/cancelled: the Download
-        // submenu label (download vs red cancel) must follow
-        // without waiting for another rebuild trigger, but
-        // rebuilding on every SwiftUI update would disturb
-        // an open menu, so only rebuild on an actual flip.
-        if coordinator.builtDownloadActive != currentDownloadActive {
-            coordinator.rebuildTransportItems()
-        }
+        // State changes update the existing transport items
+        // in place. Reassigning transportBarCustomMenuItems
+        // rebuilt the bar and reset remote focus to the
+        // first item (episodes) after every action.
+        coordinator.danmakuEnabled = settings.enabled
+        coordinator.playbackRate = playbackRate
+        coordinator.videoGravity = videoGravity
+        coordinator.refreshTransportState()
         coordinator.observeCurrentItem()
         coordinator.applyPlaybackSettings()
         if let vc = vc as? SuzuhanaPlayerViewController {
