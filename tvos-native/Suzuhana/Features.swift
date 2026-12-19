@@ -749,6 +749,43 @@ enum SubtitleTrack {
     case primary, secondary
 }
 
+/// One subtitle track's controls, shared by the player
+/// subtitle sheet and the playback settings page: 開／關 row,
+/// then size and time offset each on a single −／value／＋
+/// line (offset also has a reset button on the same line).
+struct SubtitleTrackControls: View {
+    let showTitle: String
+    @Binding var enabled: Bool
+    @Binding var fontSize: Double
+    @Binding var offset: Double
+    let minSize: Double
+    let maxSize: Double
+
+    var body: some View {
+        OnOffRow(title: showTitle, isOn: $enabled)
+        ValueAdjustRow(
+            title: L.t("danmakuSize"),
+            valueText: "\(Int(fontSize))",
+            decreaseLabel: L.t("decrease"),
+            increaseLabel: L.t("increase"),
+            canDecrease: fontSize > minSize,
+            canIncrease: fontSize < maxSize,
+            onDecrease: { fontSize = max(minSize, fontSize - 4) },
+            onIncrease: { fontSize = min(maxSize, fontSize + 4) })
+        ValueAdjustRow(
+            title: L.t("subtitleOffset"),
+            valueText: String(format: "%+.1fs", offset),
+            decreaseLabel: L.t("subtitleOffsetEarlier"),
+            increaseLabel: L.t("subtitleOffsetLater"),
+            canDecrease: offset > -30,
+            canIncrease: offset < 30,
+            resetLabel: L.t("subtitleOffsetReset"),
+            onDecrease: { offset = max(-30, offset - 0.5) },
+            onIncrease: { offset = min(30, offset + 0.5) },
+            onReset: { offset = 0 })
+    }
+}
+
 struct PlayerSubtitleView: View {
     let showTitle: String
     let japaneseTitle: String
@@ -772,6 +809,12 @@ struct PlayerSubtitleView: View {
     @State private var busy = false
     @State private var keyword = ""
     @State private var searchedKeyword = ""
+    @State private var confirmClearSavedName = false
+
+    /// Aliases de-duplicated, without repeating the main title.
+    private var dedupedAliases: [String] {
+        dedupedAliasTitles(aliasTitles, excluding: [showTitle])
+    }
 
 
     private var conversionBinding: Binding<DanmakuTextConversion> {
@@ -808,14 +851,10 @@ struct PlayerSubtitleView: View {
                                                       kind: "subtitle") {
                     Text("\(L.t("savedSearchName"))：\(saved)")
                         .foregroundColor(.secondary)
-                    Button(L.t("clearSavedSearchName"), role: .destructive) {
-                        store.setPlayerSearchName(nil, bgmId: animeId,
-                                                  kind: "subtitle")
-                    }
                 }
-                if !aliasTitles.isEmpty {
+                if !dedupedAliases.isEmpty {
                     Text(L.t("aliasTitles")).foregroundColor(.secondary)
-                    ForEach(aliasTitles, id: \.self) { title in
+                    ForEach(dedupedAliases, id: \.self) { title in
                         Button(title) {
                             keyword = title
                             saveKeyword()
@@ -831,68 +870,39 @@ struct PlayerSubtitleView: View {
                     Text("\(L.t("subtitleLoaded"))：\(primaryCount) \(L.t("countUnit"))")
                         .font(.headline)
                 }
-                Toggle(L.t("subtitleShowPrimary"), isOn: Binding(
-                    get: { store.subtitleEnabled },
-                    set: { store.subtitleEnabled = $0 }))
-                LabeledContent(L.t("danmakuSize")) {
-                    Text("\(Int(store.subtitleFontSize))")
-                }
-                Button("\(L.t("danmakuSize")) \(L.t("decrease"))") {
-                    store.subtitleFontSize = max(24, store.subtitleFontSize - 4)
-                }
-                .disabled(store.subtitleFontSize <= 24)
-                Button("\(L.t("danmakuSize")) \(L.t("increase"))") {
-                    store.subtitleFontSize = min(72, store.subtitleFontSize + 4)
-                }
-                .disabled(store.subtitleFontSize >= 72)
-                LabeledContent(L.t("subtitleOffset")) {
-                    Text(String(format: "%+.1fs", store.subtitleOffset))
-                }
-                Button(L.t("subtitleOffsetEarlier")) {
-                    store.subtitleOffset = max(-30, store.subtitleOffset - 0.5)
-                }
-                Button(L.t("subtitleOffsetLater")) {
-                    store.subtitleOffset = min(30, store.subtitleOffset + 0.5)
-                }
-                Button(L.t("subtitleOffsetReset")) { store.subtitleOffset = 0 }
+                SubtitleTrackControls(
+                    showTitle: L.t("subtitleShowPrimary"),
+                    enabled: Binding(
+                        get: { store.subtitleEnabled },
+                        set: { store.subtitleEnabled = $0 }),
+                    fontSize: Binding(
+                        get: { store.subtitleFontSize },
+                        set: { store.subtitleFontSize = $0 }),
+                    offset: Binding(
+                        get: { store.subtitleOffset },
+                        set: { store.subtitleOffset = $0 }),
+                    minSize: 24, maxSize: 72)
             }
             Section(L.t("subtitleSecondary")) {
                 if secondaryCount > 0 {
                     Text("\(L.t("subtitleLoaded"))：\(secondaryCount) \(L.t("countUnit"))")
                         .font(.headline)
                 }
-                Toggle(L.t("subtitleShowSecondary"), isOn: Binding(
-                    get: { store.secondarySubtitleEnabled },
-                    set: { store.secondarySubtitleEnabled = $0 }))
-                LabeledContent(L.t("danmakuSize")) {
-                    Text("\(Int(store.secondarySubtitleFontSize))")
-                }
-                Button("\(L.t("danmakuSize")) \(L.t("decrease"))") {
-                    store.secondarySubtitleFontSize =
-                        max(20, store.secondarySubtitleFontSize - 4)
-                }
-                .disabled(store.secondarySubtitleFontSize <= 20)
-                Button("\(L.t("danmakuSize")) \(L.t("increase"))") {
-                    store.secondarySubtitleFontSize =
-                        min(64, store.secondarySubtitleFontSize + 4)
-                }
-                .disabled(store.secondarySubtitleFontSize >= 64)
-                LabeledContent(L.t("subtitleOffset")) {
-                    Text(String(format: "%+.1fs", store.secondarySubtitleOffset))
-                }
-                Button(L.t("subtitleOffsetEarlier")) {
-                    store.secondarySubtitleOffset =
-                        max(-30, store.secondarySubtitleOffset - 0.5)
-                }
-                Button(L.t("subtitleOffsetLater")) {
-                    store.secondarySubtitleOffset =
-                        min(30, store.secondarySubtitleOffset + 0.5)
-                }
-                Button(L.t("subtitleOffsetReset")) {
-                    store.secondarySubtitleOffset = 0
-                }
+                SubtitleTrackControls(
+                    showTitle: L.t("subtitleShowSecondary"),
+                    enabled: Binding(
+                        get: { store.secondarySubtitleEnabled },
+                        set: { store.secondarySubtitleEnabled = $0 }),
+                    fontSize: Binding(
+                        get: { store.secondarySubtitleFontSize },
+                        set: { store.secondarySubtitleFontSize = $0 }),
+                    offset: Binding(
+                        get: { store.secondarySubtitleOffset },
+                        set: { store.secondarySubtitleOffset = $0 }),
+                    minSize: 20, maxSize: 64)
             }
             Section(L.t("subtitleConversion")) {
+                Text(L.t("subtitleConversion")).font(.headline)
                 Picker(L.t("subtitleConversion"), selection: conversionBinding) {
                     Text(L.t("conversionNone")).tag(DanmakuTextConversion.none)
                     Text(L.t("conversionToTraditional"))
@@ -957,6 +967,7 @@ struct PlayerSubtitleView: View {
                 }
             }
             Section(L.t("subtitleUploadQR")) {
+                Text(L.t("subtitleUploadTarget")).font(.headline)
                 Picker(L.t("subtitleUploadTarget"),
                        selection: $uploadToSecondary) {
                     Text(L.t("subtitlePrimary")).tag(false)
@@ -976,9 +987,10 @@ struct PlayerSubtitleView: View {
                 }
             }
             Section(L.t("aiSubtitle")) {
-                Toggle(L.t("aiSubtitleEnabled"), isOn: Binding(
-                    get: { store.aiSubtitleEnabled },
-                    set: { store.aiSubtitleEnabled = $0 }))
+                OnOffRow(title: L.t("aiSubtitleEnabled"),
+                         isOn: Binding(
+                            get: { store.aiSubtitleEnabled },
+                            set: { store.aiSubtitleEnabled = $0 }))
                 Text(L.t("aiSubtitleHint")).foregroundColor(.secondary)
                 if store.aiSubtitleEnabled {
                     Text(aiStatus.isEmpty
@@ -986,9 +998,32 @@ struct PlayerSubtitleView: View {
                         .foregroundColor(.secondary)
                 }
             }
+            // Destructive actions in their own group at the
+            // bottom, away from everyday controls, with a
+            // confirmation before anything is cleared.
+            if store.playerSearchName(bgmId: animeId,
+                                      kind: "subtitle") != nil {
+                Section(SuzuhanaUIText.dangerZone) {
+                    Button(L.t("clearSavedSearchName"),
+                           role: .destructive) {
+                        confirmClearSavedName = true
+                    }
+                }
+            }
             Section {
                 Button(L.t("close")) { dismiss() }
             }
+        }
+        .confirmationDialog(L.t("clearSavedSearchName"),
+                            isPresented: $confirmClearSavedName,
+                            titleVisibility: .visible) {
+            Button(L.t("clearSavedSearchName"), role: .destructive) {
+                store.setPlayerSearchName(nil, bgmId: animeId,
+                                          kind: "subtitle")
+            }
+            Button(L.t("cancel"), role: .cancel) {}
+        } message: {
+            Text(SuzuhanaUIText.clearSavedNameConfirm)
         }
         .toolbar(.hidden, for: .navigationBar) // no floating grey title overlay
         .onAppear {
@@ -1185,12 +1220,14 @@ struct PlaybackSettingsView: View {
                 Text(L.t("playbackSettings")).font(.largeTitle.bold())
             }
             Section(L.t("skipOpeningEnding")) {
-                Toggle(L.t("skipEnabled"), isOn: Binding(
-                    get: { store.skipEnabled },
-                    set: { store.skipEnabled = $0 }))
+                OnOffRow(title: L.t("skipEnabled"),
+                         isOn: Binding(
+                            get: { store.skipEnabled },
+                            set: { store.skipEnabled = $0 }))
                 Text(L.t("skipHint")).foregroundColor(.secondary)
             }
             Section(L.t("playbackSpeed")) {
+                Text(L.t("playbackSpeed")).font(.headline)
                 Picker(L.t("playbackSpeed"), selection: Binding(
                     get: { store.playbackRate },
                     set: { store.playbackRate = $0 })) {
@@ -1203,6 +1240,7 @@ struct PlaybackSettingsView: View {
                 .pickerStyle(.segmented)
             }
             Section(L.t("aspectRatio")) {
+                Text(L.t("aspectRatio")).font(.headline)
                 Picker(L.t("aspectRatio"), selection: Binding(
                     get: { store.videoGravity },
                     set: { store.videoGravity = $0 })) {
@@ -1213,64 +1251,35 @@ struct PlaybackSettingsView: View {
                 .pickerStyle(.segmented)
             }
             Section(L.t("subtitlePrimary")) {
-                Toggle(L.t("subtitleShowPrimary"), isOn: Binding(
-                    get: { store.subtitleEnabled },
-                    set: { store.subtitleEnabled = $0 }))
-                LabeledContent(L.t("danmakuSize")) {
-                    Text("\(Int(store.subtitleFontSize))")
-                }
-                Button("\(L.t("danmakuSize")) \(L.t("decrease"))") {
-                    store.subtitleFontSize = max(24, store.subtitleFontSize - 4)
-                }
-                .disabled(store.subtitleFontSize <= 24)
-                Button("\(L.t("danmakuSize")) \(L.t("increase"))") {
-                    store.subtitleFontSize = min(72, store.subtitleFontSize + 4)
-                }
-                .disabled(store.subtitleFontSize >= 72)
-                LabeledContent(L.t("subtitleOffset")) {
-                    Text(String(format: "%+.1fs", store.subtitleOffset))
-                }
-                Button(L.t("subtitleOffsetEarlier")) {
-                    store.subtitleOffset = max(-30, store.subtitleOffset - 0.5)
-                }
-                Button(L.t("subtitleOffsetLater")) {
-                    store.subtitleOffset = min(30, store.subtitleOffset + 0.5)
-                }
-                Button(L.t("subtitleOffsetReset")) { store.subtitleOffset = 0 }
+                SubtitleTrackControls(
+                    showTitle: L.t("subtitleShowPrimary"),
+                    enabled: Binding(
+                        get: { store.subtitleEnabled },
+                        set: { store.subtitleEnabled = $0 }),
+                    fontSize: Binding(
+                        get: { store.subtitleFontSize },
+                        set: { store.subtitleFontSize = $0 }),
+                    offset: Binding(
+                        get: { store.subtitleOffset },
+                        set: { store.subtitleOffset = $0 }),
+                    minSize: 24, maxSize: 72)
             }
             Section(L.t("subtitleSecondary")) {
-                Toggle(L.t("subtitleShowSecondary"), isOn: Binding(
-                    get: { store.secondarySubtitleEnabled },
-                    set: { store.secondarySubtitleEnabled = $0 }))
-                LabeledContent(L.t("danmakuSize")) {
-                    Text("\(Int(store.secondarySubtitleFontSize))")
-                }
-                Button("\(L.t("danmakuSize")) \(L.t("decrease"))") {
-                    store.secondarySubtitleFontSize =
-                        max(20, store.secondarySubtitleFontSize - 4)
-                }
-                .disabled(store.secondarySubtitleFontSize <= 20)
-                Button("\(L.t("danmakuSize")) \(L.t("increase"))") {
-                    store.secondarySubtitleFontSize =
-                        min(64, store.secondarySubtitleFontSize + 4)
-                }
-                .disabled(store.secondarySubtitleFontSize >= 64)
-                LabeledContent(L.t("subtitleOffset")) {
-                    Text(String(format: "%+.1fs", store.secondarySubtitleOffset))
-                }
-                Button(L.t("subtitleOffsetEarlier")) {
-                    store.secondarySubtitleOffset =
-                        max(-30, store.secondarySubtitleOffset - 0.5)
-                }
-                Button(L.t("subtitleOffsetLater")) {
-                    store.secondarySubtitleOffset =
-                        min(30, store.secondarySubtitleOffset + 0.5)
-                }
-                Button(L.t("subtitleOffsetReset")) {
-                    store.secondarySubtitleOffset = 0
-                }
+                SubtitleTrackControls(
+                    showTitle: L.t("subtitleShowSecondary"),
+                    enabled: Binding(
+                        get: { store.secondarySubtitleEnabled },
+                        set: { store.secondarySubtitleEnabled = $0 }),
+                    fontSize: Binding(
+                        get: { store.secondarySubtitleFontSize },
+                        set: { store.secondarySubtitleFontSize = $0 }),
+                    offset: Binding(
+                        get: { store.secondarySubtitleOffset },
+                        set: { store.secondarySubtitleOffset = $0 }),
+                    minSize: 20, maxSize: 64)
             }
             Section(L.t("subtitleConversion")) {
+                Text(L.t("subtitleConversion")).font(.headline)
                 Picker(L.t("subtitleConversion"), selection: conversionBinding) {
                     Text(L.t("conversionNone")).tag(DanmakuTextConversion.none)
                     Text(L.t("conversionToTraditional"))
@@ -1327,9 +1336,10 @@ struct PlaybackSettingsView: View {
                 }
             }
             Section(L.t("aiSubtitle")) {
-                Toggle(L.t("aiSubtitleEnabled"), isOn: Binding(
-                    get: { store.aiSubtitleEnabled },
-                    set: { store.aiSubtitleEnabled = $0 }))
+                OnOffRow(title: L.t("aiSubtitleEnabled"),
+                         isOn: Binding(
+                            get: { store.aiSubtitleEnabled },
+                            set: { store.aiSubtitleEnabled = $0 }))
                 Text(L.t("aiSubtitleHint")).foregroundColor(.secondary)
                 if store.aiSubtitleEnabled {
                     Text(AISubtitles.availabilityReport())
@@ -1367,37 +1377,63 @@ struct ExportImportView: View {
     @State private var busy = false
 
     var body: some View {
-        List {
-            Section {
+        // Two separate cards so the export button / QR and
+        // the import field can never be confused with each
+        // other (they used to sandwich each other in one list).
+        ScrollView {
+            VStack(alignment: .leading, spacing: 36) {
                 Text(L.t("exportImport")).font(.largeTitle.bold())
-            }
-            Section(L.t("exportData")) {
-                Text("\(L.t("collect"))：\(store.favourites.count) · \(L.t("history"))：\(store.history.count)")
-                    .foregroundColor(.secondary)
-                Button(L.t("exportData")) {
-                    Task { await export() }
+
+                VStack(alignment: .leading, spacing: 20) {
+                    Text(L.t("exportData")).font(.title2.bold())
+                    Text(SuzuhanaUIText.exportCardHint)
+                        .foregroundColor(.secondary)
+                    Text("\(L.t("collect"))：\(store.favourites.count) · \(L.t("history"))：\(store.history.count)")
+                        .foregroundColor(.secondary)
+                    Button(L.t("exportData")) {
+                        Task { await export() }
+                    }
+                    .buttonStyle(.card)
+                    .disabled(busy)
+                    if busy { ProgressView() }
+                    if !exportURL.isEmpty {
+                        QRCodeView(text: exportURL)
+                        Text(exportURL).foregroundColor(.secondary)
+                        Text(L.t("exportHint"))
+                            .foregroundColor(.secondary)
+                    }
                 }
-                .disabled(busy)
-                if busy { ProgressView() }
-                if !exportURL.isEmpty {
-                    QRCodeView(text: exportURL)
-                    Text(exportURL).foregroundColor(.secondary)
-                    Text(L.t("exportHint")).foregroundColor(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(36)
+                .background(
+                    RoundedRectangle(cornerRadius: 24)
+                        .fill(Color.white.opacity(0.08)))
+
+                VStack(alignment: .leading, spacing: 20) {
+                    Text(L.t("importData")).font(.title2.bold())
+                    Text(SuzuhanaUIText.importCardHint)
+                        .foregroundColor(.secondary)
+                    TextField(L.t("importHint"), text: $importInput)
+                    Button(L.t("import")) {
+                        Task { await importData() }
+                    }
+                    .buttonStyle(.card)
+                    .disabled(busy
+                        || importInput.trimmingCharacters(
+                            in: .whitespaces).isEmpty)
                 }
-            }
-            Section(L.t("importData")) {
-                TextField(L.t("importHint"), text: $importInput)
-                Button(L.t("import")) {
-                    Task { await importData() }
-                }
-                .disabled(busy
-                    || importInput.trimmingCharacters(in: .whitespaces).isEmpty)
-            }
-            if !status.isEmpty {
-                Section {
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(36)
+                .background(
+                    RoundedRectangle(cornerRadius: 24)
+                        .fill(Color.white.opacity(0.08)))
+
+                if !status.isEmpty {
                     Text(status).foregroundColor(.secondary)
                 }
             }
+            .padding(64)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .toolbar(.hidden, for: .navigationBar) // no floating grey title overlay
     }

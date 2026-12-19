@@ -700,14 +700,32 @@ struct DownloadTasksView: View {
                 Text(L.t("downloadTasks")).font(.largeTitle.bold())
             }
             Section {
-                Text("\(L.t("downloadTaskCount"))：\(uploads.totalCount) · \(L.t("downloadingCount"))：\(uploads.activeCount)"
-                     + (uploads.overallPercent.map { " · \(L.t("overallProgress")) \($0)%" } ?? ""))
-                    .font(.headline).foregroundColor(.secondary)
-                if let pct = uploads.overallPercent {
-                    ProgressView(value: Double(pct), total: 100)
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("\(L.t("downloadTaskCount"))：\(uploads.totalCount) · \(L.t("downloadingCount"))：\(uploads.activeCount)"
+                         + (uploads.overallPercent.map { " · \(L.t("overallProgress")) \($0)%" } ?? ""))
+                        .font(.headline).foregroundColor(.secondary)
+                    if let pct = uploads.overallPercent {
+                        ProgressView(value: Double(pct), total: 100)
+                    }
                 }
-                if uploads.tasks.isEmpty {
-                    Text(L.t("noDownloadTasks")).foregroundColor(.secondary)
+                .padding(.vertical, 10)
+            }
+            if uploads.tasks.isEmpty {
+                Section {
+                    VStack(spacing: 20) {
+                        Image(systemName: "arrow.down.circle")
+                            .font(.system(size: 72))
+                            .foregroundColor(.secondary)
+                        Text(L.t("downloadEmptyTitle"))
+                            .font(.title2.bold())
+                        Text(L.t("downloadEmptyHint"))
+                            .font(.headline)
+                            .foregroundColor(.secondary)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 1100)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 48)
                 }
             }
             Section {
@@ -741,8 +759,12 @@ struct DownloadTasksView: View {
                                     .font(.subheadline).foregroundColor(.secondary)
                             }
                         }
-                        .padding(.vertical, 8)
+                        .padding(.vertical, 14)
                     }
+                    .listRowBackground(
+                        RoundedRectangle(cornerRadius: 18)
+                            .fill(Color.white.opacity(0.08))
+                            .padding(.vertical, 4))
                     .contextMenu {
                         if task.isActive {
                             Button(L.t("cancelDownload"), role: .destructive) {
@@ -778,6 +800,8 @@ struct DownloadTasksView: View {
                 Button(inSheet ? L.t("close") : L.t("back")) { dismiss() }
             }
         }
+        .scrollContentBackground(.hidden)
+        .opaquePage()
         .toolbar(.hidden, for: .navigationBar) // no floating grey title overlay
         .onExitCommand {
             // Menu always returns one level (to Mine when
@@ -801,7 +825,13 @@ struct DownloadTasksView: View {
                 }
                 Button(L.t("close")) { qrTask = nil }
             }
+            .padding(56)
+            .frame(maxWidth: 1100)
+            .background(Color.white.opacity(0.08))
+            .cornerRadius(24)
             .padding(48)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .opaquePage()
             .onExitCommand { qrTask = nil }
         }
     }

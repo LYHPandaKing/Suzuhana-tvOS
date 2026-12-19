@@ -34,9 +34,9 @@
 
 ## 下載
 
-通過本頁面 [Releases](https://github.com/LYHPandaKing/port-tv-ipa/releases) 選項卡下載未簽名 IPA，安裝前需自行簽名：
+通過本頁面 [Releases](https://github.com/LYHPandaKing/Suzuhana-tvOS/releases) 選項卡下載未簽名 IPA，安裝前需自行簽名：
 
-<a href="https://github.com/LYHPandaKing/port-tv-ipa/releases">
+<a href="https://github.com/LYHPandaKing/Suzuhana-tvOS/releases">
   <img src="static/svg/get_it_on_github.svg" alt="Get it on Github" width="200"/>
 </a>
 

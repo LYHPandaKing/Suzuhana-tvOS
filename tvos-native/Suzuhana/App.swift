@@ -307,6 +307,18 @@ final class AppStore: ObservableObject {
     @Published var progress: [String: Double] = [:] {
         didSet { save(progress, "progress") }
     }
+    /// Total duration per progress key, so continue-watching
+    /// progress bars show a real fraction instead of a guess.
+    /// Older records have no duration and show text only.
+    @Published var progressDurations: [String: Double] = [:] {
+        didSet { save(progressDurations, "progressDurations") }
+    }
+    func progressFraction(bgmId: Int, episodeName: String) -> Double? {
+        let key = Self.progressKey(bgmId: bgmId, episodeName: episodeName)
+        guard let pos = progress[key], pos > 0,
+              let total = progressDurations[key], total > 0 else { return nil }
+        return min(1, pos / total)
+    }
     /// Completed episodes per anime (Bangumi id -> episode
     /// numbers). Shown on the episode list for every source.
     @Published var watchedEpisodes: [String: [Int]] = [:] {
@@ -458,6 +470,10 @@ final class AppStore: ObservableObject {
         }
         if let data = defaults.data(forKey: "progress"),
            let v = try? JSONDecoder().decode([String: Double].self, from: data) { progress = v }
+        if let data = defaults.data(forKey: "progressDurations"),
+           let v = try? JSONDecoder().decode([String: Double].self, from: data) {
+            progressDurations = v
+        }
         if let v = defaults.string(forKey: "defaultPlayer") { defaultPlayer = v }
         if defaults.object(forKey: "playbackRate") != nil {
             playbackRate = defaults.double(forKey: "playbackRate")
@@ -559,8 +575,10 @@ final class AppStore: ObservableObject {
         suspendSave = !persist
         defer { suspendSave = false }
         let key = Self.progressKey(bgmId: bgmId, episodeName: episodeName)
+        if duration > 0 { progressDurations[key] = duration }
         if duration > 0 && seconds > duration - 30 {
             progress[key] = nil
+            progressDurations[key] = nil
         } else if seconds > 5 {
             progress[key] = seconds
         }
@@ -778,11 +796,13 @@ final class AppStore: ObservableObject {
         lastFilter = (keyword, year, country, category)
         searchShown = 18
         searchOffset = 18
-        results = await Self.bangumiBrowse(
+        let found = await Self.bangumiBrowse(
             keyword: TitleVariants.simplified(keyword),
             from: year.map { "\($0)-01-01" },
             to: year.map { "\($0 + 1)-01-01" },
             tags: tags, limit: 18, offset: 0)
+        if Task.isCancelled { return }
+        results = found
         searchHasMore = results.count >= 18
         message = results.isEmpty ? L.t("noResult") : ""
     }
@@ -836,6 +856,7 @@ final class AppStore: ObservableObject {
             group.addTask { await Self.kitsuSearch(kw) }
             for await list in group { list.forEach(add) }
         }
+        if Task.isCancelled { return }
         lastFilter = nil
         searchShown = 18
         results = merged
@@ -1275,6 +1296,97 @@ struct ExternalPlayer: Identifiable {
 
 // MARK: - Shared views
 
+/// Opaque page background. Pages used to be transparent, so
+/// during a NavigationStack push/pop the previous page's text
+/// showed through the new page (transition ghosting). Every
+/// root and pushed page now paints solid black first; Lists
+/// also hide their own scroll background for the same reason.
+struct OpaquePage: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .background(Color.black.ignoresSafeArea())
+    }
+}
+
+extension View {
+    func opaquePage() -> some View { modifier(OpaquePage()) }
+}
+
+/// Cover image with a shared in-memory cache: the same cover
+/// is never re-fetched (and never flashes back to the
+/// placeholder) when a page re-renders, e.g. after switching
+/// language. The placeholder carries the title so a missing
+/// cover still says which show it is.
+struct CachedCoverImage: View {
+    let url: URL?
+    var title: String = ""
+    @State private var image: UIImage?
+
+    private static let cache = NSCache<NSURL, UIImage>()
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+            } else {
+                ZStack {
+                    Rectangle().fill(Color.gray.opacity(0.3))
+                    VStack(spacing: 10) {
+                        Image(systemName: "play.tv").font(.largeTitle)
+                        if !title.isEmpty {
+                            Text(title)
+                                .font(.subheadline.bold())
+                                .multilineTextAlignment(.center)
+                                .lineLimit(3)
+                                .padding(.horizontal, 10)
+                        }
+                    }
+                    .foregroundColor(.secondary)
+                }
+            }
+        }
+        .task(id: url) { await load() }
+    }
+
+    private func load() async {
+        guard let url else { image = nil; return }
+        if let hit = Self.cache.object(forKey: url as NSURL) {
+            image = hit
+            return
+        }
+        // Keep any previous image while loading a new URL so
+        // the cover does not flash to the placeholder.
+        guard let (data, _) = try? await URLSession.shared.data(from: url),
+              let loaded = UIImage(data: data) else { return }
+        Self.cache.setObject(loaded, forKey: url as NSURL)
+        if !Task.isCancelled { image = loaded }
+    }
+}
+
+/// One selected style everywhere (search filters, timeline
+/// days): green with a checkmark when selected, grey when
+/// not. Focus stays the system white highlight, so the two
+/// states no longer look alike.
+struct SelectedChip: View {
+    let label: String
+    let selected: Bool
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                if selected {
+                    Image(systemName: "checkmark").font(.subheadline.bold())
+                }
+                Text(label).fontWeight(selected ? .bold : .regular)
+            }
+        }
+        .buttonStyle(.bordered)
+        .tint(selected ? .green : .gray)
+    }
+}
+
 struct MarqueeText: View {
     let text: String
     var fontSize: CGFloat = 25
@@ -1309,24 +1421,39 @@ struct MarqueeText: View {
 
 struct CoverCard: View {
     let item: BangumiItem
+    /// Continue-watching progress under the title (favourites
+    /// grid); off on catalogue grids.
+    var showProgress = false
     @EnvironmentObject var store: AppStore
+
+    private var latestEntry: HistoryEntry? {
+        store.history.first { $0.item.id == item.id }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            AsyncImage(url: item.cover) { image in
-                image.resizable().aspectRatio(3 / 4, contentMode: .fill)
-            } placeholder: {
-                ZStack {
-                    Rectangle().fill(Color.gray.opacity(0.3))
-                    Image(systemName: "play.tv").font(.largeTitle)
-                }.aspectRatio(3 / 4, contentMode: .fill)
-            }
-            .frame(width: 220, height: 293)
-            .clipped()
-            .cornerRadius(14)
-            .shadow(color: .black.opacity(0.5), radius: 10, y: 5)
+            CachedCoverImage(url: item.cover, title: item.title)
+                .frame(width: 220, height: 293)
+                .clipped()
+                .cornerRadius(14)
+                .shadow(color: .black.opacity(0.5), radius: 10, y: 5)
             MarqueeText(text: item.title)
                 .frame(width: 220, alignment: .leading)
-            if let score = item.ratingScore, score > 0 {
+            if showProgress, let entry = latestEntry {
+                if let fraction = store.progressFraction(
+                    bgmId: item.id, episodeName: entry.episodeName) {
+                    ProgressView(value: fraction)
+                        .tint(.green)
+                        .frame(width: 220)
+                }
+                Text("\(L.t("continueWatching")) · \(entry.episodeName)")
+                    .font(.subheadline).foregroundColor(.secondary)
+                    .lineLimit(1)
+            } else if showProgress, store.watchedMax(bgmId: item.id) > 0 {
+                Text("\(L.t("watchedEpisodes")) \(store.watchedMax(bgmId: item.id)) \(L.t("episodes"))")
+                    .font(.subheadline).foregroundColor(.secondary)
+                    .lineLimit(1)
+            } else if let score = item.ratingScore, score > 0 {
                 Text(String(format: "★ %.1f", score))
                     .font(.subheadline.bold()).foregroundColor(.orange)
             } else {
@@ -1381,10 +1508,13 @@ struct LoadMoreButton: View {
 struct ItemGrid: View {
     let items: [BangumiItem]
     var focus: FocusState<Int?>.Binding? = nil
+    var showProgress = false
     var body: some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 232), spacing: 28)], spacing: 28) {
             ForEach(items) { item in
-                NavigationLink(value: item) { CoverCard(item: item) }
+                NavigationLink(value: item) {
+                    CoverCard(item: item, showProgress: showProgress)
+                }
                     .buttonStyle(.card)
                     .modifier(GridFocus(focus: focus, id: item.id))
             }
@@ -1458,6 +1588,9 @@ struct DetailView: View {
     /// while the rest are still searching.
     @State private var finishedRules: Set<String> = []
     @State private var editingRule: String?
+    /// Unavailable sources start folded away; one row expands
+    /// them instead of forcing a scroll past every dead rule.
+    @State private var showUnavailable = false
 
     var shown: BangumiItem { detail ?? item }
     var groupedRules: [String] {
@@ -1499,6 +1632,27 @@ struct DetailView: View {
         return out
     }
 
+    /// Says plainly whether the synopsis follows the interface
+    /// language or is the untranslated original (Bangumi
+    /// summaries are usually Japanese; character conversion
+    /// alone does not make them Chinese).
+    var summaryNote: String {
+        let raw = shown.summary ?? ""
+        let hasKana = raw.unicodeScalars.contains {
+            (0x3040...0x30FF).contains(Int($0.value))
+        }
+        switch L.lang {
+        case .en:
+            return (shown.summaryEn?.isEmpty == false)
+                ? L.t("summaryTranslated") : L.t("summaryOriginal")
+        case .ja:
+            return L.t("summaryTranslated")
+        case .zhHant, .zhHans:
+            return hasKana ? L.t("summaryOriginal")
+                           : L.t("summaryTranslated")
+        }
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 28) {
@@ -1526,6 +1680,9 @@ struct DetailView: View {
                                 showFullSummary = true
                             } label: {
                                 VStack(alignment: .leading, spacing: 8) {
+                                    Text("\(L.t("summaryLabel")) · \(summaryNote)")
+                                        .font(.subheadline.bold())
+                                        .foregroundColor(.secondary)
                                     Text(summary).font(.body).lineLimit(6)
                                         .multilineTextAlignment(.leading)
                                     Text(L.t("expandSummary"))
@@ -1551,6 +1708,17 @@ struct DetailView: View {
 
                 Divider()
                 Text(L.t("sources")).font(.title2.bold())
+                // Change-keyword sits at the top of the source
+                // section, not after every unavailable source.
+                Text(L.t("changeKeyword")).font(.title3.bold())
+                HStack(spacing: 24) {
+                    TextField(L.t("keywordHint"), text: $manualKeyword)
+                        .frame(maxWidth: 700)
+                    Button(L.t("researchSources")) {
+                        Task { await loadSources(keyword: manualKeyword) }
+                    }
+                    .disabled(manualKeyword.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
                 if loadingSources {
                     ProgressView(L.t("searchingSources"))
                 }
@@ -1558,7 +1726,8 @@ struct DetailView: View {
                 // each rule returns — visible and focusable
                 // directly, same card style as the rest of the app.
                 if !groupedRules.isEmpty {
-                    Text(L.t("availableSources")).font(.title3.bold())
+                    Text("\(L.t("availableSources")) (\(groupedRules.count))")
+                        .font(.title3.bold())
                 } else if !loadingSources && sources.isEmpty {
                     Text(status.isEmpty ? L.t("noSource") : status)
                         .foregroundColor(.secondary)
@@ -1586,7 +1755,24 @@ struct DetailView: View {
                 // result for the current wording). Long-press —
                 // or select — to change that source's keyword.
                 if !unavailableRules.isEmpty {
-                    Text(L.t("unavailableSources")).font(.title3.bold())
+                    Button {
+                        showUnavailable.toggle()
+                    } label: {
+                        HStack(spacing: 20) {
+                            Text("\(L.t("unavailableSources")) (\(unavailableRules.count))")
+                                .font(.title3.bold())
+                            Spacer()
+                            Text(showUnavailable ? L.t("hideUnavailable")
+                                                 : L.t("showUnavailable"))
+                                .font(.headline).foregroundColor(.secondary)
+                            Image(systemName: showUnavailable
+                                  ? "chevron.up" : "chevron.down")
+                                .foregroundColor(.secondary)
+                        }
+                        .padding(.vertical, 8)
+                    }
+                    .buttonStyle(.card)
+                    if showUnavailable {
                     Text(L.t("unavailableHint"))
                         .font(.subheadline).foregroundColor(.secondary)
                     ForEach(unavailableRules, id: \.self) { rule in
@@ -1614,26 +1800,22 @@ struct DetailView: View {
                             Button(L.t("editSourceKeyword")) { editingRule = rule }
                         }
                     }
-                }
-
-                Divider()
-                Text(L.t("changeKeyword")).font(.title3.bold())
-                HStack(spacing: 24) {
-                    TextField(L.t("keywordHint"), text: $manualKeyword)
-                        .frame(maxWidth: 700)
-                    Button(L.t("researchSources")) {
-                        Task { await loadSources(keyword: manualKeyword) }
                     }
-                    .disabled(manualKeyword.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             }
             .padding(40)
         }
+        // Solid black under the blurred cover: the cover alone
+        // is translucent and let the previous page ghost
+        // through during transitions.
         .background(
-            AsyncImage(url: shown.cover) { image in
-                image.resizable().aspectRatio(contentMode: .fill)
+            ZStack {
+                Color.black
+                CachedCoverImage(url: shown.cover)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
                     .blur(radius: 60).opacity(0.35)
-            } placeholder: { Color.black }
+            }
             .ignoresSafeArea()
         )
         .task {
@@ -1642,18 +1824,35 @@ struct DetailView: View {
             await loadSources(keyword: nil)
         }
         .sheet(isPresented: $showFullSummary) {
+            // Centred card with the cover, on a solid
+            // background (was text in the top-left of a
+            // mostly empty black page).
             ScrollView {
-                VStack(alignment: .leading, spacing: 24) {
-                    Text(shown.title).font(.largeTitle.bold())
-                    Text(L.t("fullSummary")).font(.title3.bold())
-                    Text(shown.localizedSummary ?? "")
-                        .font(.body)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Button(L.t("close")) { showFullSummary = false }
+                HStack(alignment: .top, spacing: 40) {
+                    CachedCoverImage(url: shown.cover, title: shown.title)
+                        .frame(width: 280, height: 373)
+                        .clipped()
+                        .cornerRadius(16)
+                    VStack(alignment: .leading, spacing: 20) {
+                        Text(shown.title).font(.largeTitle.bold())
+                        Text("\(L.t("fullSummary")) · \(summaryNote)")
+                            .font(.title3.bold())
+                            .foregroundColor(.secondary)
+                        Text(shown.localizedSummary ?? "")
+                            .font(.body)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Button(L.t("close")) { showFullSummary = false }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .padding(48)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: 1500)
+                .background(Color.white.opacity(0.08))
+                .cornerRadius(24)
+                .padding(48)
+                .frame(maxWidth: .infinity)
             }
+            .opaquePage()
             .onExitCommand { showFullSummary = false }
         }
         .sheet(item: Binding(
@@ -1918,6 +2117,7 @@ struct SourceKeywordEditView: View {
             .padding(48)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .opaquePage()
         .onAppear { keyword = current }
         .onExitCommand { dismiss() }
     }
@@ -1931,6 +2131,7 @@ struct SourceListView: View {
     var customKeyword: (String) -> String? = { _ in nil }
     var onEditKeyword: (String) -> Void = { _ in }
     @FocusState private var focusedRule: String?
+    @State private var showUnavailable = false
 
     var groupedRules: [String] {
         var seen: [String] = []
@@ -1945,7 +2146,8 @@ struct SourceListView: View {
                 Text(item.title).font(.title3).foregroundColor(.secondary)
                 if loading { ProgressView(L.t("searchingSources")) }
                 if !groupedRules.isEmpty {
-                    Text(L.t("availableSources")).font(.title3.bold())
+                    Text("\(L.t("availableSources")) (\(groupedRules.count))")
+                        .font(.title3.bold())
                 } else if !loading && sources.isEmpty {
                     Button(L.t("noSource")) {}
                 }
@@ -1970,7 +2172,24 @@ struct SourceListView: View {
                     }
                 }
                 if !unavailable.isEmpty {
-                    Text(L.t("unavailableSources")).font(.title3.bold())
+                    Button {
+                        showUnavailable.toggle()
+                    } label: {
+                        HStack(spacing: 20) {
+                            Text("\(L.t("unavailableSources")) (\(unavailable.count))")
+                                .font(.title3.bold())
+                            Spacer()
+                            Text(showUnavailable ? L.t("hideUnavailable")
+                                                 : L.t("showUnavailable"))
+                                .font(.headline).foregroundColor(.secondary)
+                            Image(systemName: showUnavailable
+                                  ? "chevron.up" : "chevron.down")
+                                .foregroundColor(.secondary)
+                        }
+                        .padding(.vertical, 8)
+                    }
+                    .buttonStyle(.card)
+                    if showUnavailable {
                     Text(L.t("unavailableHint"))
                         .font(.subheadline).foregroundColor(.secondary)
                     ForEach(unavailable, id: \.self) { rule in
@@ -1999,12 +2218,14 @@ struct SourceListView: View {
                             Button(L.t("editSourceKeyword")) { onEditKeyword(rule) }
                         }
                     }
+                    }
                 }
             }
             .padding(48)
         }
+        .opaquePage()
         .onAppear {
-            if focusedRule == nil { focusedRule = groupedRules.first ?? unavailable.first }
+            if focusedRule == nil { focusedRule = groupedRules.first }
         }
         .onChange(of: groupedRules) { rules in
             if focusedRule == nil { focusedRule = rules.first }
@@ -2044,6 +2265,7 @@ struct RoadListView: View {
             }
             .padding(48)
         }
+        .opaquePage()
         .onAppear {
             if focusedId == nil { focusedId = roads.first?.id }
         }
@@ -2063,6 +2285,10 @@ struct EpisodeListView: View {
     @State private var pendingResume: Double = 0
     @State private var downloadAsk: Episode?
     @FocusState private var focusedEpisode: String?
+    @FocusState private var cancelFocused: Bool
+    /// In-flight stream resolution, so Menu can cancel it.
+    @State private var resolveTask: Task<Void, Never>?
+    @Environment(\.dismiss) private var dismiss
 
     /// Source order is oldest -> newest; newest-first reverses it.
     /// The preference is per anime (all its sources), default
@@ -2094,6 +2320,7 @@ struct EpisodeListView: View {
                         .foregroundColor(.secondary)
                 }
                 .frame(height: 44, alignment: .leading)
+                HStack(alignment: .top, spacing: 40) {
                 // Vertical list: long episode titles marquee-scroll
                 // instead of stretching grid cells.
                 LazyVStack(alignment: .leading, spacing: 14) {
@@ -2104,7 +2331,7 @@ struct EpisodeListView: View {
                             if pos > 5 {
                                 resumeAsk = ep
                             } else {
-                                Task { await play(ep, resume: 0) }
+                                startResolving { await play(ep, resume: 0) }
                             }
                         } label: {
                             HStack(spacing: 20) {
@@ -2137,8 +2364,67 @@ struct EpisodeListView: View {
                         }
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                episodeInfoCard
+                    .frame(width: 460)
+                }
             }
             .padding(48)
+        }
+        .opaquePage()
+        .overlay {
+            // Resolving is a full-screen opaque state with
+            // words and a cancel affordance, not a bare
+            // spinner on black.
+            if resolving {
+                ZStack {
+                    Color.black.opacity(0.94).ignoresSafeArea()
+                    VStack(spacing: 28) {
+                        ProgressView().scaleEffect(1.6)
+                        Text(L.t("resolving")).font(.title2.bold())
+                        Text("\(item.title) · \(source.rule)")
+                            .font(.headline).foregroundColor(.secondary)
+                        Text(L.t("resolvingCancelHint"))
+                            .foregroundColor(.secondary)
+                        Button(L.t("cancel")) { cancelResolving() }
+                            .focused($cancelFocused)
+                    }
+                    .padding(56)
+                    .background(Color.white.opacity(0.08))
+                    .cornerRadius(24)
+                }
+            }
+        }
+        .onChange(of: resolving) { active in
+            if active {
+                cancelFocused = true
+            } else {
+                // Focus was on the overlay's cancel button;
+                // hand it back to the episode that was focused.
+                let restore = focusedEpisode ?? sortedEpisodes.first?.id
+                focusedEpisode = nil
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    focusedEpisode = restore
+                }
+            }
+        }
+        .onExitCommand {
+            // Menu: close a dialog first, then cancel an
+            // in-flight resolve, otherwise pop one level.
+            if playing != nil {
+                return
+            } else if resumeAsk != nil {
+                resumeAsk = nil
+            } else if downloadAsk != nil {
+                downloadAsk = nil
+            } else if picker != nil {
+                picker = nil
+            } else if resolving {
+                cancelResolving()
+            } else {
+                dismiss()
+            }
         }
         .onAppear {
             if focusedEpisode == nil { focusedEpisode = sortedEpisodes.first?.id }
@@ -2154,7 +2440,7 @@ struct EpisodeListView: View {
             if let ep = downloadAsk {
                 Button(L.t("yes")) {
                     downloadAsk = nil
-                    Task { await download(ep) }
+                    startResolving { await download(ep) }
                 }
                 Button(L.t("no"), role: .cancel) { downloadAsk = nil }
             }
@@ -2166,11 +2452,11 @@ struct EpisodeListView: View {
                 let pos = store.resumePosition(bgmId: item.id, episodeName: ep.name)
                 Button("\(L.t("resumeContinue")) \(Self.mmss(pos))") {
                     resumeAsk = nil
-                    Task { await play(ep, resume: pos) }
+                    startResolving { await play(ep, resume: pos) }
                 }
                 Button(L.t("fromStart")) {
                     resumeAsk = nil
-                    Task { await play(ep, resume: 0) }
+                    startResolving { await play(ep, resume: 0) }
                 }
             }
             Button(L.t("cancel"), role: .cancel) { resumeAsk = nil }
@@ -2197,6 +2483,70 @@ struct EpisodeListView: View {
         }
     }
 
+    /// Right-hand column: show / source / resume information
+    /// beside the episode list instead of empty space.
+    var episodeInfoCard: some View {
+        let watched = source.episodes.filter {
+            store.isWatched(bgmId: item.id, episodeNumber: $0.number)
+        }.count
+        let resume = source.episodes.compactMap { ep -> (Episode, Double)? in
+            let pos = store.resumePosition(bgmId: item.id,
+                                           episodeName: ep.name)
+            return pos > 5 ? (ep, pos) : nil
+        }.last
+        return VStack(alignment: .leading, spacing: 18) {
+            CachedCoverImage(url: item.cover, title: item.title)
+                .frame(width: 220, height: 293)
+                .clipped()
+                .cornerRadius(14)
+            Text(item.title).font(.title3.bold())
+            Text(L.t("showInfo")).font(.headline)
+                .foregroundColor(.secondary)
+            infoRow(L.t("currentSource"),
+                    "\(source.rule) · \(source.road)")
+            infoRow(L.t("totalEpisodes"), "\(source.episodes.count)")
+            infoRow(L.t("watchedEpisodes"), "\(watched)")
+            Text(L.t("resumeInfo")).font(.headline)
+                .foregroundColor(.secondary)
+            if let resume {
+                Text("\(resume.0.name) · \(L.t("watchedTo")) \(Self.mmss(resume.1))")
+                if let fraction = store.progressFraction(
+                    bgmId: item.id, episodeName: resume.0.name) {
+                    ProgressView(value: fraction).tint(.green)
+                }
+            } else {
+                Text(L.t("noResumeInfo")).foregroundColor(.secondary)
+            }
+            Text(L.t("longPressDownloadHint"))
+                .font(.subheadline).foregroundColor(.secondary)
+        }
+        .padding(32)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.white.opacity(0.08))
+        .cornerRadius(20)
+    }
+
+    func infoRow(_ label: String, _ value: String) -> some View {
+        HStack(spacing: 16) {
+            Text(label).foregroundColor(.secondary)
+            Spacer()
+            Text(value).multilineTextAlignment(.trailing)
+        }
+        .font(.subheadline)
+    }
+
+    func startResolving(_ work: @escaping () async -> Void) {
+        resolveTask?.cancel()
+        resolveTask = Task { await work() }
+    }
+
+    func cancelResolving() {
+        resolveTask?.cancel()
+        resolveTask = nil
+        resolving = false
+        status = L.t("resolveCancelled")
+    }
+
     static func mmss(_ seconds: Double) -> String {
         let total = Int(seconds)
         return String(format: "%d:%02d", total / 60, total % 60)
@@ -2207,9 +2557,11 @@ struct EpisodeListView: View {
         status = ""
         defer { resolving = false }
         guard let stream = await Resolver.resolve(ep.url, referer: source.referer) else {
-            status = L.t("resolveFail")
+            status = Task.isCancelled ? L.t("resolveCancelled")
+                                      : L.t("resolveFail")
             return
         }
+        if Task.isCancelled { status = L.t("resolveCancelled"); return }
         uploads.enqueue(stream: stream,
                         title: "\(item.title) \(ep.name)",
                         referer: source.referer,
@@ -2229,9 +2581,11 @@ struct EpisodeListView: View {
         status = ""
         defer { resolving = false }
         guard let stream = await Resolver.resolve(ep.url, referer: source.referer) else {
-            status = L.t("resolveFail")
+            status = Task.isCancelled ? L.t("resolveCancelled")
+                                      : L.t("resolveFail")
             return
         }
+        if Task.isCancelled { status = L.t("resolveCancelled"); return }
         store.recordHistory(item: item, episode: ep, rule: source.rule)
         let choice = (episode: ep, rule: source.rule, stream: stream, referer: source.referer)
         pendingResume = resume
@@ -2275,21 +2629,23 @@ struct EpisodeListView: View {
 
 // MARK: - Root exit warning
 //
-// Attached ONLY to each tab's root content (inside its
-// NavigationStack). A pushed page is not a descendant of the
-// root content, so Menu there keeps the system behaviour:
-// pop one level. At the root, Menu warns while downloads run,
-// otherwise exits to the Home screen as the system would.
-// (Previously this handler sat on the whole TabView and
-// intercepted Menu on every page, dropping straight to the
-// Home screen from rule settings / downloads etc.)
+// Attached ONLY to the home (Recommend) tab root. The exit
+// warning may appear only there: Menu on a pushed page pops
+// one navigation level, and Menu at any other tab root keeps
+// the system behaviour. The handler checks the navigation
+// path itself, so it stays correct even though the root view
+// remains in the hierarchy under a pushed page (which is how
+// the warning used to surface from other pages).
 struct RootExitWarning: ViewModifier {
+    @Binding var path: NavigationPath
     @EnvironmentObject var uploads: UploadStore
     @State private var showWarning = false
     func body(content: Content) -> some View {
         content
             .onExitCommand {
-                if uploads.activeCount > 0 {
+                if !path.isEmpty {
+                    path.removeLast()
+                } else if uploads.activeCount > 0 {
                     showWarning = true
                 } else {
                     Self.suspendApp()
@@ -2322,6 +2678,10 @@ struct RecommendView: View {
         NavigationStack(path: $path) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 28) {
+                    // Page title follows the selected segment.
+                    Text(tab == 0 ? L.t("thisSeason")
+                                  : L.t("recentUpdates"))
+                        .font(.largeTitle.bold())
                     Picker("", selection: $tab) {
                         Text(L.t("thisSeason")).tag(0)
                         Text(L.t("recentUpdates")).tag(1)
@@ -2334,7 +2694,6 @@ struct RecommendView: View {
                         Button(L.t("reload")) { Task { await store.loadCalendar() } }
                     }
                     if tab == 0 {
-                        Text(L.t("thisSeason")).font(.largeTitle.bold())
                         ItemGrid(items: store.seasonItems, focus: $gridFocus)
                         if store.seasonHasMore {
                             LoadMoreButton(action: {
@@ -2357,7 +2716,6 @@ struct RecommendView: View {
                             }, focus: $gridFocus)
                         }
                     } else {
-                        Text(L.t("recentUpdates")).font(.largeTitle.bold())
                         ItemGrid(items: Array(store.recentItems.prefix(store.recentShown)),
                                  focus: $gridFocus)
                         if store.recentShown < store.recentItems.count
@@ -2376,7 +2734,8 @@ struct RecommendView: View {
                 }
                 .padding(40)
             }
-            .modifier(RootExitWarning())
+            .opaquePage()
+            .modifier(RootExitWarning(path: $path))
             .navigationDestination(for: BangumiItem.self) { DetailView(item: $0) }
         }
         .task {
@@ -2397,9 +2756,10 @@ struct TimelineView: View {
                     Text(L.t("timeline")).font(.largeTitle.bold())
                     HStack(spacing: 16) {
                         ForEach(store.days) { day in
-                            Button(day.label) { selectedDay = day.id }
-                                .buttonStyle(.bordered)
-                                .tint((selectedDay ?? store.todayId) == day.id ? .green : .gray)
+                            SelectedChip(
+                                label: day.label,
+                                selected: (selectedDay ?? store.todayId) == day.id
+                            ) { selectedDay = day.id }
                         }
                     }
                     if store.loading && store.days.isEmpty { ProgressView(L.t("loading")) }
@@ -2409,7 +2769,7 @@ struct TimelineView: View {
                 }
                 .padding(48)
             }
-            .modifier(RootExitWarning())
+            .opaquePage()
             .navigationDestination(for: BangumiItem.self) { DetailView(item: $0) }
         }
         .task { await store.loadCalendar() }
@@ -2424,6 +2784,9 @@ struct SearchView: View {
     @State private var country: String?
     @State private var category: String?
     @FocusState private var gridFocus: Int?
+    /// Latest search; picking another filter cancels the
+    /// previous one instead of racing it.
+    @State private var searchTask: Task<Void, Never>?
 
     let countries = ["日本", "中国", "欧美", "韩国"]
     let categories = ["科幻", "喜剧", "恋爱", "动作", "奇幻", "日常",
@@ -2434,19 +2797,28 @@ struct SearchView: View {
     }
     var hasFilter: Bool { year != nil || country != nil || category != nil }
 
+    var selectedSummary: String {
+        [year.map { "\($0)" } ?? L.t("all"),
+         country ?? L.t("all"),
+         category ?? L.t("all")].joined(separator: " · ")
+    }
+
     var body: some View {
         NavigationStack(path: $path) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
                     Text(L.t("search")).font(.largeTitle.bold())
+                    Text(L.t("filterInstantHint"))
+                        .foregroundColor(.secondary)
                     HStack(spacing: 24) {
                         TextField(L.t("searchHint"), text: $query)
                             .frame(maxWidth: 800)
-                            .onSubmit { Task { await runSearch() } }
-                        Button(L.t("search")) { Task { await runSearch() } }
+                            .onSubmit { applyNow() }
+                        Button(L.t("search")) { applyNow() }
                             .disabled(query.trimmingCharacters(in: .whitespaces).isEmpty && !hasFilter)
                         if !query.isEmpty || hasFilter {
                             Button(L.t("clear")) {
+                                searchTask?.cancel()
                                 query = ""; year = nil; country = nil; category = nil
                                 store.results = []; store.message = ""
                             }
@@ -2455,29 +2827,49 @@ struct SearchView: View {
 
                     Text(L.t("filter")).font(.title3.bold())
                     filterRow(title: L.t("year")) {
-                        chip(L.t("all"), selected: year == nil) { year = nil }
+                        chip(L.t("all"), selected: year == nil) {
+                            year = nil; applyNow()
+                        }
                         ForEach(years, id: \.self) { y in
-                            chip("\(y)", selected: year == y) { year = y }
+                            chip("\(y)", selected: year == y) {
+                                year = y; applyNow()
+                            }
                         }
                     }
-                    filterRow(title: L.t("country")) {
-                        chip(L.t("all"), selected: country == nil) { country = nil }
+                    filterRow(title: L.t("country"), showMore: false) {
+                        chip(L.t("all"), selected: country == nil) {
+                            country = nil; applyNow()
+                        }
                         ForEach(countries, id: \.self) { c in
-                            chip(c, selected: country == c) { country = c }
+                            chip(c, selected: country == c) {
+                                country = c; applyNow()
+                            }
                         }
                     }
                     filterRow(title: L.t("category")) {
-                        chip(L.t("all"), selected: category == nil) { category = nil }
+                        chip(L.t("all"), selected: category == nil) {
+                            category = nil; applyNow()
+                        }
                         ForEach(categories, id: \.self) { c in
-                            chip(c, selected: category == c) { category = c }
+                            chip(c, selected: category == c) {
+                                category = c; applyNow()
+                            }
                         }
                     }
-                    HStack(spacing: 24) {
-                        Button(L.t("applyFilter")) { Task { await runSearch() } }
-                            .disabled(!hasFilter)
+                    // Selected conditions + live result count,
+                    // in place of the old Apply button.
+                    HStack(spacing: 32) {
+                        Text("\(L.t("selectedFilters"))：\(selectedSummary)")
+                            .font(.headline)
+                        if store.loading {
+                            ProgressView()
+                        } else if !store.results.isEmpty {
+                            Text("\(L.t("resultCount")) \(store.results.count)\(store.searchHasMore ? "+" : "") \(L.t("titlesUnit"))")
+                                .font(.headline)
+                                .foregroundColor(.secondary)
+                        }
                     }
 
-                    if store.loading { ProgressView(L.t("searching")) }
                     if !store.message.isEmpty {
                         Text(store.message).foregroundColor(.secondary)
                     }
@@ -2496,34 +2888,63 @@ struct SearchView: View {
                 }
                 .padding(40)
             }
-            .modifier(RootExitWarning())
+            .opaquePage()
             .navigationDestination(for: BangumiItem.self) { DetailView(item: $0) }
         }
         .onChange(of: query) { newValue in
-            Task {
+            Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 900_000_000)
-                if query == newValue && !newValue.trimmingCharacters(in: .whitespaces).isEmpty
-                    && !hasFilter {
-                    await store.search(newValue)
+                if query == newValue
+                    && !newValue.trimmingCharacters(in: .whitespaces).isEmpty {
+                    applyNow()
                 }
             }
         }
     }
 
-    func runSearch() async {
-        if hasFilter {
-            await store.filterSearch(keyword: query, year: year,
-                                     country: country, category: category)
-        } else {
-            await store.search(query)
+    /// Instant apply: every filter pick (and the search
+    /// button) runs immediately, cancelling any search still
+    /// in flight. With no filter and no keyword there is
+    /// nothing to search, so results simply clear.
+    func applyNow() {
+        searchTask?.cancel()
+        let keyword = query
+        let pickedYear = year
+        let pickedCountry = country
+        let pickedCategory = category
+        searchTask = Task { @MainActor in
+            if pickedYear != nil || pickedCountry != nil
+                || pickedCategory != nil {
+                await store.filterSearch(keyword: keyword,
+                                         year: pickedYear,
+                                         country: pickedCountry,
+                                         category: pickedCategory)
+            } else if !keyword.trimmingCharacters(in: .whitespaces).isEmpty {
+                await store.search(keyword)
+            } else {
+                store.results = []
+                store.message = ""
+            }
         }
     }
 
+    func runSearch() async { applyNow() }
+
     @ViewBuilder
-    func filterRow<Content: View>(title: String,
+    func filterRow<Content: View>(title: String, showMore: Bool = true,
                                   @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(title).font(.headline)
+            HStack(spacing: 16) {
+                Text(title).font(.headline)
+                Spacer()
+                if showMore {
+                    // The row scrolls sideways; say so instead
+                    // of letting it look cut off.
+                    Label(L.t("moreHint"), systemImage: "chevron.right")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                }
+            }
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 14) { content() }.padding(.vertical, 6)
             }
@@ -2532,9 +2953,7 @@ struct SearchView: View {
 
     func chip(_ label: String, selected: Bool,
               action: @escaping () -> Void) -> some View {
-        Button(label, action: action)
-            .buttonStyle(.bordered)
-            .tint(selected ? .green : .gray)
+        SelectedChip(label: label, selected: selected, action: action)
     }
 }
 
@@ -2546,11 +2965,45 @@ struct CollectView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 28) {
                     Text(L.t("collect")).font(.largeTitle.bold())
+                    if let entry = store.history.first(where: {
+                        ($0.position ?? 0) > 5
+                    }) {
+                        Text(L.t("continueWatching")).font(.title2.bold())
+                        NavigationLink(value: entry.item) {
+                            HStack(spacing: 28) {
+                                CachedCoverImage(url: entry.item.cover,
+                                                 title: entry.item.title)
+                                    .frame(width: 110, height: 147)
+                                    .clipped().cornerRadius(10)
+                                VStack(alignment: .leading, spacing: 10) {
+                                    Text(entry.item.title).font(.title3.bold())
+                                    Text("\(entry.episodeName) · \(entry.sourceRule)")
+                                        .foregroundColor(.secondary)
+                                    if let pos = entry.position, pos > 0 {
+                                        Text("\(L.t("watchedTo")) \(EpisodeListView.mmss(pos))")
+                                            .foregroundColor(.secondary)
+                                    }
+                                    if let fraction = store.progressFraction(
+                                        bgmId: entry.item.id,
+                                        episodeName: entry.episodeName) {
+                                        ProgressView(value: fraction)
+                                            .tint(.green)
+                                            .frame(maxWidth: 720)
+                                    }
+                                }
+                                Spacer()
+                                Image(systemName: "play.circle.fill")
+                                    .font(.largeTitle)
+                            }
+                            .padding(.vertical, 10)
+                        }
+                        .buttonStyle(.card)
+                    }
                     if store.favourites.isEmpty {
                         Text(L.t("noFav"))
                             .foregroundColor(.secondary)
                     } else {
-                        ItemGrid(items: store.favourites)
+                        ItemGrid(items: store.favourites, showProgress: true)
                     }
                     Text(L.t("history")).font(.title2.bold()).padding(.top, 16)
                     if store.history.isEmpty {
@@ -2562,12 +3015,10 @@ struct CollectView: View {
                     ForEach(store.history) { entry in
                         NavigationLink(value: entry.item) {
                             HStack(spacing: 24) {
-                                AsyncImage(url: entry.item.cover) { image in
-                                    image.resizable().aspectRatio(3 / 4, contentMode: .fill)
-                                } placeholder: {
-                                    Rectangle().fill(Color.gray.opacity(0.3))
-                                }
-                                .frame(width: 90, height: 120).clipped().cornerRadius(8)
+                                CachedCoverImage(url: entry.item.cover,
+                                                 title: entry.item.title)
+                                    .frame(width: 90, height: 120)
+                                    .clipped().cornerRadius(8)
                                 VStack(alignment: .leading, spacing: 6) {
                                     Text(entry.item.title).font(.headline)
                                     Text("\(entry.sourceRule) · \(entry.episodeName)")
@@ -2579,8 +3030,21 @@ struct CollectView: View {
                                         }
                                     }
                                     .font(.subheadline).foregroundColor(.secondary)
+                                    if let fraction = store.progressFraction(
+                                        bgmId: entry.item.id,
+                                        episodeName: entry.episodeName) {
+                                        ProgressView(value: fraction)
+                                            .tint(.green)
+                                            .frame(maxWidth: 560)
+                                    }
                                 }
                                 Spacer()
+                                if (entry.position ?? 0) > 5 {
+                                    Label(L.t("continueWatching"),
+                                          systemImage: "play.fill")
+                                        .font(.subheadline)
+                                        .foregroundColor(.green)
+                                }
                             }
                             .padding(.vertical, 8)
                         }
@@ -2589,7 +3053,7 @@ struct CollectView: View {
                 }
                 .padding(48)
             }
-            .modifier(RootExitWarning())
+            .opaquePage()
             .navigationDestination(for: BangumiItem.self) { DetailView(item: $0) }
         }
     }
@@ -2599,6 +3063,9 @@ struct MyView: View {
     @EnvironmentObject var store: AppStore
     @EnvironmentObject var uploads: UploadStore
     @State private var path = NavigationPath()
+    /// Which destructive clear is awaiting confirmation:
+    /// "history" or "favourites".
+    @State private var confirmClear: String?
     var body: some View {
         NavigationStack(path: $path) {
             List {
@@ -2656,12 +3123,50 @@ struct MyView: View {
                         Label(L.t("exportImport"),
                               systemImage: "square.and.arrow.up.on.square")
                     }
-                    Button(L.t("clearHistory"), role: .destructive) { store.history = [] }
-                    Button(L.t("clearFav"), role: .destructive) { store.favourites = [] }
+                }
+                // Destructive actions live in their own group,
+                // away from everyday rows, and always confirm.
+                Section(L.t("dangerZone")) {
+                    Button(role: .destructive) {
+                        confirmClear = "history"
+                    } label: {
+                        Label("\(L.t("clearHistory")) (\(store.history.count))",
+                              systemImage: "trash")
+                    }
+                    .disabled(store.history.isEmpty)
+                    Button(role: .destructive) {
+                        confirmClear = "favourites"
+                    } label: {
+                        Label("\(L.t("clearFav")) (\(store.favourites.count))",
+                              systemImage: "trash")
+                    }
+                    .disabled(store.favourites.isEmpty)
                 }
             }
+            .scrollContentBackground(.hidden)
+            .opaquePage()
             .toolbar(.hidden, for: .navigationBar) // no floating grey title overlay
-            .modifier(RootExitWarning())
+            .confirmationDialog(
+                confirmClear == "history" ? L.t("clearHistory")
+                                          : L.t("clearFav"),
+                isPresented: Binding(
+                    get: { confirmClear != nil },
+                    set: { if !$0 { confirmClear = nil } }),
+                titleVisibility: .visible) {
+                Button(L.t("confirmClear"), role: .destructive) {
+                    if confirmClear == "history" {
+                        store.history = []
+                    } else {
+                        store.favourites = []
+                    }
+                    confirmClear = nil
+                }
+                Button(L.t("cancel"), role: .cancel) { confirmClear = nil }
+            } message: {
+                Text(confirmClear == "history"
+                     ? L.t("clearHistoryConfirm")
+                     : L.t("clearFavConfirm"))
+            }
             .navigationDestination(for: BangumiItem.self) { DetailView(item: $0) }
             .navigationDestination(for: String.self) { route in
                 switch route {
@@ -2682,34 +3187,44 @@ struct RulesView: View {
     @ObservedObject var rules = RuleStore.shared
     @State private var importURL = ""
     @State private var repoInput = ""
+    @State private var showRepoAdvanced = false
+    /// 0 = all, 1 = enabled only, 2 = disabled only.
+    @State private var ruleFilter = 0
+    /// Enabled-first order snapshotted on entry, so toggling a
+    /// rule does not make its row jump away under the focus.
+    @State private var orderSnapshot: [String] = []
+
+    var displayedRules: [SourceRule] {
+        let order = Dictionary(uniqueKeysWithValues:
+            orderSnapshot.enumerated().map { ($0.element, $0.offset) })
+        return rules.all
+            .filter { rule in
+                switch ruleFilter {
+                case 1: return store.enabledRules.contains(rule.name)
+                case 2: return !store.enabledRules.contains(rule.name)
+                default: return true
+                }
+            }
+            .sorted {
+                (order[$0.name] ?? 999) < (order[$1.name] ?? 999)
+            }
+    }
+
     var body: some View {
         List {
             Section {
                 Text(L.t("ruleSettings")).font(.largeTitle.bold())
+                Text("\(L.t("enabledCount")) \(rules.all.filter { store.enabledRules.contains($0.name) }.count) / \(rules.all.count)")
+                    .font(.headline).foregroundColor(.secondary)
             }
             Section(L.t("ruleRepo")) {
+                // Current source shown once; updating is the
+                // main action, changing the URL is advanced.
                 LabeledContent(L.t("ruleRepoCurrent")) {
                     Text(rules.repoURL)
                         .foregroundColor(.secondary)
                         .multilineTextAlignment(.trailing)
                 }
-                TextField(RuleStore.defaultRepoURL, text: $repoInput)
-                // Each action is its own List row: multiple Buttons
-                // in one tvOS List row merge into a single focus.
-                Button(L.t("save")) {
-                    let value = repoInput.trimmingCharacters(in: .whitespaces)
-                    if !value.isEmpty { rules.repoURL = value }
-                }
-                .disabled(repoInput.trimmingCharacters(in: .whitespaces).isEmpty
-                          || repoInput == rules.repoURL)
-                Button(L.t("resetDefault")) {
-                    rules.repoURL = RuleStore.defaultRepoURL
-                    repoInput = RuleStore.defaultRepoURL
-                }
-                Text(L.t("ruleRepoNotRecommended"))
-                    .font(.subheadline).foregroundColor(.secondary)
-            }
-            Section {
                 Button(L.t("updateRulesGitHub")) {
                     Task { await rules.updateFromGitHub() }
                 }.disabled(rules.busy)
@@ -2720,6 +3235,38 @@ struct RulesView: View {
                 }
                 if !rules.status.isEmpty {
                     Text(rules.status).foregroundColor(.secondary)
+                }
+                Button {
+                    showRepoAdvanced.toggle()
+                } label: {
+                    HStack(spacing: 16) {
+                        Text("\(L.t("advancedSettings")) · \(L.t("changeRepoURL"))")
+                        Spacer()
+                        Image(systemName: showRepoAdvanced
+                              ? "chevron.up" : "chevron.down")
+                            .foregroundColor(.secondary)
+                    }
+                }
+                if showRepoAdvanced {
+                    TextField(L.t("repoURLHint"), text: $repoInput)
+                    // Each action is its own List row: multiple
+                    // Buttons in one tvOS List row merge into a
+                    // single focus.
+                    Button(L.t("save")) {
+                        let value = repoInput.trimmingCharacters(in: .whitespaces)
+                        if !value.isEmpty {
+                            rules.repoURL = value
+                            repoInput = ""
+                        }
+                    }
+                    .disabled(repoInput.trimmingCharacters(in: .whitespaces).isEmpty
+                              || repoInput == rules.repoURL)
+                    Button(L.t("resetDefault")) {
+                        rules.repoURL = RuleStore.defaultRepoURL
+                        repoInput = ""
+                    }
+                    Text(L.t("ruleRepoNotRecommended"))
+                        .font(.subheadline).foregroundColor(.secondary)
                 }
             }
             Section(L.t("importRuleURL")) {
@@ -2734,24 +3281,62 @@ struct RulesView: View {
                 RuleLoginSection(rule: rule)
             }
             Section {
+                Text(L.t("ruleToggles"))
+                    .font(.subheadline).foregroundColor(.secondary)
+                Picker("", selection: $ruleFilter) {
+                    Text(L.t("ruleFilterAll")).tag(0)
+                    Text(L.t("ruleFilterOn")).tag(1)
+                    Text(L.t("ruleFilterOff")).tag(2)
+                }
+                .pickerStyle(.segmented)
                 Button(L.t("enableAll")) {
                     store.enabledRules = Set(rules.all.map { $0.name })
                 }
                 Button(L.t("priorityOnly")) {
                     store.enabledRules = Set(RuleStore.priority)
                 }
-                ForEach(rules.all, id: \.name) { rule in
-                    Toggle(rule.name, isOn: Binding(
-                        get: { store.enabledRules.contains(rule.name) },
-                        set: { on in
-                            if on { store.enabledRules.insert(rule.name) }
-                            else { store.enabledRules.remove(rule.name) }
-                        }))
+                ForEach(displayedRules, id: \.name) { rule in
+                    // 開／關 in words instead of the system
+                    // Toggle's On/Off, same selected language
+                    // as the rest of the app.
+                    Button {
+                        if store.enabledRules.contains(rule.name) {
+                            store.enabledRules.remove(rule.name)
+                        } else {
+                            store.enabledRules.insert(rule.name)
+                        }
+                    } label: {
+                        HStack(spacing: 20) {
+                            Text(rule.name)
+                            Spacer()
+                            if store.enabledRules.contains(rule.name) {
+                                Label(L.t("on"),
+                                      systemImage: "checkmark.circle.fill")
+                                    .foregroundColor(.green)
+                            } else {
+                                Label(L.t("off"), systemImage: "circle")
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    }
                 }
             }
         }
+        .scrollContentBackground(.hidden)
+        .opaquePage()
         .toolbar(.hidden, for: .navigationBar) // no floating grey title overlay
-        .onAppear { repoInput = rules.repoURL }
+        .onAppear {
+            if orderSnapshot.isEmpty {
+                orderSnapshot = rules.all
+                    .sorted {
+                        let a = store.enabledRules.contains($0.name)
+                        let b = store.enabledRules.contains($1.name)
+                        if a != b { return a }
+                        return $0.name < $1.name
+                    }
+                    .map(\.name)
+            }
+        }
     }
 }
 
@@ -2759,26 +3344,37 @@ struct ContentView: View {
     @StateObject private var store = AppStore()
     @StateObject private var uploads = UploadStore()
     @ObservedObject private var bangumi = BangumiSync.shared
+    @State private var selectedTab = 0
     var body: some View {
         // No exit handler here: Menu must pop one navigation
-        // level at a time on every page, and only exit to the
-        // Home screen from a tab root (RootExitWarning, attached
-        // to each tab's root content only).
-        TabView {
+        // level at a time on every page, and the download
+        // exit warning appears only at the home tab root
+        // (RootExitWarning, attached to RecommendView only).
+        // Deliberately no .id(store.language): that rebuilt
+        // the whole TabView on every language change, resetting
+        // the selected tab and focus and flashing covers back
+        // to placeholders. Views observe the store, so labels
+        // still switch language in place, on the same page.
+        TabView(selection: $selectedTab) {
             RecommendView()
                 .tabItem { Label(L.t("recommend"), systemImage: "play.tv") }
+                .tag(0)
             TimelineView()
                 .tabItem { Label(L.t("timeline"), systemImage: "calendar") }
+                .tag(1)
             SearchView()
                 .tabItem { Label(L.t("search"), systemImage: "magnifyingglass") }
+                .tag(2)
             CollectView()
                 .tabItem { Label(L.t("collect"), systemImage: "heart") }
+                .tag(3)
             MyView()
                 .tabItem { Label(L.t("mine"), systemImage: "person.crop.circle") }
+                .tag(4)
         }
+        .background(Color.black.ignoresSafeArea())
         .environmentObject(store)
         .environmentObject(uploads)
-        .id(store.language.rawValue)
         .task {
             // Every launch: import Bangumi records (conflicts
             // prompt, naming the newer side), then keep

@@ -2,6 +2,248 @@ import SwiftUI
 import AVKit
 import UIKit
 
+// MARK: - Shared settings controls (Player.swift + Features.swift)
+//
+// Defined here so both files use one style. The system Toggle
+// shows English On/Off on tvOS regardless of app language, so
+// switches are custom button rows labelled 開／關 (localised
+// below, since L10n.swift has no on/off keys yet).
+
+enum SuzuhanaUIText {
+    static var on: String {
+        switch L.lang {
+        case .zhHant: return "開"
+        case .zhHans: return "开"
+        case .en: return "On"
+        case .ja: return "オン"
+        }
+    }
+    static var off: String {
+        switch L.lang {
+        case .zhHant: return "關"
+        case .zhHans: return "关"
+        case .en: return "Off"
+        case .ja: return "オフ"
+        }
+    }
+    static var notProvided: String {
+        switch L.lang {
+        case .zhHant: return "此來源未提供"
+        case .zhHans: return "此来源未提供"
+        case .en: return "Not provided by this source"
+        case .ja: return "このソースでは提供されていません"
+        }
+    }
+    static var dangerZone: String {
+        switch L.lang {
+        case .zhHant: return "危險操作"
+        case .zhHans: return "危险操作"
+        case .en: return "Danger zone"
+        case .ja: return "危険な操作"
+        }
+    }
+    static var clearSavedNameConfirm: String {
+        switch L.lang {
+        case .zhHant:
+            return "清除後，下次開啟會回復使用預設搜尋名稱。此操作不可復原。"
+        case .zhHans:
+            return "清除后，下次打开会恢复使用默认搜索名称。此操作不可恢复。"
+        case .en:
+            return "After clearing, the default search name will be used next time. This cannot be undone."
+        case .ja:
+            return "消去すると、次回はデフォルトの検索名に戻ります。この操作は取り消せません。"
+        }
+    }
+    static var displaySwitches: String {
+        switch L.lang {
+        case .zhHant: return "顯示開關"
+        case .zhHans: return "显示开关"
+        case .en: return "Display switches"
+        case .ja: return "表示スイッチ"
+        }
+    }
+    static var displayTypes: String {
+        switch L.lang {
+        case .zhHant: return "顯示類型"
+        case .zhHans: return "显示类型"
+        case .en: return "Comment types"
+        case .ja: return "コメントの種類"
+        }
+    }
+    static var areaAndSpeed: String {
+        switch L.lang {
+        case .zhHant: return "顯示區域與速度"
+        case .zhHans: return "显示区域与速度"
+        case .en: return "Display area & speed"
+        case .ja: return "表示エリアと速度"
+        }
+    }
+    static var textAppearance: String {
+        switch L.lang {
+        case .zhHant: return "文字外觀"
+        case .zhHans: return "文字外观"
+        case .en: return "Text appearance"
+        case .ja: return "文字の見た目"
+        }
+    }
+    static var searchMatch: String {
+        switch L.lang {
+        case .zhHant: return "搜尋配對"
+        case .zhHans: return "搜索匹配"
+        case .en: return "Search & match"
+        case .ja: return "検索とマッチング"
+        }
+    }
+    static var refresh: String {
+        switch L.lang {
+        case .zhHant: return "重新整理"
+        case .zhHans: return "重新整理"
+        case .en: return "Refresh"
+        case .ja: return "更新"
+        }
+    }
+    static var menuCloseHint: String {
+        switch L.lang {
+        case .zhHant: return "按 Menu 只關閉此層，返回播放"
+        case .zhHans: return "按 Menu 只关闭此层，返回播放"
+        case .en: return "Press Menu to close this layer and return to playback"
+        case .ja: return "Menu ボタンでこの画面だけを閉じて再生に戻ります"
+        }
+    }
+    static var resolvingSwitchHint: String {
+        switch L.lang {
+        case .zhHant: return "解析完成後會自動切換集數，請稍候。"
+        case .zhHans: return "解析完成后会自动切换集数，请稍候。"
+        case .en: return "The episode will switch automatically when ready."
+        case .ja: return "解析が終わると自動でエピソードが切り替わります。"
+        }
+    }
+    static var exportCardHint: String {
+        switch L.lang {
+        case .zhHant: return "產生備份連結與 QR code，可在另一部裝置匯入。"
+        case .zhHans: return "生成备份链接与 QR code，可在另一台设备导入。"
+        case .en: return "Create a backup link and QR code to import on another device."
+        case .ja: return "バックアップリンクと QR コードを作成し、別のデバイスでインポートできます。"
+        }
+    }
+    static var importCardHint: String {
+        switch L.lang {
+        case .zhHant: return "貼上匯出連結或備份內容；紀錄會合併，不會覆蓋現有進度。"
+        case .zhHans: return "粘贴导出链接或备份内容；记录会合并，不会覆盖现有进度。"
+        case .en: return "Paste an export link or backup; records are merged, never overwritten."
+        case .ja: return "エクスポートリンクまたはバックアップを貼り付けます。記録は統合され、上書きされません。"
+        }
+    }
+}
+
+/// One focusable switch row: title on the left, 開／關 pill on
+/// the right. Replaces Toggle (English On/Off) everywhere in
+/// the player / playback / subtitle settings.
+struct OnOffRow: View {
+    let title: String
+    @Binding var isOn: Bool
+
+    var body: some View {
+        Button {
+            isOn.toggle()
+        } label: {
+            HStack(spacing: 20) {
+                Text(title)
+                Spacer()
+                Text(isOn ? SuzuhanaUIText.on : SuzuhanaUIText.off)
+                    .font(.headline.bold())
+                    .foregroundColor(isOn ? .black : .secondary)
+                    .padding(.horizontal, 28)
+                    .padding(.vertical, 8)
+                    .background(
+                        Capsule().fill(isOn
+                            ? Color.green
+                            : Color.white.opacity(0.14)))
+            }
+            .padding(.vertical, 4)
+        }
+        .buttonStyle(.card)
+        .accessibilityLabel(
+            "\(title)：\(isOn ? SuzuhanaUIText.on : SuzuhanaUIText.off)")
+    }
+}
+
+/// Numeric setting on one line: label, − button, current
+/// value, + button (and an optional reset button). The − / +
+/// buttons use the card style inside an HStack focus section
+/// so each stays independently focusable on tvOS instead of
+/// merging into one List-row focus; the value itself is plain
+/// text. Left/right on the remote moves between − and +.
+struct ValueAdjustRow: View {
+    let title: String
+    let valueText: String
+    var decreaseLabel: String
+    var increaseLabel: String
+    var canDecrease = true
+    var canIncrease = true
+    var resetLabel: String? = nil
+    let onDecrease: () -> Void
+    let onIncrease: () -> Void
+    var onReset: (() -> Void)? = nil
+
+    var body: some View {
+        HStack(spacing: 24) {
+            Text(title)
+            Spacer()
+            Button {
+                onDecrease()
+            } label: {
+                Image(systemName: "minus")
+                    .font(.headline.bold())
+                    .frame(minWidth: 72)
+            }
+            .buttonStyle(.card)
+            .disabled(!canDecrease)
+            .accessibilityLabel("\(title) \(decreaseLabel)")
+            Text(valueText)
+                .font(.headline.monospacedDigit())
+                .frame(minWidth: 110)
+                .accessibilityLabel("\(title)：\(valueText)")
+            Button {
+                onIncrease()
+            } label: {
+                Image(systemName: "plus")
+                    .font(.headline.bold())
+                    .frame(minWidth: 72)
+            }
+            .buttonStyle(.card)
+            .disabled(!canIncrease)
+            .accessibilityLabel("\(title) \(increaseLabel)")
+            if let resetLabel, let onReset {
+                Button(resetLabel) { onReset() }
+                    .buttonStyle(.card)
+                    .accessibilityLabel("\(title) \(resetLabel)")
+            }
+        }
+        .padding(.vertical, 4)
+        .focusSection()
+    }
+}
+
+/// Alias wordings with duplicates removed (trimmed,
+/// case-insensitive, first occurrence kept), optionally
+/// excluding the main title already shown as the default.
+func dedupedAliasTitles(_ titles: [String],
+                        excluding excluded: [String] = []) -> [String] {
+    var seen = Set(excluded.map {
+        $0.trimmingCharacters(in: .whitespaces).lowercased()
+    }.filter { !$0.isEmpty })
+    var out: [String] = []
+    for title in titles {
+        let trimmed = title.trimmingCharacters(in: .whitespaces)
+        let key = trimmed.lowercased()
+        guard !trimmed.isEmpty, !seen.contains(key) else { continue }
+        seen.insert(key)
+        out.append(trimmed)
+    }
+    return out
+}
+
 // MARK: - Danmaku settings (shared by app settings page and player)
 
 struct DanmakuSettingsView: View {
@@ -21,6 +263,12 @@ struct DanmakuSettingsView: View {
     @State private var episodeMatches: [Danmaku.EpisodeMatch] = []
     @State private var rematchStatus = ""
     @State private var busy = false
+    @State private var confirmClearSavedName = false
+
+    /// Aliases de-duplicated, without repeating the main title.
+    private var dedupedAliases: [String] {
+        dedupedAliasTitles(aliasTitles, excluding: [initialKeyword])
+    }
 
     private func binding<T>(_ keyPath: WritableKeyPath<DanmakuSettings, T>) -> Binding<T> {
         Binding(get: { store.danmakuSettings[keyPath: keyPath] },
@@ -42,7 +290,7 @@ struct DanmakuSettingsView: View {
                 Text(L.t("danmakuSettings")).font(.largeTitle.bold())
             }
                 if inPlayer {
-                  Section {
+                  Section(SuzuhanaUIText.searchMatch) {
                     // Search / re-match first, then display settings.
                     Text("\(L.t("danmakuLoaded")): \(danmakuCount) \(L.t("countUnit"))")
                         .font(.headline)
@@ -60,14 +308,10 @@ struct DanmakuSettingsView: View {
                     if store.playerSearchName(bgmId: animeId, kind: "danmaku") != nil {
                         Text("\(L.t("savedSearchName"))：\(store.playerSearchName(bgmId: animeId, kind: "danmaku") ?? "")")
                             .foregroundColor(.secondary)
-                        Button(L.t("clearSavedSearchName"), role: .destructive) {
-                            store.setPlayerSearchName(nil, bgmId: animeId,
-                                                      kind: "danmaku")
-                        }
                     }
-                    if !aliasTitles.isEmpty {
+                    if !dedupedAliases.isEmpty {
                         Text(L.t("aliasTitles")).foregroundColor(.secondary)
-                        ForEach(aliasTitles, id: \.self) { title in
+                        ForEach(dedupedAliases, id: \.self) { title in
                             Button(title) {
                                 rematchKeyword = title
                                 store.setPlayerSearchName(title,
@@ -134,73 +378,90 @@ struct DanmakuSettingsView: View {
                   }
                 }
 
-                Section {
-                    Toggle(L.t("danmakuEnabled"), isOn: binding(\.enabled))
-                    Toggle(L.t("danmakuMergeDuplicates"), isOn: Binding(
-                        get: { store.danmakuSettings.mergeDuplicatesOn },
-                        set: { store.danmakuSettings.mergeDuplicates = $0 }))
+                Section(SuzuhanaUIText.displaySwitches) {
+                    OnOffRow(title: L.t("danmakuEnabled"),
+                             isOn: binding(\.enabled))
+                    OnOffRow(title: L.t("danmakuMergeDuplicates"),
+                             isOn: Binding(
+                                get: { store.danmakuSettings.mergeDuplicatesOn },
+                                set: { store.danmakuSettings.mergeDuplicates = $0 }))
                     Text(L.t("danmakuMergeHint"))
                         .font(.subheadline).foregroundColor(.secondary)
-                    Toggle(L.t("danmakuBold"), isOn: binding(\.bold))
-                    Toggle(L.t("danmakuScroll"), isOn: binding(\.showScroll))
-                    Toggle(L.t("danmakuTop"), isOn: binding(\.showTop))
-                    Toggle(L.t("danmakuBottom"), isOn: binding(\.showBottom))
+                    OnOffRow(title: L.t("danmakuBold"),
+                             isOn: binding(\.bold))
+                    Text(SuzuhanaUIText.displayTypes)
+                        .font(.headline).foregroundColor(.secondary)
+                    OnOffRow(title: L.t("danmakuScroll"),
+                             isOn: binding(\.showScroll))
+                    OnOffRow(title: L.t("danmakuTop"),
+                             isOn: binding(\.showTop))
+                    OnOffRow(title: L.t("danmakuBottom"),
+                             isOn: binding(\.showBottom))
                 }
-                Section {
-                // One focusable control per List row (multiple
-                // Buttons in one row merge into a single focus;
-                // Stepper is unavailable on tvOS).
-                Picker(L.t("danmakuArea"), selection: binding(\.area)) {
-                    Text(L.t("fullScreen")).tag(1.0)
-                    Text("3/4").tag(0.75)
-                    Text(L.t("halfScreen")).tag(0.5)
-                    Text("1/4").tag(0.25)
-                    Text("1/8").tag(0.125)
-                    Text("1/16").tag(0.0625)
+                Section(SuzuhanaUIText.areaAndSpeed) {
+                    // Segmented pickers hide their label on
+                    // tvOS, so each row is labelled in text
+                    // directly above the control.
+                    Text(L.t("danmakuArea")).font(.headline)
+                    Picker(L.t("danmakuArea"), selection: binding(\.area)) {
+                        Text(L.t("fullScreen")).tag(1.0)
+                        Text("3/4").tag(0.75)
+                        Text(L.t("halfScreen")).tag(0.5)
+                        Text("1/4").tag(0.25)
+                        Text("1/8").tag(0.125)
+                        Text("1/16").tag(0.0625)
+                    }
+                    .pickerStyle(.segmented)
+                    Text(L.t("danmakuSpeed")).font(.headline)
+                    Picker(L.t("danmakuSpeed"), selection: binding(\.speed)) {
+                        Text(L.t("slow")).tag(0.7)
+                        Text(L.t("normal")).tag(1.0)
+                        Text(L.t("fast")).tag(1.4)
+                    }
+                    .pickerStyle(.segmented)
                 }
-                .pickerStyle(.segmented)
-                Picker(L.t("danmakuSpeed"), selection: binding(\.speed)) {
-                    Text(L.t("slow")).tag(0.7)
-                    Text(L.t("normal")).tag(1.0)
-                    Text(L.t("fast")).tag(1.4)
-                }
-                .pickerStyle(.segmented)
-                Picker(L.t("danmakuConversion"),
-                       selection: conversionBinding) {
-                    Text(L.t("conversionNone"))
-                        .tag(DanmakuTextConversion.none)
-                    Text(L.t("conversionToTraditional"))
-                        .tag(DanmakuTextConversion.toTraditional)
-                    Text(L.t("conversionToSimplified"))
-                        .tag(DanmakuTextConversion.toSimplified)
-                }
-                .pickerStyle(.segmented)
-                LabeledContent(L.t("danmakuSize")) {
-                    Text("\(Int(store.danmakuSettings.fontSize))")
-                }
-                Button("\(L.t("danmakuSize")) \(L.t("decrease"))") {
-                    store.danmakuSettings.fontSize =
-                        max(20, store.danmakuSettings.fontSize - 2)
-                }
-                .disabled(store.danmakuSettings.fontSize <= 20)
-                Button("\(L.t("danmakuSize")) \(L.t("increase"))") {
-                    store.danmakuSettings.fontSize =
-                        min(56, store.danmakuSettings.fontSize + 2)
-                }
-                .disabled(store.danmakuSettings.fontSize >= 56)
-                LabeledContent(L.t("danmakuOpacity")) {
-                    Text("\(Int(store.danmakuSettings.opacity * 100))%")
-                }
-                Button("\(L.t("danmakuOpacity")) \(L.t("decrease"))") {
-                    store.danmakuSettings.opacity =
-                        max(0.1, store.danmakuSettings.opacity - 0.1)
-                }
-                .disabled(store.danmakuSettings.opacity <= 0.1)
-                Button("\(L.t("danmakuOpacity")) \(L.t("increase"))") {
-                    store.danmakuSettings.opacity =
-                        min(1.0, store.danmakuSettings.opacity + 0.1)
-                }
-                .disabled(store.danmakuSettings.opacity >= 1.0)
+                Section(SuzuhanaUIText.textAppearance) {
+                    Text(L.t("danmakuConversion")).font(.headline)
+                    Picker(L.t("danmakuConversion"),
+                           selection: conversionBinding) {
+                        Text(L.t("conversionNone"))
+                            .tag(DanmakuTextConversion.none)
+                        Text(L.t("conversionToTraditional"))
+                            .tag(DanmakuTextConversion.toTraditional)
+                        Text(L.t("conversionToSimplified"))
+                            .tag(DanmakuTextConversion.toSimplified)
+                    }
+                    .pickerStyle(.segmented)
+                    ValueAdjustRow(
+                        title: L.t("danmakuSize"),
+                        valueText: "\(Int(store.danmakuSettings.fontSize))",
+                        decreaseLabel: L.t("decrease"),
+                        increaseLabel: L.t("increase"),
+                        canDecrease: store.danmakuSettings.fontSize > 20,
+                        canIncrease: store.danmakuSettings.fontSize < 56,
+                        onDecrease: {
+                            store.danmakuSettings.fontSize =
+                                max(20, store.danmakuSettings.fontSize - 2)
+                        },
+                        onIncrease: {
+                            store.danmakuSettings.fontSize =
+                                min(56, store.danmakuSettings.fontSize + 2)
+                        })
+                    ValueAdjustRow(
+                        title: L.t("danmakuOpacity"),
+                        valueText: "\(Int(store.danmakuSettings.opacity * 100))%",
+                        decreaseLabel: L.t("decrease"),
+                        increaseLabel: L.t("increase"),
+                        canDecrease: store.danmakuSettings.opacity > 0.1,
+                        canIncrease: store.danmakuSettings.opacity < 1.0,
+                        onDecrease: {
+                            store.danmakuSettings.opacity =
+                                max(0.1, store.danmakuSettings.opacity - 0.1)
+                        },
+                        onIncrease: {
+                            store.danmakuSettings.opacity =
+                                min(1.0, store.danmakuSettings.opacity + 0.1)
+                        })
                 }
                 Section(L.t("blockedKeywords")) {
                 TextField(L.t("addKeyword"), text: $newKeyword)
@@ -225,6 +486,30 @@ struct DanmakuSettingsView: View {
                     Text("\(Danmaku.sourceName)\n\(Danmaku.sourceAddress)")
                         .foregroundColor(.secondary)
                 }
+                // Destructive actions live in their own group
+                // at the very bottom, away from everyday
+                // controls, and always ask first.
+                if inPlayer,
+                   store.playerSearchName(bgmId: animeId,
+                                          kind: "danmaku") != nil {
+                    Section(SuzuhanaUIText.dangerZone) {
+                        Button(L.t("clearSavedSearchName"),
+                               role: .destructive) {
+                            confirmClearSavedName = true
+                        }
+                    }
+                }
+        }
+        .confirmationDialog(L.t("clearSavedSearchName"),
+                            isPresented: $confirmClearSavedName,
+                            titleVisibility: .visible) {
+            Button(L.t("clearSavedSearchName"), role: .destructive) {
+                store.setPlayerSearchName(nil, bgmId: animeId,
+                                          kind: "danmaku")
+            }
+            Button(L.t("cancel"), role: .cancel) {}
+        } message: {
+            Text(SuzuhanaUIText.clearSavedNameConfirm)
         }
         .toolbar(.hidden, for: .navigationBar) // no floating grey title overlay
         .onAppear {
@@ -542,6 +827,11 @@ struct PlayerView: View {
     /// every few seconds) stalled the main thread.
     @State private var convertedPrimary: [SubtitleCue] = []
     @State private var convertedSecondary: [SubtitleCue] = []
+    /// Episode switch in progress: shown as a labelled overlay
+    /// instead of a silent black screen while resolving.
+    @State private var resolvingEpisodeName = ""
+    @State private var resolveFailed = false
+    @State private var switchGeneration = 0
 
     private var req: PlayRequest { current ?? request }
 
@@ -660,11 +950,44 @@ struct PlayerView: View {
                     }
                 }
             }
-            .padding(.leading, 60).padding(.top, 40)
+            .padding(.horizontal, 28).padding(.vertical, 20)
+            .background(
+                RoundedRectangle(cornerRadius: 20)
+                    .fill(Color.black.opacity(0.45))
+                    .shadow(color: .black.opacity(0.5),
+                            radius: 12, x: 0, y: 4))
+            .padding(.leading, 48).padding(.top, 36)
             .allowsHitTesting(false)
             // Fade together with the built-in floating UI.
             .opacity(controlsVisible ? 1 : 0)
             .animation(.easeInOut(duration: 0.35), value: controlsVisible)
+            if !resolvingEpisodeName.isEmpty || resolveFailed {
+                VStack(spacing: 18) {
+                    if resolveFailed {
+                        Text(L.t("resolveFail"))
+                            .font(.title3.bold())
+                            .multilineTextAlignment(.center)
+                    } else {
+                        ProgressView()
+                            .scaleEffect(1.6)
+                        Text(L.t("resolving"))
+                            .font(.title3.bold())
+                        Text(resolvingEpisodeName)
+                            .font(.headline)
+                            .foregroundColor(.white.opacity(0.85))
+                        Text(SuzuhanaUIText.resolvingSwitchHint)
+                            .font(.subheadline)
+                            .foregroundColor(.white.opacity(0.7))
+                    }
+                }
+                .foregroundColor(.white)
+                .padding(.horizontal, 48).padding(.vertical, 36)
+                .background(
+                    RoundedRectangle(cornerRadius: 24)
+                        .fill(Color.black.opacity(0.72)))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .allowsHitTesting(false)
+            }
         }
         .onChange(of: store.subtitleConversion) { _ in reconvert() }
         .task(id: req.id) {
@@ -702,8 +1025,19 @@ struct PlayerView: View {
         switch which {
 
             case .info:
-                MediaInfoView(title: req.title, player: playerRef,
-                              streamURL: req.url)
+                MediaInfoView(
+                    title: req.title,
+                    subtitle: [req.showTitle, req.episodeName,
+                               req.rule, req.road]
+                        .filter { !$0.isEmpty }
+                        .joined(separator: " · "),
+                    player: playerRef,
+                    streamURL: req.url,
+                    danmakuCount: danmaku.count,
+                    downloadSummary: uploads.totalCount > 0
+                        ? "\(L.t("downloadingCount"))：\(uploads.activeCount) / \(uploads.totalCount)"
+                            + (uploads.overallPercent.map { " · \($0)%" } ?? "")
+                        : nil)
             case .episodes:
                 PlayerEpisodeListView(request: req) { episode in
                     Task { await switchEpisode(episode) }
@@ -749,10 +1083,23 @@ struct PlayerView: View {
     /// Jump to another episode of the same source without
     /// leaving the player.
     private func switchEpisode(_ episode: Episode) async {
-        guard episode.name != req.episodeName,
-              let stream = await Resolver.resolve(
+        guard episode.name != req.episodeName else { return }
+        switchGeneration += 1
+        let generation = switchGeneration
+        resolvingEpisodeName = episode.name
+        resolveFailed = false
+        guard let stream = await Resolver.resolve(
                 episode.url, referer: req.sourceReferer),
-              let url = URL(string: stream) else { return }
+              let url = URL(string: stream) else {
+            guard generation == switchGeneration else { return }
+            resolvingEpisodeName = ""
+            resolveFailed = true
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            if generation == switchGeneration { resolveFailed = false }
+            return
+        }
+        guard generation == switchGeneration else { return }
+        resolvingEpisodeName = 
         let next = PlayRequest(url: url,
                            title: "\(req.showTitle) \(episode.name)",
                            bgmId: req.bgmId,
@@ -850,85 +1197,180 @@ struct PlayerEpisodeListView: View {
     }
 }
 
+/// Video information as value cards (mockup-5). Every card is
+/// always present: a measured value when the source provides
+/// one, otherwise 「此來源未提供」 — never a blank page.
 struct MediaInfoView: View {
     let title: String
+    var subtitle: String = ""
     let player: AVPlayer?
     var streamURL: URL? = nil
+    var danmakuCount: Int? = nil
+    var downloadSummary: String? = nil
     @Environment(\.dismiss) var dismiss
-    @State private var infoText = ""
+    @State private var resolution: String?
+    @State private var codec: String?
+    @State private var bitrate: String?
+    @State private var durationText: String?
+    @State private var fileSize: String?
+    @State private var loading = true
     @State private var audioOptions: [AVMediaSelectionOption] = []
     @State private var subtitleOptions: [AVMediaSelectionOption] = []
 
+    private var cards: [(label: String, value: String?)] {
+        var list: [(String, String?)] = [
+            (L.t("resolution"), resolution),
+            (L.t("codec"), codec),
+            (L.t("bitrate"), bitrate),
+            (L.t("duration"), durationText),
+            (L.t("fileSize"), fileSize),
+        ]
+        if let danmakuCount {
+            list.append((L.t("danmakuCount"),
+                         "\(danmakuCount) \(L.t("countUnit"))"))
+        }
+        if let downloadSummary {
+            list.append((L.t("downloadTasks"), downloadSummary))
+        }
+        return list
+    }
+
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                Text(L.t("mediaInfo")).font(.largeTitle.bold())
-                Text(infoText).font(.headline)
+            VStack(alignment: .leading, spacing: 28) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(L.t("mediaInfo")).font(.largeTitle.bold())
+                    Text(subtitle.isEmpty ? title : subtitle)
+                        .font(.headline)
+                        .foregroundColor(.secondary)
+                    if loading {
+                        HStack(spacing: 16) {
+                            ProgressView()
+                            Text(L.t("loading"))
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
+                LazyVGrid(
+                    columns: [GridItem(.flexible(), spacing: 28),
+                              GridItem(.flexible(), spacing: 28)],
+                    spacing: 28) {
+                    ForEach(Array(cards.enumerated()), id: \.offset) { _, card in
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(card.label)
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
+                            Text(card.value ?? SuzuhanaUIText.notProvided)
+                                .font(.title3.bold())
+                                .foregroundColor(card.value == nil
+                                    ? .secondary : .primary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(28)
+                        .background(
+                            RoundedRectangle(cornerRadius: 20)
+                                .fill(Color.white.opacity(0.08)))
+                    }
+                }
                 if !audioOptions.isEmpty {
-                    Text(L.t("audioTrack")).font(.title3.bold())
-                    ForEach(Array(audioOptions.enumerated()), id: \.offset) { _, opt in
-                        Button(opt.displayName) { select(opt, audible: true) }
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text(L.t("audioTrack")).font(.title3.bold())
+                        ForEach(Array(audioOptions.enumerated()),
+                                id: \.offset) { _, opt in
+                            Button(opt.displayName) {
+                                select(opt, audible: true)
+                            }
+                            .buttonStyle(.card)
+                        }
                     }
                 }
                 if !subtitleOptions.isEmpty {
-                    Text(L.t("subtitleTrack")).font(.title3.bold())
-                    Button(L.t("subtitleOff")) { select(nil, audible: false) }
-                    ForEach(Array(subtitleOptions.enumerated()), id: \.offset) { _, opt in
-                        Button(opt.displayName) { select(opt, audible: false) }
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text(L.t("subtitleTrack")).font(.title3.bold())
+                        Button(L.t("subtitleOff")) {
+                            select(nil, audible: false)
+                        }
+                        .buttonStyle(.card)
+                        ForEach(Array(subtitleOptions.enumerated()),
+                                id: \.offset) { _, opt in
+                            Button(opt.displayName) {
+                                select(opt, audible: false)
+                            }
+                            .buttonStyle(.card)
+                        }
                     }
                 }
-                Button(L.t("close")) { dismiss() }
+                HStack(spacing: 28) {
+                    Button(L.t("close")) { dismiss() }
+                        .buttonStyle(.card)
+                    Button(SuzuhanaUIText.refresh) {
+                        Task { await refresh() }
+                    }
+                    .buttonStyle(.card)
+                    Text(SuzuhanaUIText.menuCloseHint)
+                        .foregroundColor(.secondary)
+                }
+                .focusSection()
             }
-            .padding(48)
+            .padding(64)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .task { await refresh() }
     }
 
     /// Real values from the playing item: presentation size /
-    /// video track natural size, track estimated data rate,
-    /// format-description codec, access-log observed bitrate,
-    /// and (for HLS) the master playlist variant list. Only
-    /// lines that were actually measured are shown.
+    /// video track natural size, track estimated data rates,
+    /// format-description codecs (video / audio), access-log
+    /// observed bitrate, and (for HLS) the master playlist
+    /// variant list. Anything still unknown stays nil and the
+    /// card shows 「此來源未提供」.
     private func refresh() async {
-        var lines = [title]
-        guard let item = player?.currentItem else {
-            infoText = lines.joined(separator: "\n")
-            return
+        loading = true
+        defer { loading = false }
+        guard let item = player?.currentItem else { return }
+        // Tracks may not be loaded yet when the sheet opens
+        // early; ask the asset to load them explicitly.
+        _ = try? await item.asset.loadTracks(withMediaType: .video)
+        _ = try? await item.asset.loadTracks(withMediaType: .audio)
+        var size = item.presentationSize
+        var videoBitrate: Double = 0
+        var audioBitrate: Double = 0
+        var videoCodec = ""
+        var audioCodec = ""
+        var assetTracks = item.tracks.compactMap(\.assetTrack)
+        if assetTracks.isEmpty {
+            assetTracks = item.asset.tracks
         }
-        var resolution = item.presentationSize
-        var bitrate: Double = 0
-        var codec = ""
-        for track in item.tracks {
-            guard let assetTrack = track.assetTrack else { continue }
+        for assetTrack in assetTracks {
+            let trackCodec = assetTrack.formatDescriptions.first.map {
+                Self.codecName(CMFormatDescriptionGetMediaSubType(
+                    $0 as! CMFormatDescription))
+            } ?? ""
             if assetTrack.mediaType == .video {
-                let size = assetTrack.naturalSize
+                let natural = assetTrack.naturalSize
                     .applying(assetTrack.preferredTransform)
-                if abs(size.width) > 0 {
-                    resolution = CGSize(width: abs(size.width),
-                                        height: abs(size.height))
+                if abs(natural.width) > 0 {
+                    size = CGSize(width: abs(natural.width),
+                                  height: abs(natural.height))
                 }
-                bitrate = max(bitrate, Double(assetTrack.estimatedDataRate))
-                for desc in assetTrack.formatDescriptions {
-                    let format = desc as! CMFormatDescription
-                    codec = Self.codecName(
-                        CMFormatDescriptionGetMediaSubType(format))
-                }
+                videoBitrate = max(videoBitrate,
+                                   Double(assetTrack.estimatedDataRate))
+                if videoCodec.isEmpty { videoCodec = trackCodec }
             } else if assetTrack.mediaType == .audio {
-                bitrate = max(bitrate, Double(assetTrack.estimatedDataRate))
+                audioBitrate = max(audioBitrate,
+                                   Double(assetTrack.estimatedDataRate))
+                if audioCodec.isEmpty { audioCodec = trackCodec }
             }
         }
-        if resolution.width > 0 {
-            lines.append("\(L.t("resolution"))：\(Int(resolution.width))×\(Int(resolution.height))")
-        }
-        // Access log: what the player actually received.
+        var totalBitrate = videoBitrate + audioBitrate
+        var transferredMB: Double?
         if let event = item.accessLog()?.events.last {
             if event.observedBitrate > 0 {
-                bitrate = max(bitrate, event.observedBitrate)
+                totalBitrate = max(totalBitrate, event.observedBitrate)
             }
             if event.numberOfBytesTransferred > 0 {
-                let mb = Double(event.numberOfBytesTransferred) / 1_000_000
-                lines.append("\(L.t("fileSize"))：\(String(format: "%.0f", mb)) MB+")
+                transferredMB = Double(event.numberOfBytesTransferred)
+                    / 1_000_000
             }
         }
         // HLS master playlist variants (resolution / bandwidth /
@@ -949,41 +1391,43 @@ struct MediaInfoView: View {
                 }
             }
             if let best {
-                if resolution.width <= 0 {
-                    lines.append("\(L.t("resolution"))：\(best.w)×\(best.h)")
+                if size.width <= 0 {
+                    size = CGSize(width: best.w, height: best.h)
                 }
-                bitrate = max(bitrate, Double(best.bw))
-                if codec.isEmpty, !best.codecs.isEmpty {
-                    codec = best.codecs
+                totalBitrate = max(totalBitrate, Double(best.bw))
+                if videoCodec.isEmpty, !best.codecs.isEmpty {
+                    videoCodec = best.codecs
                 }
             }
         }
-        if !codec.isEmpty {
-            lines.append("\(L.t("codec"))：\(codec)")
+        resolution = size.width > 0
+            ? "\(Int(size.width)) × \(Int(size.height))" : nil
+        let codecParts = [videoCodec, audioCodec].filter { !$0.isEmpty }
+        codec = codecParts.isEmpty ? nil : codecParts.joined(separator: " / ")
+        var duration = CMTimeGetSeconds(item.duration)
+        if !duration.isFinite || duration <= 0 {
+            duration = CMTimeGetSeconds(item.asset.duration)
         }
-        let duration = CMTimeGetSeconds(item.duration)
-        if bitrate > 0 {
-            lines.append("\(L.t("bitrate"))：\(String(format: "%.1f", bitrate / 1_000_000)) Mbps")
-            if duration.isFinite, duration > 0,
-               !lines.contains(where: { $0.hasPrefix(L.t("fileSize")) }) {
-                let mb = bitrate * duration / 8 / 1_000_000
-                lines.append("\(L.t("fileSize"))：≈\(String(format: "%.0f", mb)) MB")
-            }
+        durationText = duration.isFinite && duration > 0
+            ? EpisodeListView.mmss(duration) : nil
+        bitrate = totalBitrate > 0
+            ? String(format: "%.1f Mbps", totalBitrate / 1_000_000) : nil
+        if let transferredMB {
+            fileSize = String(format: "%.0f MB+", transferredMB)
+        } else if totalBitrate > 0, duration.isFinite, duration > 0 {
+            fileSize = String(
+                format: "≈%.0f MB", totalBitrate * duration / 8 / 1_000_000)
+        } else {
+            fileSize = nil
         }
-        if duration.isFinite, duration > 0 {
-            lines.append("\(L.t("duration"))：\(EpisodeListView.mmss(duration))")
-        }
-        if let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: .audible),
-           !group.options.isEmpty {
+        if let group = item.asset.mediaSelectionGroup(
+            forMediaCharacteristic: .audible), !group.options.isEmpty {
             audioOptions = group.options
-            lines.append("\(L.t("audioTrack"))：\(group.options.map(\.displayName).joined(separator: ", "))")
         }
-        if let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: .legible),
-           !group.options.isEmpty {
+        if let group = item.asset.mediaSelectionGroup(
+            forMediaCharacteristic: .legible), !group.options.isEmpty {
             subtitleOptions = group.options
-            lines.append("\(L.t("subtitleTrack"))：\(group.options.map(\.displayName).joined(separator: ", "))")
         }
-        infoText = lines.joined(separator: "\n")
     }
 
     private static func codecName(_ subtype: UInt32) -> String {
@@ -1178,15 +1622,29 @@ struct PlayerControllerView: UIViewControllerRepresentable {
             }
         }
 
+        /// Transport-bar item with a text title (shown as the
+        /// item's label / discoverability title, so icon-only
+        /// buttons are never a guessing game) in the same row
+        /// as every other player control.
+        private func transportAction(
+            title: String, systemImage: String,
+            handler: @escaping () -> Void) -> UIAction {
+            let action = UIAction(
+                title: title,
+                image: UIImage(systemName: systemImage)) { _ in handler() }
+            action.discoverabilityTitle = title
+            return action
+        }
+
         func rebuildTransportItems() {
             guard let vc = viewController else { return }
             var items: [UIMenuElement] = []
             // Skip opening/ending: only present inside the
             // AniSkip interval, in the same transport-bar row.
             if let skip = currentSkip {
-                items.append(UIAction(
+                items.append(transportAction(
                     title: L.t(skip.isOpening ? "skipOpening" : "skipEnding"),
-                    image: UIImage(systemName: "forward.end.fill")) { [weak self] _ in
+                    systemImage: "forward.end.fill") { [weak self] in
                     guard let self, let player = self.player else { return }
                     let target = self.adjustedEnd(skip)
                     player.seek(to: CMTime(seconds: target + 0.5,
@@ -1197,21 +1655,25 @@ struct PlayerControllerView: UIViewControllerRepresentable {
                 })
             }
             if !episodes.isEmpty {
-                items.append(UIAction(title: L.t("episodeList"),
-                                      image: UIImage(systemName: "list.bullet")) { [weak self] _ in
+                items.append(transportAction(
+                    title: L.t("episodeList"),
+                    systemImage: "list.bullet") { [weak self] in
                     self?.presentSheet(.episodes)
                 })
             }
-            items.append(UIAction(title: L.t("mediaInfo"),
-                                  image: UIImage(systemName: "info.circle")) { [weak self] _ in
+            items.append(transportAction(
+                title: L.t("mediaInfo"),
+                systemImage: "info.circle") { [weak self] in
                 self?.presentSheet(.info)
             })
-            items.append(UIAction(title: L.t("danmakuSettings"),
-                                  image: UIImage(systemName: "text.bubble")) { [weak self] _ in
+            items.append(transportAction(
+                title: L.t("danmakuSettings"),
+                systemImage: "text.bubble") { [weak self] in
                 self?.presentSheet(.danmaku)
             })
-            items.append(UIAction(title: L.t("externalSubtitle"),
-                                  image: UIImage(systemName: "captions.bubble")) { [weak self] _ in
+            items.append(transportAction(
+                title: L.t("externalSubtitle"),
+                systemImage: "captions.bubble") { [weak self] in
                 self?.presentSheet(.subtitle)
             })
             let rates: [Double] = [0.75, 1.0, 1.25, 1.5, 2.0]
@@ -1234,7 +1696,7 @@ struct PlayerControllerView: UIViewControllerRepresentable {
                 ("stretch", L.t("aspectStretch")),
             ]
             items.append(UIMenu(
-                title: L.t("aspectRatio"),
+                title: "\(L.t("aspectRatio")) \(gravities.first { $0.0 == videoGravity }?.1 ?? "")",
                 image: UIImage(systemName: "aspectratio"),
                 children: gravities.map { value, label in
                     UIAction(title: label,
@@ -1250,12 +1712,14 @@ struct PlayerControllerView: UIViewControllerRepresentable {
             // The system transport bar cannot report a long press
             // on a custom item, so task management is its own
             // item in the same row.
-            items.append(UIAction(title: L.t("downloadCurrent"),
-                                  image: UIImage(systemName: "arrow.down.circle")) { [weak self] _ in
+            items.append(transportAction(
+                title: L.t("downloadCurrent"),
+                systemImage: "arrow.down.circle") { [weak self] in
                 self?.onDownloadCurrent()
             })
-            items.append(UIAction(title: L.t("downloadTasks"),
-                                  image: UIImage(systemName: "list.bullet.rectangle")) { [weak self] _ in
+            items.append(transportAction(
+                title: L.t("downloadTasks"),
+                systemImage: "list.bullet.rectangle") { [weak self] in
                 self?.presentSheet(.downloads)
             })
             vc.transportBarCustomMenuItems = items
