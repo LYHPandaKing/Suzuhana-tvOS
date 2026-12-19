@@ -253,22 +253,93 @@ enum AnimeLogo {
 /// Actual title logo, slightly larger than the title text,
 /// never focusable; renders nothing (no reserved space)
 /// when the show has no logo.
+///
+/// Clearlogo artwork usually carries wide transparent
+/// margins (verified 2026-12-19, Joshiraku: 800x310 image,
+/// artwork only the middle 540px), and a maxWidth frame
+/// centres the letterboxed image inside the full width, so
+/// both together left big empty gaps either side of the
+/// logo. The image is therefore downloaded, trimmed to its
+/// alpha bounding box, and laid out at its real aspect
+/// ratio with an exact frame: no reserved width, the title
+/// sits right beside the artwork.
 struct AnimeLogoView: View {
     let url: URL?
     var height: CGFloat = 76
     var maxWidth: CGFloat = 320
+    @State private var image: UIImage?
+
+    private static let cache = NSCache<NSURL, UIImage>()
+
     var body: some View {
-        if let url {
-            AsyncImage(url: url) { phase in
-                if let image = phase.image {
-                    image.resizable().scaledToFit()
-                        .frame(maxWidth: maxWidth, maxHeight: height)
-                        .shadow(color: .black.opacity(0.6), radius: 4, y: 2)
-                }
+        Group {
+            if let image, image.size.height > 0 {
+                let aspect = image.size.width / image.size.height
+                let width = min(maxWidth, height * aspect)
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: width, height: width / aspect)
+                    .shadow(color: .black.opacity(0.6), radius: 4, y: 2)
             }
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
         }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+        .task(id: url) { await load() }
+    }
+
+    private func load() async {
+        guard let url else { image = nil; return }
+        if let hit = Self.cache.object(forKey: url as NSURL) {
+            image = hit
+            return
+        }
+        guard let (data, _) = try? await URLSession.shared.data(from: url),
+              let loaded = UIImage(data: data) else { return }
+        let trimmed = await Task.detached(priority: .userInitiated) {
+            Self.trimTransparentMargins(loaded)
+        }.value
+        Self.cache.setObject(trimmed, forKey: url as NSURL)
+        if !Task.isCancelled { image = trimmed }
+    }
+
+    /// Crop away fully transparent margins (alpha bounding
+    /// box, keeping a 2px breathing edge). Logos without an
+    /// alpha channel, or fully opaque / fully transparent
+    /// ones, come back unchanged.
+    private static func trimTransparentMargins(_ image: UIImage) -> UIImage {
+        guard let cg = image.cgImage else { return image }
+        let width = cg.width
+        let height = cg.height
+        guard width > 0, height > 0,
+              let context = CGContext(
+                data: nil, width: width, height: height,
+                bitsPerComponent: 8, bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let pixels = context.data else { return image }
+        context.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+        let bytes = pixels.bindMemory(to: UInt8.self, capacity: width * height * 4)
+        var minX = width, minY = height, maxX = -1, maxY = -1
+        for y in 0..<height {
+            let row = y * width * 4
+            for x in 0..<width where bytes[row + x * 4 + 3] > 8 {
+                if x < minX { minX = x }
+                if x > maxX { maxX = x }
+                if y < minY { minY = y }
+                if y > maxY { maxY = y }
+            }
+        }
+        guard maxX >= minX, maxY >= minY else { return image }
+        let pad = 2
+        let rect = CGRect(
+            x: max(0, minX - pad), y: max(0, minY - pad),
+            width: min(width, maxX + pad + 1) - max(0, minX - pad),
+            height: min(height, maxY + pad + 1) - max(0, minY - pad))
+        guard rect.width < CGFloat(width) || rect.height < CGFloat(height),
+              let cropped = cg.cropping(to: rect) else { return image }
+        return UIImage(cgImage: cropped, scale: image.scale,
+                       orientation: image.imageOrientation)
     }
 }
 
