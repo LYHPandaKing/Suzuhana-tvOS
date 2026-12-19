@@ -178,11 +178,6 @@ enum Net {
         var req = URLRequest(url: u, timeoutInterval: 8)
         req.setValue(ua, forHTTPHeaderField: "User-Agent")
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
-        // Signed-in rule sites (e.g. 次元城): send saved cookie.
-        if headers["Cookie"] == nil,
-           let cookie = RuleLogin.cookieHeader(for: url) {
-            req.setValue(cookie, forHTTPHeaderField: "Cookie")
-        }
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
               (resp as? HTTPURLResponse).map({ (200..<400).contains($0.statusCode) }) ?? true
         else { return nil }
@@ -203,10 +198,6 @@ enum Net {
         req.setValue(ua, forHTTPHeaderField: "User-Agent")
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
-        if headers["Cookie"] == nil,
-           let cookie = RuleLogin.cookieHeader(for: url) {
-            req.setValue(cookie, forHTTPHeaderField: "Cookie")
-        }
         var comps = URLComponents(); comps.queryItems = fields
         req.httpBody = comps.percentEncodedQuery?.data(using: .utf8)
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
@@ -3287,11 +3278,6 @@ struct RulesView: View {
                 Button(L.t("import")) {
                     Task { await rules.importFromURL(importURL) }
                 }.disabled(rules.busy || importURL.isEmpty)
-            }
-            ForEach(rules.all.filter {
-                RuleLogin.loginRules[$0.name] != nil
-            }, id: \.name) { rule in
-                RuleLoginSection(rule: rule)
             }
             Section {
                 Text(L.t("ruleToggles"))
