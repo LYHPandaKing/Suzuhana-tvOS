@@ -859,9 +859,39 @@ struct PlayerView: View {
     @State private var playbackFailed = false
     @State private var switchGeneration = 0
     @State private var reloading = false
+    @State private var confirmCancelDownload = false
     @State private var logoURL: URL?
 
     private var req: PlayRequest { current ?? request }
+
+    /// Active download of THIS episode from THIS source, if
+    /// any (queued / downloading / uploading). Matched by
+    /// stream link, or source + show + episode (+ road when
+    /// both sides name one), so a download started from the
+    /// episode list counts too, not only from the player.
+    private var activeCurrentDownload: DownloadTask? {
+        uploads.tasks.first { task in
+            guard task.isActive else { return false }
+            if !req.stream.isEmpty, task.stream == req.stream {
+                return true
+            }
+            guard (task.sourceName ?? "") == req.rule,
+                  !req.rule.isEmpty else { return false }
+            let sameShow = (task.showTitle ?? "") == req.showTitle
+                || (task.showTitle ?? "").isEmpty
+                || req.showTitle.isEmpty
+            let sameEpisode: Bool
+            if let n = task.episodeNumber, n > 0, req.episode > 0 {
+                sameEpisode = n == req.episode
+            } else {
+                sameEpisode = (task.episodeName ?? "") == req.episodeName
+                    && !req.episodeName.isEmpty
+            }
+            let sameRoad = (task.roadName ?? "") == req.road
+                || (task.roadName ?? "").isEmpty || req.road.isEmpty
+            return sameShow && sameEpisode && sameRoad
+        }
+    }
 
     private func reconvert() {
         let conversion = store.resolvedSubtitleConversion
@@ -899,6 +929,7 @@ struct PlayerView: View {
                 aiEnabled: store.aiSubtitleEnabled,
                 onAIStatus: { aiStatus = $0 },
                 playbackRate: store.playbackRate,
+                currentDownloadActive: activeCurrentDownload != nil,
                 videoGravity: store.videoGravity,
                 sheetContent: { which in AnyView(sheetView(which)) },
                 onRateChange: { store.playbackRate = $0 },
@@ -907,6 +938,13 @@ struct PlayerView: View {
                 onPlaybackFailed: { playbackFailed = true },
                 onGravityChange: { store.videoGravity = $0 },
                 onDownloadCurrent: {
+                    // Already downloading this episode from this
+                    // source: the menu item reads as a red
+                    // "cancel" and asks again before cancelling.
+                    if activeCurrentDownload != nil {
+                        confirmCancelDownload = true
+                        return
+                    }
                     uploads.enqueue(stream: req.stream,
                                     title: "\(req.showTitle) \(req.episodeName)",
                                     referer: req.referer,
@@ -1037,6 +1075,18 @@ struct PlayerView: View {
             }
         }
         .onChange(of: store.subtitleConversion) { _ in reconvert() }
+        .confirmationDialog(
+            L.t("cancelDownloadCurrentConfirm"),
+            isPresented: $confirmCancelDownload,
+            titleVisibility: .visible) {
+            Button(L.t("cancelDownloadCurrent"),
+                   role: .destructive) {
+                if let task = activeCurrentDownload {
+                    uploads.cancel(task.id)
+                }
+            }
+            Button(L.t("no"), role: .cancel) {}
+        }
         .task(id: req.id) {
             danmaku = []
             skipIntervals = []
@@ -1904,6 +1954,7 @@ struct PlayerControllerView: UIViewControllerRepresentable {
     let aiEnabled: Bool
     let onAIStatus: (String) -> Void
     let playbackRate: Double
+    let currentDownloadActive: Bool
     let videoGravity: String
     let sheetContent: (PlayerView.PlayerSheet) -> AnyView
     let onRateChange: (Double) -> Void
@@ -2025,6 +2076,9 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         var onRateChange: (Double) -> Void = { _ in }
         var onGravityChange: (String) -> Void = { _ in }
         var onDownloadCurrent: () -> Void = {}
+        var currentDownloadActive = false
+        /// Value the built transport menu currently shows.
+        var builtDownloadActive: Bool?
         var onProgress: (Double, Double) -> Void = { _, _ in }
 
         func applyPlaybackSettings() {
@@ -2096,10 +2150,14 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         /// as every other player control.
         private func transportAction(
             title: String, systemImage: String,
+            destructive: Bool = false,
             handler: @escaping () -> Void) -> UIAction {
             let action = UIAction(
                 title: title,
-                image: UIImage(systemName: systemImage)) { _ in handler() }
+                image: UIImage(systemName: systemImage),
+                attributes: destructive ? [.destructive] : []) {
+                _ in handler()
+            }
             action.discoverabilityTitle = title
             return action
         }
@@ -2122,11 +2180,12 @@ struct PlayerControllerView: UIViewControllerRepresentable {
                     self.rebuildTransportItems()
                 })
             }
-            // Top level kept to five distinct icons (the old
+            // Top level kept to four distinct icons (the old
             // row had three near-identical speech bubbles and
-            // two list icons): episodes, reload, danmaku
-            // on/off, subtitles, and a More menu holding the
-            // rest with full text labels. Same UIKit row.
+            // two list icons): episodes, danmaku on/off,
+            // subtitles, and a More menu holding the rest
+            // (reload included) with full text labels. Same
+            // UIKit row.
             if !episodes.isEmpty {
                 items.append(transportAction(
                     title: L.t("episodeList"),
@@ -2134,11 +2193,6 @@ struct PlayerControllerView: UIViewControllerRepresentable {
                     self?.presentSheet(.episodes)
                 })
             }
-            items.append(transportAction(
-                title: L.t("reloadStream"),
-                systemImage: "arrow.clockwise.circle") { [weak self] in
-                self?.onReload()
-            })
             items.append(transportAction(
                 title: "\(L.t("danmaku")) \(L.t(danmakuEnabled ? "on" : "off"))",
                 systemImage: danmakuEnabled
@@ -2190,10 +2244,41 @@ struct PlayerControllerView: UIViewControllerRepresentable {
                         self.rebuildTransportItems()
                     }
                 })
+            // Download this episode + download tasks merged
+            // into one Download submenu. While this episode
+            // from this source is downloading, the first item
+            // turns red and reads "cancel download of this
+            // episode" (the handler then asks to confirm).
+            let downloadMenu = UIMenu(
+                title: L.t("download"),
+                image: UIImage(systemName: "arrow.down.to.line"),
+                children: [
+                    transportAction(
+                        title: L.t(currentDownloadActive
+                            ? "cancelDownloadCurrent"
+                            : "downloadCurrent"),
+                        systemImage: currentDownloadActive
+                            ? "xmark.circle" : "arrow.down.to.line",
+                        destructive: currentDownloadActive) {
+                        [weak self] in
+                        self?.onDownloadCurrent()
+                    },
+                    transportAction(
+                        title: L.t("downloadTasks"),
+                        systemImage: "tray.full") { [weak self] in
+                        self?.presentSheet(.downloads)
+                    },
+                ])
             let more = UIMenu(
                 title: L.t("more"),
                 image: UIImage(systemName: "ellipsis.circle"),
                 children: [
+                    transportAction(
+                        title: L.t("reloadStream"),
+                        systemImage: "arrow.clockwise.circle") {
+                        [weak self] in
+                        self?.onReload()
+                    },
                     transportAction(
                         title: L.t("mediaInfo"),
                         systemImage: "info.circle") { [weak self] in
@@ -2206,18 +2291,10 @@ struct PlayerControllerView: UIViewControllerRepresentable {
                     },
                     speedMenu,
                     aspectMenu,
-                    transportAction(
-                        title: L.t("downloadCurrent"),
-                        systemImage: "arrow.down.to.line") { [weak self] in
-                        self?.onDownloadCurrent()
-                    },
-                    transportAction(
-                        title: L.t("downloadTasks"),
-                        systemImage: "tray.full") { [weak self] in
-                        self?.presentSheet(.downloads)
-                    },
+                    downloadMenu,
                 ])
             items.append(more)
+            builtDownloadActive = currentDownloadActive
             vc.transportBarCustomMenuItems = items
         }
 
@@ -2302,6 +2379,7 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         coordinator.danmakuEnabled = settings.enabled
         coordinator.onGravityChange = onGravityChange
         coordinator.onDownloadCurrent = onDownloadCurrent
+        coordinator.currentDownloadActive = currentDownloadActive
         coordinator.onProgress = onProgress
 
         let vc = SuzuhanaPlayerViewController()
@@ -2427,6 +2505,7 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         coordinator.onPlaybackFailed = onPlaybackFailed
         coordinator.onGravityChange = onGravityChange
         coordinator.onDownloadCurrent = onDownloadCurrent
+        coordinator.currentDownloadActive = currentDownloadActive
         coordinator.onProgress = onProgress
         if coordinator.danmakuEnabled != settings.enabled {
             coordinator.danmakuEnabled = settings.enabled
@@ -2436,6 +2515,14 @@ struct PlayerControllerView: UIViewControllerRepresentable {
             || coordinator.videoGravity != videoGravity {
             coordinator.playbackRate = playbackRate
             coordinator.videoGravity = videoGravity
+            coordinator.rebuildTransportItems()
+        }
+        // Download started/finished/cancelled: the Download
+        // submenu label (download vs red cancel) must follow
+        // without waiting for another rebuild trigger, but
+        // rebuilding on every SwiftUI update would disturb
+        // an open menu, so only rebuild on an actual flip.
+        if coordinator.builtDownloadActive != currentDownloadActive {
             coordinator.rebuildTransportItems()
         }
         coordinator.observeCurrentItem()
