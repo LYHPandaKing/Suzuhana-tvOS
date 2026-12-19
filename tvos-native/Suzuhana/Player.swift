@@ -1288,6 +1288,9 @@ struct MediaInfoView: View {
     @State private var loading = true
     @State private var audioOptions: [AVMediaSelectionOption] = []
     @State private var subtitleOptions: [AVMediaSelectionOption] = []
+    @State private var debugRows: [(String, String)] = []
+    @State private var trackRows: [String] = []
+    @State private var errorRows: [String] = []
 
     private var cards: [(label: String, value: String?)] {
         var list: [(String, String?)] = [
@@ -1369,6 +1372,46 @@ struct MediaInfoView: View {
                                 select(opt, audible: false)
                             }
                             .buttonStyle(.card)
+                        }
+                    }
+                }
+                if !debugRows.isEmpty {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text("除錯資訊（AVPlayerItem 元資料）")
+                            .font(.title3.bold())
+                        ForEach(Array(debugRows.enumerated()),
+                                id: \.offset) { _, row in
+                            HStack(alignment: .top, spacing: 24) {
+                                Text(row.0)
+                                    .foregroundColor(.secondary)
+                                    .frame(width: 420, alignment: .leading)
+                                Text(row.1)
+                                    .frame(maxWidth: .infinity,
+                                           alignment: .leading)
+                            }
+                            .font(.body)
+                        }
+                        Text("Safari 網頁檢視器需連接 Mac 開發工具排查，app 內無法開啟；此頁即時顯示 AVPlayerViewController／AVPlayerItem 元資料、存取與錯誤紀錄。")
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                    }
+                }
+                if !trackRows.isEmpty {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text("軌道詳情").font(.title3.bold())
+                        ForEach(Array(trackRows.enumerated()),
+                                id: \.offset) { _, row in
+                            Text(row).font(.body)
+                        }
+                    }
+                }
+                if !errorRows.isEmpty {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text("錯誤紀錄").font(.title3.bold())
+                        ForEach(Array(errorRows.enumerated()),
+                                id: \.offset) { _, row in
+                            Text(row).font(.body)
+                                .foregroundColor(.red)
                         }
                     }
                 }
@@ -1499,6 +1542,148 @@ struct MediaInfoView: View {
         if let group = item.asset.mediaSelectionGroup(
             forMediaCharacteristic: .legible), !group.options.isEmpty {
             subtitleOptions = group.options
+        }
+        collectDebug(item: item, assetTracks: assetTracks)
+    }
+
+    /// AVPlayerViewController / AVPlayerItem debug metadata:
+    /// playback state, buffered/seekable ranges, access log
+    /// (bitrates, bytes, segments, stalls), error log, and
+    /// per-track format descriptions. All measured values.
+    private func collectDebug(item: AVPlayerItem,
+                              assetTracks: [AVAssetTrack]) {
+        var rows: [(String, String)] = []
+        func add(_ label: String, _ value: String) {
+            if !value.isEmpty { rows.append((label, value)) }
+        }
+        let statusText: String
+        switch item.status {
+        case .readyToPlay: statusText = "readyToPlay"
+        case .failed: statusText = "failed"
+        default: statusText = "unknown"
+        }
+        add("項目狀態", statusText)
+        if let err = item.error {
+            add("項目錯誤", "\(err.localizedDescription)")
+        }
+        if let player {
+            let tcs: String
+            switch player.timeControlStatus {
+            case .playing: tcs = "playing"
+            case .paused: tcs = "paused"
+            case .waitingToPlayAtSpecifiedRate:
+                tcs = "waiting（\(player.reasonForWaitingToPlay?.rawValue ?? "-")）"
+            @unknown default: tcs = "-"
+            }
+            add("播放狀態", "\(tcs)・rate \(player.rate)")
+            if player.currentItem?.preferredPeakBitRate ?? 0 > 0 {
+                add("峰值碼率上限", String(
+                    format: "%.1f Mbps",
+                    (player.currentItem?.preferredPeakBitRate ?? 0) / 1_000_000))
+            }
+        }
+        add("可持續播放", item.isPlaybackLikelyToKeepUp ? "是" : "否")
+        add("緩衝", "empty=\(item.isPlaybackBufferEmpty) full=\(item.isPlaybackBufferFull)")
+        let now = CMTimeGetSeconds(item.currentTime())
+        if now.isFinite {
+            add("目前位置", EpisodeListView.mmss(now))
+        }
+        func ranges(_ list: [NSValue]) -> String {
+            list.map { v in
+                let r = v.timeRangeValue
+                let a = CMTimeGetSeconds(r.start)
+                let b = a + CMTimeGetSeconds(r.duration)
+                return String(format: "%.0f–%.0fs", a, b)
+            }.joined(separator: "、")
+        }
+        add("已緩衝範圍", ranges(item.loadedTimeRanges))
+        add("可搜尋範圍", ranges(item.seekableTimeRanges))
+        if let host = streamURL?.host {
+            add("串流主機", host)
+        }
+        if let event = item.accessLog()?.events.last {
+            if event.observedBitrate > 0 {
+                add("實測碼率", String(format: "%.2f Mbps",
+                                       event.observedBitrate / 1_000_000))
+            }
+            if event.indicatedBitrate > 0 {
+                add("指示碼率", String(format: "%.2f Mbps",
+                                       event.indicatedBitrate / 1_000_000))
+            }
+            if event.switchBitrate > 0 {
+                add("切換碼率", String(format: "%.2f Mbps",
+                                       event.switchBitrate / 1_000_000))
+            }
+            if event.numberOfBytesTransferred > 0 {
+                add("已傳輸", String(
+                    format: "%.1f MB",
+                    Double(event.numberOfBytesTransferred) / 1_000_000))
+            }
+            if event.numberOfSegmentsDownloaded > 0 {
+                add("已下載片段", "\(event.numberOfSegmentsDownloaded)")
+            }
+            add("卡頓次數", "\(event.numberOfStalls)")
+            if event.startupTime > 0 {
+                add("啟動時間", String(format: "%.2fs", event.startupTime))
+            }
+            if event.durationWatched > 0 {
+                add("已觀看", String(format: "%.0fs", event.durationWatched))
+            }
+        }
+        let metaCount = item.asset.commonMetadata.count
+            + item.asset.metadata.count
+        add("資產元資料", "\(metaCount) 項")
+        debugRows = rows
+
+        var tracks: [String] = []
+        for t in assetTracks {
+            var parts = ["\(t.mediaType.rawValue) #\(t.trackID)"]
+            if t.mediaType == .video {
+                let n = t.naturalSize.applying(t.preferredTransform)
+                parts.append("\(Int(abs(n.width)))×\(Int(abs(n.height)))")
+                if t.nominalFrameRate > 0 {
+                    parts.append(String(format: "%.2f fps",
+                                        t.nominalFrameRate))
+                }
+            }
+            if t.estimatedDataRate > 0 {
+                parts.append(String(format: "%.2f Mbps",
+                                    Double(t.estimatedDataRate) / 1_000_000))
+            }
+            for fd in t.formatDescriptions {
+                let desc = fd as! CMFormatDescription
+                var codec = Self.codecName(
+                    CMFormatDescriptionGetMediaSubType(desc))
+                if t.mediaType == .video {
+                    let d = CMVideoFormatDescriptionGetDimensions(desc)
+                    if d.width > 0 { codec += " \(d.width)×\(d.height)" }
+                } else if t.mediaType == .audio,
+                          let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc)?.pointee {
+                    codec += " \(Int(asbd.mSampleRate))Hz \(asbd.mChannelsPerFrame)ch"
+                }
+                if !codec.isEmpty { parts.append(codec) }
+            }
+            if !t.isEnabled { parts.append("（未啟用）") }
+            tracks.append(parts.joined(separator: "・"))
+        }
+        if !audioOptions.isEmpty {
+            tracks.append("音軌選項 \(audioOptions.count) 條："
+                + audioOptions.map(\.displayName).joined(separator: "、"))
+        }
+        if !subtitleOptions.isEmpty {
+            tracks.append("字幕軌選項 \(subtitleOptions.count) 條："
+                + subtitleOptions.map(\.displayName).joined(separator: "、"))
+        }
+        trackRows = tracks
+
+        errorRows = (item.errorLog()?.events ?? []).suffix(5).map { e in
+            var line = ""
+            if let date = e.date { line += "\(date) " }
+            line += "[\(e.errorDomain) \(e.errorStatusCode)]"
+            if let comment = e.errorComment, !comment.isEmpty {
+                line += " \(comment)"
+            }
+            return line
         }
     }
 
