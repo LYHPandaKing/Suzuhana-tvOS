@@ -1401,15 +1401,25 @@ final class AppStore: ObservableObject {
         // every call stalled the main thread and made danmaku
         // visibly stutter; write at most every 30 seconds,
         // always on completion.
-        let completing = duration > 0 && seconds >= duration - 10
+        // Completion needs a plausible episode length and a
+        // position genuinely at the end; a bogus short
+        // duration from an unloaded/proxy item must never
+        // mark an episode watched minutes in.
+        let completing = duration >= 180
+            && seconds >= duration - 10
+            && seconds >= duration * 0.85
         let persist = completing
             || Date().timeIntervalSince(lastProgressPersist) >= 30
         if persist { lastProgressPersist = Date() }
         suspendSave = !persist
         defer { suspendSave = false }
         let key = Self.progressKey(bgmId: bgmId, episodeName: episodeName)
-        if duration > 0 { progressDurations[key] = duration }
-        if duration > 0 && seconds > duration - 30 {
+        if duration > 0 {
+            progressDurations[key] = max(
+                progressDurations[key] ?? 0, duration)
+        }
+        if duration >= 180 && seconds > duration - 30
+            && seconds >= duration * 0.85 {
             progress[key] = nil
             progressDurations[key] = nil
         } else if seconds > 5 {
@@ -1423,7 +1433,7 @@ final class AppStore: ObservableObject {
         // Leaving within the last 10 seconds counts as having
         // completed the episode: mark it (shown for every
         // source) and sync to Bangumi.
-        if duration > 0 && seconds >= duration - 10 {
+        if completing {
             let number = Episode.parseNumber(episodeName)
             if number > 0 && !isWatched(bgmId: bgmId, episodeNumber: number) {
                 markWatched(bgmId: bgmId, episodeNumber: number)
@@ -2738,11 +2748,21 @@ struct DetailView: View {
                             Text(shown.title).font(.largeTitle.bold())
                         }
                         .task(id: "\(shown.id)-\(L.lang.rawValue)-\(shown.titleRomaji ?? "")-\(shown.titleJa ?? "")") {
-                            logoURL = await AnimeLogo.fetch(
-                                bgmId: shown.id,
-                                titles: [shown.name, shown.titleJa,
-                                         shown.titleRomaji, shown.titleEn]
-                                    .compactMap { $0 } + aliasTitles)
+                            // Retry: one transient failure must
+                            // not leave the page logoless.
+                            for attempt in 0..<3 {
+                                if attempt > 0 {
+                                    try? await Task.sleep(
+                                        nanoseconds: 3_000_000_000)
+                                }
+                                if Task.isCancelled { return }
+                                logoURL = await AnimeLogo.fetch(
+                                    bgmId: shown.id,
+                                    titles: [shown.name, shown.titleJa,
+                                             shown.titleRomaji, shown.titleEn]
+                                        .compactMap { $0 } + aliasTitles)
+                                if logoURL != nil { return }
+                            }
                         }
                         if shown.name != shown.title {
                             Text(shown.name).font(.title3).foregroundColor(.secondary)

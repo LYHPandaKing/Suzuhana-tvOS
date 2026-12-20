@@ -411,6 +411,17 @@ enum LookupCache {
         return (value, expiry > Date().timeIntervalSince1970)
     }
 
+    static func remove(_ key: String, entry: String) {
+        var values = (UserDefaults.standard.dictionary(forKey: key)
+                      as? [String: String]) ?? [:]
+        var expiries = (UserDefaults.standard.dictionary(forKey: key + "Expiry")
+                        as? [String: Double]) ?? [:]
+        values[entry] = nil
+        expiries[entry] = nil
+        UserDefaults.standard.set(values, forKey: key)
+        UserDefaults.standard.set(expiries, forKey: key + "Expiry")
+    }
+
     static func write(_ key: String, entry: String, value: String,
                       ttl: TimeInterval) {
         var values = (UserDefaults.standard.dictionary(forKey: key)
@@ -635,15 +646,36 @@ enum AniSkip {
         return await skipTimes(malId: mal, episode: episode)
     }
 
+    /// True only when the logo URL actually downloads as an
+    /// image right now.
+    static func logoImageLoads(_ urlString: String) async -> Bool {
+        guard let url = URL(string: urlString),
+              FeatureNet.isPublicHTTPS(url) else { return false }
+        var request = URLRequest(url: url, timeoutInterval: 15)
+        request.setValue(Net.ua, forHTTPHeaderField: "User-Agent")
+        guard let (data, response) = await FeatureNet.fetch(
+                request, maxBytes: 5_000_000),
+              (200..<300).contains(response.statusCode),
+              UIImage(data: data) != nil else { return false }
+        return true
+    }
+
     static func fetchLogo(bgmId: Int, titles: [String]) async -> URL? {
         // V3: V2 entries were poisoned by the exact-match-only
         // regression below (a week-long negative cache for
         // shows whose logo exists), so they must not be read.
-        let cacheKey = "logoCacheV5"
+        let cacheKey = "logoCacheV6"
         let entryKey = "\(bgmId)-\(L.lang.rawValue)-\(AnimeLogo.tmdbKey == nil ? 0 : 1)\(AnimeLogo.fanartKey == nil ? 0 : 1)"
         if bgmId > 0, let hit = LookupCache.read(cacheKey, entry: entryKey),
-           hit.fresh {
-            return hit.value.isEmpty ? nil : URL(string: hit.value)
+           hit.fresh, !hit.value.isEmpty {
+            // A cached URL that no longer loads must not be
+            // trusted for 90 days: that is how the logo
+            // stayed missing across builds. Verify, and drop
+            // the entry if it is dead.
+            if await Self.logoImageLoads(hit.value) {
+                return URL(string: hit.value)
+            }
+            LookupCache.remove(cacheKey, entry: entryKey)
         }
         var uniqueQueries: [String] = []
         for title in titles {
@@ -688,7 +720,6 @@ enum AniSkip {
         // skip the wrong seconds; a logo only decorates.
         var kitsuId: String?
         var containmentId: String?
-        var topHitId: String?
         for query in uniqueQueries where kitsuId == nil {
             let (obj, reachable) = await FeatureNet.json(
                 "https://kitsu.io/api/edge/anime?filter%5Btext%5D=\(FeatureNet.enc(query))&page%5Blimit%5D=5",
@@ -704,7 +735,6 @@ enum AniSkip {
                 else { return nil }
                 return id
             }
-            if topHitId == nil { topHitId = validId(data[0]) }
             if let pick = data.first(where: {
                 FeatureNet.exactTitleMatch(
                     candidates: AniSkip.kitsuTitles($0),
@@ -727,7 +757,10 @@ enum AniSkip {
                 }).flatMap(validId)
             }
         }
-        kitsuId = kitsuId ?? containmentId ?? topHitId
+        // No top-hit fallback: Kitsu's first result for a
+        // Chinese wording is an unrelated show, and caching
+        // its (missing/dead) logo poisoned the real one.
+        kitsuId = kitsuId ?? containmentId
         // Fallback chain when Kitsu has nothing (e.g. only
         // Chinese wording and Bangumi unreachable): Jikan
         // title search -> mal_id -> ani.zip mappings by
@@ -751,7 +784,7 @@ enum AniSkip {
                     titles += (entry["title_synonyms"] as? [String]) ?? []
                     return FeatureNet.exactTitleMatch(
                         candidates: titles, queries: uniqueQueries)
-                }) ?? data.first,
+                }),
                    let mal = pick["mal_id"] as? Int, mal > 0 {
                     malIdForLogo = mal
                 }
@@ -829,6 +862,10 @@ enum AniSkip {
         if let candidate = found,
            let url = URL(string: candidate),
            !FeatureNet.isPublicHTTPS(url) {
+            found = nil
+        }
+        if let candidate = found,
+           !(await Self.logoImageLoads(candidate)) {
             found = nil
         }
         if bgmId > 0 {

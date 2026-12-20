@@ -115,6 +115,17 @@ final class ProxyStreamLoader: NSObject,
     private var tasks: [ObjectIdentifier: Task<Void, Never>] = [:]
     private var contentLength: Int64?
     private var contentType: String?
+    /// Loading requests AVFoundation has cancelled. Finishing
+    /// or responding to one after cancellation can crash in
+    /// AVKit, and the check-then-finish race is real when the
+    /// player is dismissed mid-download (return to the
+    /// episode list, app dies about a second later).
+    private var cancelledIDs: Set<ObjectIdentifier> = []
+    private let stateLock = NSLock()
+    private func isCancelled(_ id: ObjectIdentifier) -> Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return cancelledIDs.contains(id)
+    }
 
     private init(url: URL, referer: String?) {
         originalURL = url
@@ -165,7 +176,12 @@ final class ProxyStreamLoader: NSObject,
         let task = Task { [weak self] in
             guard let self else { return }
             await self.serve(loadingRequest)
-            self.queue.async { self.tasks[id] = nil }
+            self.queue.async {
+                self.tasks[id] = nil
+                self.stateLock.lock()
+                self.cancelledIDs.remove(id)
+                self.stateLock.unlock()
+            }
         }
         tasks[id] = task
         return true
@@ -176,27 +192,32 @@ final class ProxyStreamLoader: NSObject,
         didCancel loadingRequest: AVAssetResourceLoadingRequest
     ) {
         let id = ObjectIdentifier(loadingRequest)
+        stateLock.lock()
+        cancelledIDs.insert(id)
+        stateLock.unlock()
         tasks[id]?.cancel()
         tasks[id] = nil
-        // serve() checks Task.isCancelled before finishing;
-        // finishing a cancelled request can crash in AVKit.
+        // serve() checks isCancelled before responding /
+        // finishing; touching a cancelled request can crash
+        // in AVKit.
     }
 
     private func serve(
         _ loadingRequest: AVAssetResourceLoadingRequest
     ) async {
+        let id = ObjectIdentifier(loadingRequest)
         do {
             if loadingRequest.contentInformationRequest != nil {
                 try await fillContentInfo(loadingRequest)
             }
             if let dataRequest = loadingRequest.dataRequest {
-                try await fillData(dataRequest)
+                try await fillData(dataRequest, id: id)
             }
-            if !Task.isCancelled {
+            if !Task.isCancelled, !isCancelled(id) {
                 loadingRequest.finishLoading()
             }
         } catch {
-            if !Task.isCancelled {
+            if !Task.isCancelled, !isCancelled(id) {
                 loadingRequest.finishLoading(with: error)
             }
         }
@@ -232,7 +253,8 @@ final class ProxyStreamLoader: NSObject,
     }
 
     private func fillData(
-        _ dataRequest: AVAssetResourceLoadingDataRequest
+        _ dataRequest: AVAssetResourceLoadingDataRequest,
+        id: ObjectIdentifier
     ) async throws {
         var offset = max(0, dataRequest.requestedOffset)
         if dataRequest.currentOffset > offset {
@@ -272,10 +294,17 @@ final class ProxyStreamLoader: NSObject,
                 // would corrupt playback.
                 throw URLError(.badServerResponse)
             }
-            if Task.isCancelled { return }
-            dataRequest.respond(with: data)
-            offset += Int64(data.count)
-            if Int64(data.count) < last - (offset - Int64(data.count)) + 1 {
+            if Task.isCancelled || isCancelled(id) { return }
+            // Never hand over more than was asked for in this
+            // chunk: a server that ignores Range at offset 0
+            // returns the whole file, and responding with
+            // hundreds of MB at once can crash / OOM.
+            let wanted = Int(last - offset + 1)
+            let slice = data.count > wanted
+                ? data.prefix(wanted) : data
+            dataRequest.respond(with: slice)
+            offset += Int64(slice.count)
+            if Int64(slice.count) < Int64(wanted) {
                 break
             }
         }
@@ -1160,12 +1189,14 @@ struct PlayerView: View {
         else { return }
         let seconds = CMTimeGetSeconds(player.currentTime())
         guard seconds.isFinite, seconds > 0 else { return }
-        var duration = CMTimeGetSeconds(
-            player.currentItem?.duration ?? .zero)
-        if !duration.isFinite || duration <= 0 { duration = 0 }
+        // Duration 0 here on purpose: an untrusted duration
+        // at exit (proxy MP4 reporting a short bogus length)
+        // marked episodes completed minutes in. The periodic
+        // tick saves the stable duration; exit only needs
+        // the position.
         store.saveProgress(bgmId: req.bgmId,
                            episodeName: req.episodeName,
-                           seconds: seconds, duration: duration)
+                           seconds: seconds, duration: 0)
         // saveProgress throttles persistence; reassigning the
         // dictionaries forces their didSet save right now.
         store.progress = store.progress
@@ -1356,11 +1387,19 @@ struct PlayerView: View {
                             radius: 12, x: 0, y: 4))
             .padding(.leading, 48).padding(.top, 36)
             .task(id: "\(req.bgmId)-\(L.lang.rawValue)") {
-                logoURL = await AnimeLogo.fetch(
-                    bgmId: req.bgmId,
-                    titles: [req.japaneseTitle, req.romajiTitle,
-                             req.englishTitle]
-                        + req.aliasTitles + [req.showTitle])
+                for attempt in 0..<3 {
+                    if attempt > 0 {
+                        try? await Task.sleep(
+                            nanoseconds: 3_000_000_000)
+                    }
+                    if Task.isCancelled { return }
+                    logoURL = await AnimeLogo.fetch(
+                        bgmId: req.bgmId,
+                        titles: [req.japaneseTitle, req.romajiTitle,
+                                 req.englishTitle]
+                            + req.aliasTitles + [req.showTitle])
+                    if logoURL != nil { return }
+                }
             }
             .allowsHitTesting(false)
             // Fade together with the built-in floating UI.
@@ -2365,6 +2404,32 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         /// position until the seek lands (or the guard lapses).
         var resumeTarget: Double?
         var resumeGuardUntil: Date?
+        /// Duration only counts once the same value (±2 s)
+        /// has been seen for at least 10 s. A proxy MP4 with
+        /// moov at the end can report a bogus short duration
+        /// early on; trusting it marked an episode watched
+        /// at 3:00 of 24:00 (position >= duration - 10).
+        private var durationCandidate: Double = 0
+        private var durationCandidateSince = Date.distantPast
+        private(set) var stableDuration: Double = 0
+        func noteDuration(_ value: Double) -> Double {
+            guard value.isFinite, value > 0 else {
+                return stableDuration
+            }
+            if abs(value - durationCandidate) <= 2 {
+                if Date().timeIntervalSince(durationCandidateSince) >= 10 {
+                    stableDuration = value
+                }
+            } else {
+                durationCandidate = value
+                durationCandidateSince = Date()
+                if stableDuration > 0,
+                   abs(value - stableDuration) > 30 {
+                    stableDuration = 0
+                }
+            }
+            return stableDuration
+        }
 
         func applyPlaybackSettings() {
             guard let player, let vc = viewController else { return }
@@ -2771,12 +2836,13 @@ struct PlayerControllerView: UIViewControllerRepresentable {
                     resumeBlocked = true
                 }
             }
+            let rawDuration = CMTimeGetSeconds(
+                player.currentItem?.duration ?? .zero)
+            let trustedDuration = noteDuration(rawDuration)
             tickCount += 1
             if tickCount % 10 == 0 {
                 if !resumeBlocked {
-                    let duration = CMTimeGetSeconds(
-                        player.currentItem?.duration ?? .zero)
-                    onProgress(seconds, duration.isFinite ? duration : 0)
+                    onProgress(seconds, trustedDuration)
                 }
             }
             // Skip button appears/disappears with the interval.
@@ -3051,10 +3117,8 @@ struct PlayerControllerView: UIViewControllerRepresentable {
             let seconds = CMTimeGetSeconds(player.currentTime())
             if seconds.isFinite, seconds > 0,
                coordinator.resumeTarget == nil {
-                let duration = CMTimeGetSeconds(
-                    player.currentItem?.duration ?? .zero)
                 coordinator.onProgress(
-                    seconds, duration.isFinite ? duration : 0)
+                    seconds, coordinator.stableDuration)
             }
         }
         if let observer = coordinator.timeObserver {
@@ -3067,7 +3131,20 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         coordinator.aiExtractor?.detach()
         coordinator.endBoost()
         coordinator.player?.pause()
-        coordinator.player?.replaceCurrentItem(with: nil)
+        // Keep the player/item (and its proxy resource
+        // loader) alive briefly after dismissal so in-flight
+        // loading requests are cancelled by AVFoundation
+        // instead of the item deallocating under them,
+        // which crashed about a second after returning to
+        // the episode list.
+        if let player = coordinator.player {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                player.replaceCurrentItem(with: nil)
+            }
+        }
+        coordinator.player = nil
+        coordinator.overlay?.removeFromSuperview()
+        coordinator.overlay = nil
     }
 }
 
@@ -3079,7 +3156,8 @@ struct PlayerControllerView: UIViewControllerRepresentable {
 /// same floating UI. There is no public API for transport-bar
 /// visibility, so it is tracked from remote presses plus an
 /// auto-hide timer matching the system behaviour.
-final class SuzuhanaPlayerViewController: AVPlayerViewController {
+final class SuzuhanaPlayerViewController: AVPlayerViewController,
+    UIGestureRecognizerDelegate {
     var onMenuExit: (() -> Void)?
     var onControlsVisibility: ((Bool) -> Void)?
     var onBoostStart: (() -> Void)?
@@ -3092,6 +3170,72 @@ final class SuzuhanaPlayerViewController: AVPlayerViewController {
     private var boostPending: DispatchWorkItem?
     private var boostTouchStart: CGPoint?
     private var boostTouchActive = false
+    private var pressDown = false
+    private var boostRecognizer: UILongPressGestureRecognizer?
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        // AVPlayerViewController's own subviews / recognizers
+        // swallow the remote's indirect touches, so the
+        // subclass touchesBegan below often never fires and
+        // touch-boost did nothing. A long-press recognizer on
+        // the controller's view receives the resting finger
+        // regardless; it must not cancel touches or block the
+        // system's own recognizers (focus / scrub / click).
+        let recognizer = UILongPressGestureRecognizer(
+            target: self, action: #selector(boostGesture(_:)))
+        recognizer.minimumPressDuration = 0.35
+        // Indirect-touch locations map the small touch
+        // surface onto the whole screen, so a resting finger
+        // drifts hundreds of points; a tight movement limit
+        // cancelled the boost before it started.
+        recognizer.allowableMovement = 1_000
+        recognizer.cancelsTouchesInView = false
+        recognizer.delegate = self
+        view.addGestureRecognizer(recognizer)
+        boostRecognizer = recognizer
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
+    ) -> Bool { true }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldReceive touch: UITouch
+    ) -> Bool {
+        touch.type == .indirect
+    }
+
+    @objc private func boostGesture(
+        _ recognizer: UILongPressGestureRecognizer) {
+        switch recognizer.state {
+        case .began:
+            guard presentedViewController == nil, !pressDown,
+                  player?.rate ?? 0 > 0 else { return }
+            cancelBoostPending()
+            boostTouchActive = true
+            onBoostStart?()
+        case .changed:
+            // A real swipe (focus / scrub) ends the boost;
+            // small resting drift does not.
+            let translation = recognizer.location(in: view)
+            if let start = boostTouchStart {
+                let dx = translation.x - start.x
+                let dy = translation.y - start.y
+                if (dx * dx + dy * dy).squareRoot() > 700 {
+                    endBoostTouch()
+                }
+            } else {
+                boostTouchStart = translation
+            }
+        case .ended, .cancelled, .failed:
+            endBoostTouch()
+        default:
+            break
+        }
+    }
 
     private func cancelBoostPending() {
         boostPending?.cancel()
@@ -3152,6 +3296,7 @@ final class SuzuhanaPlayerViewController: AVPlayerViewController {
     }
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        pressDown = true
         // Any real press (click / arrows / menu) is not a
         // light rest: cancel/end the boost first.
         endBoostTouch()
@@ -3178,12 +3323,22 @@ final class SuzuhanaPlayerViewController: AVPlayerViewController {
         super.pressesBegan(presses, with: event)
     }
 
+    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        pressDown = false
+        super.pressesEnded(presses, with: event)
+    }
+    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        pressDown = false
+        super.pressesCancelled(presses, with: event)
+    }
+
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         noteInteraction()
         super.touchesBegan(touches, with: event)
-        guard presentedViewController == nil,
+        guard presentedViewController == nil, !pressDown,
               player?.rate ?? 0 > 0,
-              let touch = touches.first else { return }
+              let touch = touches.first,
+              touch.type == .indirect else { return }
         cancelBoostPending()
         boostTouchStart = touch.location(in: view)
         let work = DispatchWorkItem { [weak self] in
@@ -3206,8 +3361,8 @@ final class SuzuhanaPlayerViewController: AVPlayerViewController {
         let distance = (dx * dx + dy * dy).squareRoot()
         // A swipe is focus/scrub navigation, not a rest.
         if boostTouchActive {
-            if distance > 140 { endBoostTouch() }
-        } else if distance > 60 {
+            if distance > 700 { endBoostTouch() }
+        } else if distance > 400 {
             cancelBoostPending()
         }
     }
