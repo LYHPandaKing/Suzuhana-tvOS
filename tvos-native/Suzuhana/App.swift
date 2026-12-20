@@ -2857,11 +2857,6 @@ struct DetailView: View {
                                 if logoURL != nil { return }
                             }
                         }
-                        if logoURL == nil && !logoDebug.isEmpty {
-                            Text("Logo：\(logoDebug)")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
                         if shown.name != shown.title {
                             Text(shown.name).font(.title3).foregroundColor(.secondary)
                         }

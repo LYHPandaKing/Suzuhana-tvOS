@@ -678,8 +678,19 @@ enum AniSkip {
         let entryKey = "\(bgmId)-\(L.lang.rawValue)-\(AnimeLogo.tmdbKey == nil ? 0 : 1)\(AnimeLogo.fanartKey == nil ? 0 : 1)"
         var cache = (UserDefaults.standard.dictionary(forKey: cacheKey)
                      as? [String: String]) ?? [:]
-        if bgmId > 0, let hit = cache[entryKey], !hit.isEmpty {
-            return URL(string: hit)
+        if bgmId > 0, let hit = cache[entryKey], !hit.isEmpty,
+           let hitURL = URL(string: hit) {
+            // A cached URL whose image no longer loads must
+            // not leave the page logoless forever (the detail
+            // page showed no logo and no debug line, because
+            // the URL was "found" but the image never
+            // rendered). Verify + preload; evict if dead.
+            if await AnimeLogoView.preload(hitURL) {
+                AnimeLogo.debugLog = "快取 Clearlogo OK"
+                return hitURL
+            }
+            cache[entryKey] = nil
+            UserDefaults.standard.set(cache, forKey: cacheKey)
         }
         var queries: [String] = []
         for title in titles {
@@ -761,11 +772,22 @@ enum AniSkip {
                     : "Kitsu \(kitsuId) Clearlogo OK"
             }
         }
-        if bgmId > 0, let found {
-            cache[entryKey] = found
-            UserDefaults.standard.set(cache, forKey: cacheKey)
+        // Only hand back a URL whose image actually loaded
+        // (and is now in the view cache, so it renders
+        // synchronously). Returning an unverified URL is how
+        // the logo stayed missing with no debug trace.
+        if let found, let url = URL(string: found),
+           await AnimeLogoView.preload(url) {
+            if bgmId > 0 {
+                cache[entryKey] = found
+                UserDefaults.standard.set(cache, forKey: cacheKey)
+            }
+            return url
         }
-        return found.flatMap(URL.init(string:))
+        if found != nil {
+            AnimeLogo.debugLog = "Clearlogo 圖載入失敗"
+        }
+        return nil
     }
 }
 
@@ -792,6 +814,10 @@ struct AnimeLogoView: View {
 
     var body: some View {
         Group {
+            // Always-present placeholder: a Group whose
+            // content is empty while the URL loads may never
+            // attach .task, so the image load never ran.
+            Color.clear.frame(width: 0, height: 0)
             if let image, image.size.height > 0 {
                 let aspect = image.size.width / image.size.height
                 let width = min(maxWidth, height * aspect)
@@ -807,20 +833,39 @@ struct AnimeLogoView: View {
         .task(id: url) { await load() }
     }
 
+    /// Download + trim + cache; true when the image is
+    /// ready to render synchronously from cache.
+    @discardableResult
+    static func preload(_ url: URL) async -> Bool {
+        if cache.object(forKey: url as NSURL) != nil { return true }
+        for attempt in 0..<3 {
+            if attempt > 0 {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+            }
+            guard let (data, response) = try? await URLSession.shared
+                    .data(from: url),
+                  (response as? HTTPURLResponse).map({
+                      (200..<300).contains($0.statusCode)
+                  }) ?? true,
+                  let loaded = UIImage(data: data) else { continue }
+            let trimmed = await Task.detached(priority: .userInitiated) {
+                Self.trimTransparentMargins(loaded)
+            }.value
+            cache.setObject(trimmed, forKey: url as NSURL)
+            return true
+        }
+        return false
+    }
+
     private func load() async {
         guard let url else { image = nil; return }
         if let hit = Self.cache.object(forKey: url as NSURL) {
             image = hit
             return
         }
-        // Original plain load, as when the logo worked.
-        guard let (data, _) = try? await URLSession.shared.data(from: url),
-              let loaded = UIImage(data: data) else { return }
-        let trimmed = await Task.detached(priority: .userInitiated) {
-            Self.trimTransparentMargins(loaded)
-        }.value
-        Self.cache.setObject(trimmed, forKey: url as NSURL)
-        if !Task.isCancelled { image = trimmed }
+        if await Self.preload(url), !Task.isCancelled {
+            image = Self.cache.object(forKey: url as NSURL)
+        }
     }
 
     /// Reject decompression bombs before decoding: the byte

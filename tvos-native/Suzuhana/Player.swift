@@ -127,6 +127,39 @@ final class ProxyStreamLoader: NSObject,
         return cancelledIDs.contains(id)
     }
 
+    /// Run `body` on the resource-loader queue. didCancel is
+    /// delivered on this same queue, so a respond/finish
+    /// executed here can never interleave with cancellation:
+    /// the check-then-respond race on the Task executor is
+    /// what crashed AVKit about a second after leaving the
+    /// player while a range download was in flight.
+    private func onLoaderQueue(
+        _ id: ObjectIdentifier, _ body: () -> Void) {
+        queue.sync {
+            if !isCancelled(id) { body() }
+        }
+    }
+
+    /// Stop every in-flight range fetch. Called when the
+    /// player is torn down or the item is replaced, so no
+    /// serve task can respond to a request whose asset is
+    /// being deallocated.
+    func cancelAll() {
+        stateLock.lock()
+        let pending = Array(tasks.values)
+        tasks = [:]
+        stateLock.unlock()
+        pending.forEach { $0.cancel() }
+    }
+
+    static func cancel(item: AVPlayerItem?) {
+        guard let item,
+              let loader = objc_getAssociatedObject(
+                item, &ProxyStreamLoader.assocKey)
+                as? ProxyStreamLoader else { return }
+        loader.cancelAll()
+    }
+
     private init(url: URL, referer: String?) {
         originalURL = url
         self.referer = referer
@@ -177,13 +210,13 @@ final class ProxyStreamLoader: NSObject,
             guard let self else { return }
             await self.serve(loadingRequest)
             self.queue.async {
-                self.tasks[id] = nil
                 self.stateLock.lock()
+                self.tasks[id] = nil
                 self.cancelledIDs.remove(id)
                 self.stateLock.unlock()
             }
         }
-        tasks[id] = task
+        stateLock.lock(); tasks[id] = task; stateLock.unlock()
         return true
     }
 
@@ -195,8 +228,10 @@ final class ProxyStreamLoader: NSObject,
         stateLock.lock()
         cancelledIDs.insert(id)
         stateLock.unlock()
-        tasks[id]?.cancel()
-        tasks[id] = nil
+        stateLock.lock()
+        let pending = tasks.removeValue(forKey: id)
+        stateLock.unlock()
+        pending?.cancel()
         // serve() checks isCancelled before responding /
         // finishing; touching a cancelled request can crash
         // in AVKit.
@@ -213,12 +248,14 @@ final class ProxyStreamLoader: NSObject,
             if let dataRequest = loadingRequest.dataRequest {
                 try await fillData(dataRequest, id: id)
             }
-            if !Task.isCancelled, !isCancelled(id) {
-                loadingRequest.finishLoading()
+            if !Task.isCancelled {
+                onLoaderQueue(id) { loadingRequest.finishLoading() }
             }
         } catch {
-            if !Task.isCancelled, !isCancelled(id) {
-                loadingRequest.finishLoading(with: error)
+            if !Task.isCancelled {
+                onLoaderQueue(id) {
+                    loadingRequest.finishLoading(with: error)
+                }
             }
         }
     }
@@ -227,8 +264,10 @@ final class ProxyStreamLoader: NSObject,
         _ loadingRequest: AVAssetResourceLoadingRequest
     ) async throws {
         if contentLength == nil {
+            var probe = request(range: "bytes=0-0")
+            probe.httpMethod = "HEAD"
             let (_, response) = try await URLSession.shared
-                .data(for: request(range: "bytes=0-0"))
+                .data(for: probe)
             guard let http = response as? HTTPURLResponse,
                   (200..<300).contains(http.statusCode)
             else { throw URLError(.badServerResponse) }
@@ -264,8 +303,10 @@ final class ProxyStreamLoader: NSObject,
         if dataRequest.requestsAllDataToEndOfResource {
             if contentLength == nil {
                 // Learn the length first (range probe).
+                var probe = request(range: "bytes=0-0")
+                probe.httpMethod = "HEAD"
                 let (_, response) = try await URLSession.shared
-                    .data(for: request(range: "bytes=0-0"))
+                    .data(for: probe)
                 if let http = response as? HTTPURLResponse,
                    let range = http.value(
                        forHTTPHeaderField: "Content-Range"),
@@ -294,7 +335,7 @@ final class ProxyStreamLoader: NSObject,
                 // would corrupt playback.
                 throw URLError(.badServerResponse)
             }
-            if Task.isCancelled || isCancelled(id) { return }
+            if Task.isCancelled { return }
             // Never hand over more than was asked for in this
             // chunk: a server that ignores Range at offset 0
             // returns the whole file, and responding with
@@ -302,7 +343,12 @@ final class ProxyStreamLoader: NSObject,
             let wanted = Int(last - offset + 1)
             let slice = data.count > wanted
                 ? data.prefix(wanted) : data
-            dataRequest.respond(with: slice)
+            var delivered = false
+            onLoaderQueue(id) {
+                dataRequest.respond(with: slice)
+                delivered = true
+            }
+            if !delivered { return }
             offset += Int64(slice.count)
             if Int64(slice.count) < Int64(wanted) {
                 break
@@ -1159,7 +1205,6 @@ struct PlayerView: View {
     @State private var showDebugInfo = false
     /// Effective rate while touch-boosting (nil = not boosting).
     @State private var boostRateShown: Double?
-    @State private var touchDebug = ""
     @State private var logoDebug = ""
     @State private var debugRows: [(String, String)] = []
     @State private var debugError = ""
@@ -1279,7 +1324,6 @@ struct PlayerView: View {
                 onBoostChange: { active, rate in
                     boostRateShown = active ? rate : nil
                 },
-                onTouchDebug: { touchDebug = $0 },
                 onPlaybackFailed: { playbackFailed = true },
                 onGravityChange: { store.videoGravity = $0 },
                 onDownloadCurrent: {
@@ -1465,17 +1509,6 @@ struct PlayerView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity,
                            alignment: .top)
                     .padding(.top, 40)
-                    .allowsHitTesting(false)
-            }
-            if !touchDebug.isEmpty {
-                Text(touchDebug)
-                    .font(.system(size: 20, weight: .medium))
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 20).padding(.vertical, 10)
-                    .background(Capsule().fill(Color.black.opacity(0.55)))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity,
-                           alignment: .bottomLeading)
-                    .padding(.leading, 48).padding(.bottom, 120)
                     .allowsHitTesting(false)
             }
             if !resolvingEpisodeName.isEmpty || resolveFailed || playbackFailed {
@@ -1762,6 +1795,7 @@ struct PlayerView: View {
             guard remaining() > 12 else { break }
             let candidate = StreamAsset.make(
                 url: url, referer: assetReferer, variant: variant)
+            ProxyStreamLoader.cancel(item: probe.currentItem)
             probe.replaceCurrentItem(with: candidate)
             if await StreamAsset.waitReady(
                 candidate, timeout: min(10, remaining() - 10)) {
@@ -2200,7 +2234,6 @@ struct PlayerControllerView: UIViewControllerRepresentable {
     let onReload: () -> Void
     let onToggleDebugInfo: () -> Void
     let onBoostChange: (Bool, Double) -> Void
-    let onTouchDebug: (String) -> Void
     let onPlaybackFailed: () -> Void
     let onGravityChange: (String) -> Void
     let onDownloadCurrent: () -> Void
@@ -2243,7 +2276,6 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         var playbackRate: Double = 1.0
         var touchBoostRate: Double = 2.0
         var onBoostChange: (Bool, Double) -> Void = { _, _ in }
-        var onTouchDebug: (String) -> Void = { _ in }
         /// Finger resting on the touch surface: playback (and
         /// danmaku, which is drawn from player.currentTime, so
         /// it advances in lock-step) runs at the boost rate
@@ -2295,6 +2327,7 @@ struct PlayerControllerView: UIViewControllerRepresentable {
             let next = StreamAsset.make(
                 url: streamURL, referer: streamReferer,
                 variant: headerVariant)
+            ProxyStreamLoader.cancel(item: player.currentItem)
             player.replaceCurrentItem(with: next)
             observeCurrentItem()
             if position > 5 {
@@ -2900,7 +2933,6 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         coordinator.playbackRate = playbackRate
         coordinator.touchBoostRate = touchBoostRate
         coordinator.onBoostChange = onBoostChange
-        coordinator.onTouchDebug = onTouchDebug
         coordinator.language = language
         coordinator.videoGravity = videoGravity
         coordinator.sheetContent = sheetContent
@@ -2930,9 +2962,6 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         }
         vc.onBoostEnd = { [weak coordinator] in
             coordinator?.endBoost()
-        }
-        vc.onTouchDebug = { [weak coordinator] in
-            coordinator?.onTouchDebug($0)
         }
         vc.player = player
         vc.showsPlaybackControls = true
@@ -3103,7 +3132,6 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         coordinator.playbackRate = playbackRate
         coordinator.touchBoostRate = touchBoostRate
         coordinator.onBoostChange = onBoostChange
-        coordinator.onTouchDebug = onTouchDebug
         coordinator.videoGravity = videoGravity
         if coordinator.language != language {
             coordinator.language = language
@@ -3127,9 +3155,6 @@ struct PlayerControllerView: UIViewControllerRepresentable {
             }
             vc.onBoostEnd = { [weak coordinator] in
                 coordinator?.endBoost()
-            }
-            vc.onTouchDebug = { [weak coordinator] in
-                coordinator?.onTouchDebug($0)
             }
         }
     }
@@ -3156,6 +3181,8 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         coordinator.aiExtractor?.detach()
         coordinator.endBoost()
         coordinator.player?.pause()
+        ProxyStreamLoader.cancel(
+            item: coordinator.player?.currentItem)
         // Keep the player/item (and its proxy resource
         // loader) alive briefly after dismissal so in-flight
         // loading requests are cancelled by AVFoundation
@@ -3164,6 +3191,7 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         // the episode list.
         if let player = coordinator.player {
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                ProxyStreamLoader.cancel(item: player.currentItem)
                 player.replaceCurrentItem(with: nil)
             }
         }
@@ -3187,7 +3215,6 @@ final class SuzuhanaPlayerViewController: AVPlayerViewController,
     var onControlsVisibility: ((Bool) -> Void)?
     var onBoostStart: (() -> Void)?
     var onBoostEnd: (() -> Void)?
-    var onTouchDebug: ((String) -> Void)?
     /// Resting-finger detection: a touch that stays put for
     /// a short delay with no press and no swipe is a light
     /// rest on the touch surface. Swipes (focus/scrub) and
@@ -3253,11 +3280,9 @@ final class SuzuhanaPlayerViewController: AVPlayerViewController,
         // slightly begins a pan; report it so the user can see
         // whether indirect touches reach the player at all.
         if recognizer.state == .began {
-            onTouchDebug?("觸控：偵測到輕觸（pan）")
         } else if recognizer.state == .ended
                     || recognizer.state == .cancelled {
             if !boostTouchActive {
-                onTouchDebug?("觸控：放開")
             }
         }
     }
@@ -3278,7 +3303,6 @@ final class SuzuhanaPlayerViewController: AVPlayerViewController,
         _ recognizer: UILongPressGestureRecognizer) {
         switch recognizer.state {
         case .began:
-            onTouchDebug?("觸控：輕觸加速觸發")
             guard !boostTouchActive,
                   presentedViewController == nil, !pressDown,
                   player?.rate ?? 0 > 0 else { return }
@@ -3299,7 +3323,6 @@ final class SuzuhanaPlayerViewController: AVPlayerViewController,
                 boostTouchStart = translation
             }
         case .ended, .cancelled, .failed:
-            onTouchDebug?("觸控：放開，回復速度")
             endBoostTouch()
         default:
             break
@@ -3402,7 +3425,6 @@ final class SuzuhanaPlayerViewController: AVPlayerViewController,
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        onTouchDebug?("觸控：touchesBegan \(touches.first?.type == .indirect ? "indirect" : "other")")
         noteInteraction()
         super.touchesBegan(touches, with: event)
         guard presentedViewController == nil, !pressDown,
