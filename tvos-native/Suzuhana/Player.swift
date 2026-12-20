@@ -2,16 +2,73 @@ import SwiftUI
 import AVKit
 import UIKit
 
-/// Stream asset WITH headers. AVPlayerItem(url:) sent no
-/// Referer/User-Agent, so re-resolved signed links that check
-/// them failed (🚫) even though the page resolver succeeded.
+/// Stream asset header variants, tried in order until one
+/// becomes ready. Sending headers unconditionally broke
+/// giriGiriLove (build #80+): its episode link IS the m3u8,
+/// so the "referer" handed in was the stream URL itself,
+/// and the CDN's hotlink check rejects a Referer that is
+/// the .m3u8 (or any non-page) instead of the embedding
+/// page. Before headers were added the same link played.
+/// Other sources do need the episode page as Referer, so
+/// neither "always headers" nor "never headers" is right:
+/// variant 0 is the sane primary (page referer + UA, or a
+/// plain item when there is no usable page referer), and
+/// the player / reload probe fall through the rest on
+/// failure instead of showing 🚫.
 enum StreamAsset {
-    static func make(url: URL, referer: String) -> AVPlayerItem {
-        var headers = ["User-Agent": Net.ua]
-        if !referer.isEmpty { headers["Referer"] = referer }
-        let asset = AVURLAsset(url: url, options: [
-            "AVURLAssetHTTPHeaderFieldsKey": headers])
-        return AVPlayerItem(asset: asset)
+    static let variantCount = 4
+
+    /// A referer is only usable when it is a page, never
+    /// the media URL itself.
+    static func usableReferer(_ referer: String,
+                              url: URL) -> String? {
+        let ref = referer.trimmingCharacters(in: .whitespaces)
+        guard !ref.isEmpty, ref != url.absoluteString,
+              !Resolver.isMedia(ref),
+              let parsed = URL(string: ref),
+              parsed.scheme?.lowercased() == "http"
+                || parsed.scheme?.lowercased() == "https",
+              parsed.host != nil else { return nil }
+        return ref
+    }
+
+    static func make(url: URL, referer: String,
+                     variant: Int = 0) -> AVPlayerItem {
+        let page = usableReferer(referer, url: url)
+        func item(_ headers: [String: String]) -> AVPlayerItem {
+            if headers.isEmpty { return AVPlayerItem(url: url) }
+            let asset = AVURLAsset(url: url, options: [
+                "AVURLAssetHTTPHeaderFieldsKey": headers])
+            return AVPlayerItem(asset: asset)
+        }
+        switch variant {
+        case 1:
+            // Plain, unless variant 0 already was plain
+            // (no usable page referer), then UA only.
+            return page == nil
+                ? item(["User-Agent": Net.ua]) : item([:])
+        case 2:
+            return page == nil
+                ? item(["Referer": "\(url.scheme ?? "https")://\(url.host ?? "")/"])
+                : item(["User-Agent": Net.ua])
+        case 3:
+            // Origin-only referer (scheme://host/) for CDNs
+            // that whitelist the site origin but reject the
+            // full page URL / query.
+            let originSource = page.flatMap(URL.init(string:)) ?? url
+            if let scheme = originSource.scheme,
+               let host = originSource.host {
+                return item(["User-Agent": Net.ua,
+                             "Referer": "\(scheme)://\(host)/"])
+            }
+            return item([:])
+        default:
+            if let page {
+                return item(["User-Agent": Net.ua,
+                             "Referer": page])
+            }
+            return item([:])
+        }
     }
     /// Wait until ready (or failed/timeout) WITHOUT touching
     /// the currently playing item.
@@ -1428,15 +1485,30 @@ struct PlayerView: View {
         let assetReferer = fresh.referer.isEmpty
             ? fresh.episode.url : fresh.referer
         guard remaining() > 12 else { await fail(); return }
-        let item = StreamAsset.make(url: url, referer: assetReferer)
-        let probe = AVPlayer(playerItem: item)
+        // Probe header variants in order: a variant the CDN
+        // rejects fails fast, the next one may play. Only a
+        // verified-ready item is swapped in.
+        var item: AVPlayerItem?
+        let probe = AVPlayer()
         probe.isMuted = true
-        let ready = await StreamAsset.waitReady(
-            item, timeout: min(20, remaining() - 10))
+        for variant in 0..<StreamAsset.variantCount {
+            guard remaining() > 12 else { break }
+            let candidate = StreamAsset.make(
+                url: url, referer: assetReferer, variant: variant)
+            probe.replaceCurrentItem(with: candidate)
+            if await StreamAsset.waitReady(
+                candidate, timeout: min(10, remaining() - 10)) {
+                item = candidate
+                break
+            }
+            guard generation == switchGeneration else {
+                probe.replaceCurrentItem(with: nil); return
+            }
+        }
         guard generation == switchGeneration else {
             probe.replaceCurrentItem(with: nil); return
         }
-        guard ready else {
+        guard let item else {
             probe.replaceCurrentItem(with: nil)
             await fail(); return
         }
@@ -1791,10 +1863,14 @@ enum DebugInfoSnapshot {
         ]
         var error = ""
         if let err = item.error {
-            error = err.localizedDescription
-        } else if let e = item.errorLog()?.events.last {
-            error = "[\(e.errorDomain) \(e.errorStatusCode)]"
+            let ns = err as NSError
+            error = "\(err.localizedDescription)"
+                + " [\(ns.domain) \(ns.code)]"
+        }
+        if let e = item.errorLog()?.events.last {
+            let log = "[\(e.errorDomain) \(e.errorStatusCode)]"
                 + (e.errorComment.map { " \($0)" } ?? "")
+            error = error.isEmpty ? log : "\(error) \(log)"
         }
         return (rows, error)
     }
@@ -1888,6 +1964,47 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         var itemObservers: [NSKeyValueObservation] = []
         var notificationObservers: [NSObjectProtocol] = []
         weak var observedItem: AVPlayerItem?
+        /// Header-variant fallback for the current stream:
+        /// on failure the next variant is swapped in at the
+        /// same position before any 🚫 prompt is shown.
+        var streamURL: URL?
+        var streamReferer = ""
+        var headerVariant = 0
+        var fallbackPosition: Double = 0
+
+        func tryNextHeaderVariant(failedItem: AVPlayerItem) -> Bool {
+            guard let player, let streamURL,
+                  player.currentItem === failedItem,
+                  headerVariant + 1 < StreamAsset.variantCount
+            else { return false }
+            headerVariant += 1
+            let position = resumeTarget ?? fallbackPosition
+            let next = StreamAsset.make(
+                url: streamURL, referer: streamReferer,
+                variant: headerVariant)
+            player.replaceCurrentItem(with: next)
+            observeCurrentItem()
+            if position > 5 {
+                resumeTarget = position
+                resumeGuardUntil = Date().addingTimeInterval(45)
+                Task { @MainActor [weak self] in
+                    guard await StreamAsset.waitReady(next, timeout: 20),
+                          self?.player?.currentItem === next
+                    else { return }
+                    _ = await next.seek(
+                        to: CMTime(seconds: position,
+                                   preferredTimescale: 600),
+                        toleranceBefore: CMTime(seconds: 2,
+                                                preferredTimescale: 600),
+                        toleranceAfter: CMTime(seconds: 2,
+                                               preferredTimescale: 600))
+                    self?.player?.play()
+                }
+            } else {
+                player.play()
+            }
+            return true
+        }
 
         /// (Re)attach failure observers to the player's
         /// current item; in-place reload swaps the item
@@ -1905,7 +2022,11 @@ struct PlayerControllerView: UIViewControllerRepresentable {
                     [weak self] item, _ in
                     if item.status == .failed {
                         DispatchQueue.main.async {
-                            self?.onPlaybackFailed()
+                            guard let self else { return }
+                            if !self.tryNextHeaderVariant(
+                                failedItem: item) {
+                                self.onPlaybackFailed()
+                            }
                         }
                     }
                 }
@@ -1914,7 +2035,17 @@ struct PlayerControllerView: UIViewControllerRepresentable {
                 NotificationCenter.default.addObserver(
                     forName: .AVPlayerItemFailedToPlayToEndTime,
                     object: item, queue: .main) { [weak self] _ in
-                    self?.onPlaybackFailed()
+                    guard let self else { return }
+                    // Only fall through header variants when
+                    // playback never really started; a failure
+                    // deep into the episode is the reload
+                    // prompt's job, at the saved position.
+                    let seconds = CMTimeGetSeconds(item.currentTime())
+                    if seconds.isFinite, seconds < 5,
+                       self.tryNextHeaderVariant(failedItem: item) {
+                        return
+                    }
+                    self.onPlaybackFailed()
                 }
             ]
         }
@@ -2438,6 +2569,11 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         coordinator.currentDownloadActive = currentDownloadActive
         coordinator.onProgress = onProgress
 
+        coordinator.streamURL = request.url
+        coordinator.streamReferer = request.referer.isEmpty
+            ? request.episodePageURL : request.referer
+        coordinator.headerVariant = 0
+        coordinator.fallbackPosition = request.resumeTime
         let vc = SuzuhanaPlayerViewController()
         vc.onMenuExit = onMenuExit
         vc.onControlsVisibility = onControlsVisibility
@@ -2525,8 +2661,13 @@ struct PlayerControllerView: UIViewControllerRepresentable {
             Task { @MainActor [weak coordinator] in
                 guard await StreamAsset.waitReady(item, timeout: 25)
                 else {
-                    coordinator?.resumeTarget = nil
-                    coordinator?.resumeGuardUntil = nil
+                    // A header-variant fallback may have swapped
+                    // in a new item that still needs this resume
+                    // target; only clear when ours is current.
+                    if coordinator?.player?.currentItem === item {
+                        coordinator?.resumeTarget = nil
+                        coordinator?.resumeGuardUntil = nil
+                    }
                     return
                 }
                 // A shorter cut than the saved position was
@@ -2607,6 +2748,13 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         if coordinator.language != language {
             coordinator.language = language
             coordinator.rebuildTransportItems(force: true)
+        }
+        if coordinator.streamURL != request.url {
+            coordinator.streamURL = request.url
+            coordinator.streamReferer = request.referer.isEmpty
+                ? request.episodePageURL : request.referer
+            coordinator.headerVariant = 0
+            coordinator.fallbackPosition = request.resumeTime
         }
         coordinator.refreshTransportState()
         coordinator.observeCurrentItem()
