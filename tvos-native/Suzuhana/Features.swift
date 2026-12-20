@@ -637,7 +637,7 @@ enum AniSkip {
         // V3: V2 entries were poisoned by the exact-match-only
         // regression below (a week-long negative cache for
         // shows whose logo exists), so they must not be read.
-        let cacheKey = "logoCacheV4"
+        let cacheKey = "logoCacheV5"
         let entryKey = "\(bgmId)-\(L.lang.rawValue)-\(AnimeLogo.tmdbKey == nil ? 0 : 1)\(AnimeLogo.fanartKey == nil ? 0 : 1)"
         if bgmId > 0, let hit = LookupCache.read(cacheKey, entry: entryKey),
            hit.fresh {
@@ -658,10 +658,12 @@ enum AniSkip {
         // search returns nothing for those, and the empty
         // result was negative-cached. Ask Bangumi for the
         // original name and put it first.
+        var sawFailureEarly = false
         if bgmId > 0 {
-            let (bgmObj, _) = await FeatureNet.json(
+            let (bgmObj, bgmReachable) = await FeatureNet.json(
                 "https://api.bgm.tv/v0/subjects/\(bgmId)",
-                headers: ["User-Agent": "Suzuhana/1.0"])
+                headers: ["User-Agent": "Suzuhana/1.0 (tvOS)"])
+            if !bgmReachable { sawFailureEarly = true }
             if let bgm = bgmObj as? [String: Any],
                let original = bgm["name"] as? String,
                original.count >= 2,
@@ -671,7 +673,7 @@ enum AniSkip {
         }
         var found: String?
         var sawResponse = false
-        var sawFailure = false
+        var sawFailure = sawFailureEarly
         // Resolve the Kitsu id. Exact (normalised) title match
         // across every known wording wins, then a containment
         // match, then Kitsu's own top hit for the first query
@@ -724,9 +726,40 @@ enum AniSkip {
             }
         }
         kitsuId = kitsuId ?? containmentId ?? topHitId
-        if let kitsuId {
-            let (mapObj, mapReachable) = await FeatureNet.json(
-                "https://api.ani.zip/mappings?kitsu_id=\(kitsuId)")
+        // Fallback chain when Kitsu has nothing (e.g. only
+        // Chinese wording and Bangumi unreachable): Jikan
+        // title search -> mal_id -> ani.zip mappings by
+        // mal_id (verified live: mappings?mal_id=12679
+        // returns the same Clearlogo).
+        var malIdForLogo: Int?
+        if kitsuId == nil {
+            for query in uniqueQueries where malIdForLogo == nil {
+                let (obj, reachable) = await FeatureNet.json(
+                    "https://api.jikan.moe/v4/anime?q=\(FeatureNet.enc(query))&limit=5")
+                sawResponse = sawResponse || reachable
+                sawFailure = sawFailure || !reachable
+                guard let obj = obj as? [String: Any],
+                      let data = obj["data"] as? [[String: Any]]
+                else { continue }
+                if let pick = data.first(where: { entry in
+                    var titles = [entry["title"] as? String,
+                                  entry["title_english"] as? String,
+                                  entry["title_japanese"] as? String]
+                        .compactMap { $0 }
+                    titles += (entry["title_synonyms"] as? [String]) ?? []
+                    return FeatureNet.exactTitleMatch(
+                        candidates: titles, queries: uniqueQueries)
+                }) ?? data.first,
+                   let mal = pick["mal_id"] as? Int, mal > 0 {
+                    malIdForLogo = mal
+                }
+            }
+        }
+        if kitsuId != nil || malIdForLogo != nil {
+            let mappingURL = kitsuId.map {
+                "https://api.ani.zip/mappings?kitsu_id=\($0)"
+            } ?? "https://api.ani.zip/mappings?mal_id=\(malIdForLogo ?? 0)"
+            let (mapObj, mapReachable) = await FeatureNet.json(mappingURL)
             sawResponse = sawResponse || mapReachable
             sawFailure = sawFailure || !mapReachable
             if let map = mapObj as? [String: Any] {
@@ -800,10 +833,13 @@ enum AniSkip {
             if let found {
                 LookupCache.write(cacheKey, entry: entryKey, value: found,
                                   ttl: LookupCache.positiveTTL)
-            } else if sawResponse && !sawFailure {
-                LookupCache.write(cacheKey, entry: entryKey, value: "",
-                                  ttl: LookupCache.negativeTTL)
             }
+            // Never negative-cache a logo: a transient
+            // Bangumi/Kitsu failure (or a record whose
+            // original name was missing that day) poisoned
+            // the cache for a week and the logo simply
+            // never appeared. Re-asking is cheap.
+            _ = sawResponse; _ = sawFailure
         }
         return found.flatMap(URL.init(string:))
     }

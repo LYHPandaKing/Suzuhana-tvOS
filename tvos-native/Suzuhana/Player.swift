@@ -1959,8 +1959,13 @@ enum DebugInfoSnapshot {
                     guard CFGetTypeID(raw as CFTypeRef)
                             == CMFormatDescriptionGetTypeID()
                     else { return nil }
+                    // Bitcast the CFTypeRef (a pointer), never
+                    // the Any existential itself: bitcasting
+                    // Any reinterprets its container and
+                    // crashes/garbage-reads on device.
                     let fd = unsafeBitCast(
-                        raw, to: CMFormatDescription.self)
+                        raw as CFTypeRef,
+                        to: CMFormatDescription.self)
                     return codecName(
                         CMFormatDescriptionGetMediaSubType(fd))
                 } ?? ""
@@ -1980,7 +1985,8 @@ enum DebugInfoSnapshot {
                    CFGetTypeID(raw as CFTypeRef)
                        == CMFormatDescriptionGetTypeID(),
                    let fd = unsafeBitCast(
-                       raw, to: CMFormatDescription.self) as CMFormatDescription?,
+                       raw as CFTypeRef,
+                       to: CMFormatDescription.self) as CMFormatDescription?,
                    let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(
                        fd)?.pointee,
                    asbd.mSampleRate > 0 {

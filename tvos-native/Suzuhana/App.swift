@@ -3830,7 +3830,9 @@ struct EpisodeListView: View {
     }
 
     static func mmss(_ seconds: Double) -> String {
-        let total = Int(seconds)
+        // Clamp: Int(hugeFinite) traps.
+        let total = Int(min(max(seconds.isFinite ? seconds : 0, 0),
+                            359_999))
         return String(format: "%d:%02d", total / 60, total % 60)
     }
 
