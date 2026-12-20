@@ -661,191 +661,85 @@ enum AniSkip {
     }
 
     static func fetchLogo(bgmId: Int, titles: [String]) async -> URL? {
-        // V3: V2 entries were poisoned by the exact-match-only
-        // regression below (a week-long negative cache for
-        // shows whose logo exists), so they must not be read.
-        let cacheKey = "logoCacheV6"
+        // Restored original method (build #73-#75, when the
+        // logo demonstrably appeared): query Kitsu by the
+        // Japanese title, take the exact ja/en title match or
+        // simply the first result, then ani.zip Clearlogo,
+        // all over plain Net.json / URLSession. The audit-era
+        // strict exact matching, containment rules, bounded
+        // fetcher, public-host checks and negative caching
+        // are what made the logo disappear; do not re-add
+        // them. Only positive results are cached, under a
+        // fresh key so no poisoned entry is ever read.
+        let cacheKey = "logoCacheOriginal"
         let entryKey = "\(bgmId)-\(L.lang.rawValue)-\(AnimeLogo.tmdbKey == nil ? 0 : 1)\(AnimeLogo.fanartKey == nil ? 0 : 1)"
-        if bgmId > 0, let hit = LookupCache.read(cacheKey, entry: entryKey),
-           hit.fresh, !hit.value.isEmpty {
-            // A cached URL that no longer loads must not be
-            // trusted for 90 days: that is how the logo
-            // stayed missing across builds. Verify, and drop
-            // the entry if it is dead.
-            if await Self.logoImageLoads(hit.value) {
-                return URL(string: hit.value)
-            }
-            LookupCache.remove(cacheKey, entry: entryKey)
+        var cache = (UserDefaults.standard.dictionary(forKey: cacheKey)
+                     as? [String: String]) ?? [:]
+        if bgmId > 0, let hit = cache[entryKey], !hit.isEmpty {
+            return URL(string: hit)
         }
-        var uniqueQueries: [String] = []
+        var queries: [String] = []
         for title in titles {
             let query = title.trimmingCharacters(in: .whitespaces)
-            if query.count >= 2 && !uniqueQueries.contains(query) {
-                uniqueQueries.append(query)
-            }
-        }
-        uniqueQueries = Array(uniqueQueries.prefix(8))
-        // The wording that actually matches Kitsu is often
-        // Bangumi's original name (kana, e.g. じょしらく),
-        // which stale history/favourite records may not
-        // carry: their titles are all Chinese, Kitsu text
-        // search returns nothing for those, and the empty
-        // result was negative-cached. Ask Bangumi for the
-        // original name and put it first.
-        var sawFailureEarly = false
-        if bgmId > 0 {
-            let (bgmObj, bgmReachable) = await FeatureNet.json(
-                "https://api.bgm.tv/v0/subjects/\(bgmId)",
-                headers: ["User-Agent": "Suzuhana/1.0 (tvOS)"])
-            if !bgmReachable { sawFailureEarly = true }
-            if let bgm = bgmObj as? [String: Any],
-               let original = bgm["name"] as? String,
-               original.count >= 2,
-               !uniqueQueries.contains(original) {
-                uniqueQueries.insert(original, at: 0)
+            if !query.isEmpty && !queries.contains(query) {
+                queries.append(query)
             }
         }
         var found: String?
-        var sawResponse = false
-        var sawFailure = sawFailureEarly
-        // Resolve the Kitsu id. Exact (normalised) title match
-        // across every known wording wins, then a containment
-        // match, then Kitsu's own top hit for the first query
-        // that returned anything. Exact-only matching (the
-        // build #87-#90 audit change) silently dropped most
-        // logos: Bangumi's Japanese title is kanji while
-        // Kitsu's ja_jp is kana for many shows, and the
-        // localised Chinese title matches nothing on Kitsu.
-        // AniSkip keeps exact-only, where a wrong show would
-        // skip the wrong seconds; a logo only decorates.
-        var kitsuId: String?
-        var containmentId: String?
-        for query in uniqueQueries where kitsuId == nil {
-            let (obj, reachable) = await FeatureNet.json(
-                "https://kitsu.io/api/edge/anime?filter%5Btext%5D=\(FeatureNet.enc(query))&page%5Blimit%5D=5",
-                headers: ["Accept": "application/vnd.api+json"])
-            sawResponse = sawResponse || reachable
-            sawFailure = sawFailure || !reachable
-            guard let obj = obj as? [String: Any],
+        for query in queries where found == nil {
+            guard let obj = await Net.json(
+                "https://kitsu.io/api/edge/anime?filter%5Btext%5D=\(Net.enc(query))&page%5Blimit%5D=5",
+                headers: ["Accept": "application/vnd.api+json"]) as? [String: Any],
                   let data = obj["data"] as? [[String: Any]],
                   !data.isEmpty else { continue }
-            func validId(_ entry: [String: Any]) -> String? {
-                guard let id = entry["id"] as? String,
-                      !id.isEmpty, id.allSatisfy({ $0.isNumber })
-                else { return nil }
-                return id
-            }
-            if let pick = data.first(where: {
-                FeatureNet.exactTitleMatch(
-                    candidates: AniSkip.kitsuTitles($0),
-                    queries: uniqueQueries)
-            }) {
-                kitsuId = validId(pick)
-                continue
-            }
-            if containmentId == nil {
-                let wanted = uniqueQueries
-                    .map(FeatureNet.normalizedTitle)
-                    .filter { $0.count >= 4 }
-                containmentId = data.first(where: { entry in
-                    AniSkip.kitsuTitles(entry).contains { candidate in
-                        let norm = FeatureNet.normalizedTitle(candidate)
-                        return norm.count >= 4 && wanted.contains {
-                            norm.contains($0) || $0.contains(norm)
-                        }
-                    }
-                }).flatMap(validId)
-            }
-        }
-        // No top-hit fallback: Kitsu's first result for a
-        // Chinese wording is an unrelated show, and caching
-        // its (missing/dead) logo poisoned the real one.
-        kitsuId = kitsuId ?? containmentId
-        // Fallback chain when Kitsu has nothing (e.g. only
-        // Chinese wording and Bangumi unreachable): Jikan
-        // title search -> mal_id -> ani.zip mappings by
-        // mal_id (verified live: mappings?mal_id=12679
-        // returns the same Clearlogo).
-        var malIdForLogo: Int?
-        if kitsuId == nil {
-            for query in uniqueQueries where malIdForLogo == nil {
-                let (obj, reachable) = await FeatureNet.json(
-                    "https://api.jikan.moe/v4/anime?q=\(FeatureNet.enc(query))&limit=5")
-                sawResponse = sawResponse || reachable
-                sawFailure = sawFailure || !reachable
-                guard let obj = obj as? [String: Any],
-                      let data = obj["data"] as? [[String: Any]]
-                else { continue }
-                if let pick = data.first(where: { entry in
-                    var titles = [entry["title"] as? String,
-                                  entry["title_english"] as? String,
-                                  entry["title_japanese"] as? String]
-                        .compactMap { $0 }
-                    titles += (entry["title_synonyms"] as? [String]) ?? []
-                    return FeatureNet.exactTitleMatch(
-                        candidates: titles, queries: uniqueQueries)
-                }),
-                   let mal = pick["mal_id"] as? Int, mal > 0 {
-                    malIdForLogo = mal
-                }
-            }
-        }
-        if kitsuId != nil || malIdForLogo != nil {
-            let mappingURL = kitsuId.map {
-                "https://api.ani.zip/mappings?kitsu_id=\($0)"
-            } ?? "https://api.ani.zip/mappings?mal_id=\(malIdForLogo ?? 0)"
-            let (mapObj, mapReachable) = await FeatureNet.json(mappingURL)
-            sawResponse = sawResponse || mapReachable
-            sawFailure = sawFailure || !mapReachable
-            if let map = mapObj as? [String: Any] {
+            let pick = data.first { entry in
+                let titles = (entry["attributes"] as? [String: Any])?["titles"]
+                    as? [String: Any]
+                return (titles?["ja_jp"] as? String) == query
+                    || (titles?["en_jp"] as? String) == query
+                    || (titles?["en"] as? String) == query
+            } ?? data[0]
+            guard let kitsuId = pick["id"] as? String,
+                  let map = await Net.json(
+                    "https://api.ani.zip/mappings?kitsu_id=\(kitsuId)")
+                    as? [String: Any] else { continue }
             let mappings = map["mappings"] as? [String: Any] ?? [:]
-            // Language-specific logo via optional TMDB key. The
-            // key goes only to api.themoviedb.org (fixed host).
-            let tmdbId: String = (mappings["themoviedb_id"] as? String)
-                ?? (mappings["themoviedb_id"] as? Int).map(String.init) ?? ""
+            // Language-specific logo via optional TMDB key.
             if found == nil, let key = AnimeLogo.tmdbKey,
-               !tmdbId.isEmpty, tmdbId.allSatisfy({ $0.isNumber }) {
-                let (imgsObj, imgsReachable) = await FeatureNet.json(
-                    "https://api.themoviedb.org/3/tv/\(tmdbId)/images?api_key=\(FeatureNet.enc(key))&include_image_language=zh,en,ja,null")
-                sawResponse = sawResponse || imgsReachable
-                sawFailure = sawFailure || !imgsReachable
-                if let imgs = imgsObj as? [String: Any],
-                   let logos = imgs["logos"] as? [[String: Any]] {
-                    for lang in AnimeLogo.langPrefs + [""] {
-                        let pool = logos.filter {
-                            (($0["iso_639_1"] as? String) ?? "") == lang
-                        }.sorted {
-                            (($0["vote_average"] as? NSNumber)?.doubleValue ?? 0)
-                                > (($1["vote_average"] as? NSNumber)?.doubleValue ?? 0)
-                        }
-                        if let path = pool.first?["file_path"] as? String,
-                           path.hasPrefix("/"), !path.contains("..") {
-                            found = "https://image.tmdb.org/t/p/w500\(path)"
-                            break
-                        }
+               let tmdbId = (mappings["themoviedb_id"] as? String)
+                ?? (mappings["themoviedb_id"] as? Int).map(String.init),
+               let imgs = await Net.json(
+                "https://api.themoviedb.org/3/tv/\(tmdbId)/images?api_key=\(key)&include_image_language=zh,en,ja,null")
+                as? [String: Any],
+               let logos = imgs["logos"] as? [[String: Any]] {
+                for lang in AnimeLogo.langPrefs + [""] {
+                    let pool = logos.filter {
+                        (($0["iso_639_1"] as? String) ?? "") == lang
+                    }.sorted {
+                        (($0["vote_average"] as? NSNumber)?.doubleValue ?? 0)
+                            > (($1["vote_average"] as? NSNumber)?.doubleValue ?? 0)
+                    }
+                    if let path = pool.first?["file_path"] as? String {
+                        found = "https://image.tmdb.org/t/p/w500\(path)"
+                        break
                     }
                 }
             }
             // Language-specific logo via optional fanart.tv key.
-            // The key goes only to webservice.fanart.tv.
             if found == nil, let key = AnimeLogo.fanartKey,
                let tvdbId = (mappings["thetvdb_id"] as? Int).map(String.init)
                 ?? (mappings["thetvdb_id"] as? String),
-               !tvdbId.isEmpty, tvdbId.allSatisfy({ $0.isNumber }) {
-                let (artObj, artReachable) = await FeatureNet.json(
-                    "https://webservice.fanart.tv/v3/tv/\(tvdbId)?api_key=\(FeatureNet.enc(key))")
-                sawResponse = sawResponse || artReachable
-                sawFailure = sawFailure || !artReachable
-                if let art = artObj as? [String: Any] {
-                    let logos = ((art["hdtvlogo"] as? [[String: Any]]) ?? [])
-                        + ((art["clearlogo"] as? [[String: Any]]) ?? [])
-                    for lang in AnimeLogo.langPrefs + [""] {
-                        if let hit = logos.first(where: {
-                            (($0["lang"] as? String) ?? "") == lang
-                        }), let url = hit["url"] as? String {
-                            found = url
-                            break
-                        }
+               let art = await Net.json(
+                "https://webservice.fanart.tv/v3/tv/\(tvdbId)?api_key=\(key)")
+                as? [String: Any] {
+                let logos = ((art["hdtvlogo"] as? [[String: Any]]) ?? [])
+                    + ((art["clearlogo"] as? [[String: Any]]) ?? [])
+                for lang in AnimeLogo.langPrefs + [""] {
+                    if let hit = logos.first(where: {
+                        (($0["lang"] as? String) ?? "") == lang
+                    }), let url = hit["url"] as? String {
+                        found = url
+                        break
                     }
                 }
             }
@@ -856,29 +750,10 @@ enum AniSkip {
                     ($0["coverType"] as? String) == "Clearlogo"
                 }?["url"] as? String
             }
-            }
         }
-        // Only public HTTPS logo URLs are used or cached.
-        if let candidate = found,
-           let url = URL(string: candidate),
-           !FeatureNet.isPublicHTTPS(url) {
-            found = nil
-        }
-        if let candidate = found,
-           !(await Self.logoImageLoads(candidate)) {
-            found = nil
-        }
-        if bgmId > 0 {
-            if let found {
-                LookupCache.write(cacheKey, entry: entryKey, value: found,
-                                  ttl: LookupCache.positiveTTL)
-            }
-            // Never negative-cache a logo: a transient
-            // Bangumi/Kitsu failure (or a record whose
-            // original name was missing that day) poisoned
-            // the cache for a week and the logo simply
-            // never appeared. Re-asking is cheap.
-            _ = sawResponse; _ = sawFailure
+        if bgmId > 0, let found {
+            cache[entryKey] = found
+            UserDefaults.standard.set(cache, forKey: cacheKey)
         }
         return found.flatMap(URL.init(string:))
     }
@@ -928,13 +803,8 @@ struct AnimeLogoView: View {
             image = hit
             return
         }
-        guard FeatureNet.isPublicHTTPS(url) else { return }
-        var request = URLRequest(url: url, timeoutInterval: 15)
-        request.setValue(Net.ua, forHTTPHeaderField: "User-Agent")
-        guard let (data, response) = await FeatureNet.fetch(
-                request, maxBytes: 5_000_000),
-              (200..<300).contains(response.statusCode),
-              Self.dimensionsAreSane(data),
+        // Original plain load, as when the logo worked.
+        guard let (data, _) = try? await URLSession.shared.data(from: url),
               let loaded = UIImage(data: data) else { return }
         let trimmed = await Task.detached(priority: .userInitiated) {
             Self.trimTransparentMargins(loaded)
