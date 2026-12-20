@@ -2758,6 +2758,7 @@ struct DetailView: View {
     /// them instead of forcing a scroll past every dead rule.
     @State private var showUnavailable = false
     @State private var logoURL: URL?
+    @State private var logoDebug = ""
     /// Source-search generation + task: a newer search
     /// (manual keyword, single-rule re-search) cancels and
     /// supersedes the previous one, whose late results,
@@ -2852,8 +2853,14 @@ struct DetailView: View {
                                     titles: [shown.name, shown.titleJa,
                                              shown.titleRomaji, shown.titleEn]
                                         .compactMap { $0 } + aliasTitles)
+                                logoDebug = AnimeLogo.debugLog
                                 if logoURL != nil { return }
                             }
+                        }
+                        if logoURL == nil && !logoDebug.isEmpty {
+                            Text("Logo：\(logoDebug)")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
                         }
                         if shown.name != shown.title {
                             Text(shown.name).font(.title3).foregroundColor(.secondary)

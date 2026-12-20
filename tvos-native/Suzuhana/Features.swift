@@ -463,6 +463,9 @@ struct SkipInterval: Equatable {
 
 /// Title-logo keys (Keychain) + language preference order.
 enum AnimeLogo {
+    /// Last logo lookup trace, shown in debug UI so a
+    /// missing logo can be diagnosed from the device.
+    static var debugLog = "未查詢"
     private static let service = "com.suzuhana.tv.logo"
     static var langPrefs: [String] {
         switch L.lang {
@@ -686,12 +689,16 @@ enum AniSkip {
             }
         }
         var found: String?
+        AnimeLogo.debugLog = "查：\(queries.joined(separator: " / "))"
         for query in queries where found == nil {
             guard let obj = await Net.json(
                 "https://kitsu.io/api/edge/anime?filter%5Btext%5D=\(Net.enc(query))&page%5Blimit%5D=5",
                 headers: ["Accept": "application/vnd.api+json"]) as? [String: Any],
                   let data = obj["data"] as? [[String: Any]],
-                  !data.isEmpty else { continue }
+                  !data.isEmpty else {
+                AnimeLogo.debugLog = "Kitsu「\(query)」無結果"
+                continue
+            }
             let pick = data.first { entry in
                 let titles = (entry["attributes"] as? [String: Any])?["titles"]
                     as? [String: Any]
@@ -749,6 +756,9 @@ enum AniSkip {
                 found = images.first {
                     ($0["coverType"] as? String) == "Clearlogo"
                 }?["url"] as? String
+                AnimeLogo.debugLog = found == nil
+                    ? "Kitsu \(kitsuId) ani.zip 無 Clearlogo（圖 \(images.count)）"
+                    : "Kitsu \(kitsuId) Clearlogo OK"
             }
         }
         if bgmId > 0, let found {

@@ -1159,6 +1159,8 @@ struct PlayerView: View {
     @State private var showDebugInfo = false
     /// Effective rate while touch-boosting (nil = not boosting).
     @State private var boostRateShown: Double?
+    @State private var touchDebug = ""
+    @State private var logoDebug = ""
     @State private var debugRows: [(String, String)] = []
     @State private var debugError = ""
 
@@ -1277,6 +1279,7 @@ struct PlayerView: View {
                 onBoostChange: { active, rate in
                     boostRateShown = active ? rate : nil
                 },
+                onTouchDebug: { touchDebug = $0 },
                 onPlaybackFailed: { playbackFailed = true },
                 onGravityChange: { store.videoGravity = $0 },
                 onDownloadCurrent: {
@@ -1398,6 +1401,7 @@ struct PlayerView: View {
                         titles: [req.japaneseTitle, req.romajiTitle,
                                  req.englishTitle]
                             + req.aliasTitles + [req.showTitle])
+                    logoDebug = AnimeLogo.debugLog
                     if logoURL != nil { return }
                 }
             }
@@ -1463,6 +1467,17 @@ struct PlayerView: View {
                     .padding(.top, 40)
                     .allowsHitTesting(false)
             }
+            if !touchDebug.isEmpty {
+                Text(touchDebug)
+                    .font(.system(size: 20, weight: .medium))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 20).padding(.vertical, 10)
+                    .background(Capsule().fill(Color.black.opacity(0.55)))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity,
+                           alignment: .bottomLeading)
+                    .padding(.leading, 48).padding(.bottom, 120)
+                    .allowsHitTesting(false)
+            }
             if !resolvingEpisodeName.isEmpty || resolveFailed || playbackFailed {
                 VStack(spacing: 18) {
                     if playbackFailed && resolvingEpisodeName.isEmpty {
@@ -1512,7 +1527,7 @@ struct PlayerView: View {
                 if playerRefID == req.id {
                     let snap = DebugInfoSnapshot.make(
                         player: playerRef, streamURL: req.url)
-                    debugRows = snap.rows
+                    debugRows = snap.rows + [("Logo", logoURL?.host ?? logoDebug)]
                     debugError = snap.error
                 } else {
                     debugRows = []
@@ -2185,6 +2200,7 @@ struct PlayerControllerView: UIViewControllerRepresentable {
     let onReload: () -> Void
     let onToggleDebugInfo: () -> Void
     let onBoostChange: (Bool, Double) -> Void
+    let onTouchDebug: (String) -> Void
     let onPlaybackFailed: () -> Void
     let onGravityChange: (String) -> Void
     let onDownloadCurrent: () -> Void
@@ -2227,6 +2243,7 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         var playbackRate: Double = 1.0
         var touchBoostRate: Double = 2.0
         var onBoostChange: (Bool, Double) -> Void = { _, _ in }
+        var onTouchDebug: (String) -> Void = { _ in }
         /// Finger resting on the touch surface: playback (and
         /// danmaku, which is drawn from player.currentTime, so
         /// it advances in lock-step) runs at the boost rate
@@ -2883,6 +2900,7 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         coordinator.playbackRate = playbackRate
         coordinator.touchBoostRate = touchBoostRate
         coordinator.onBoostChange = onBoostChange
+        coordinator.onTouchDebug = onTouchDebug
         coordinator.language = language
         coordinator.videoGravity = videoGravity
         coordinator.sheetContent = sheetContent
@@ -2912,6 +2930,9 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         }
         vc.onBoostEnd = { [weak coordinator] in
             coordinator?.endBoost()
+        }
+        vc.onTouchDebug = { [weak coordinator] in
+            coordinator?.onTouchDebug($0)
         }
         vc.player = player
         vc.showsPlaybackControls = true
@@ -3082,6 +3103,7 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         coordinator.playbackRate = playbackRate
         coordinator.touchBoostRate = touchBoostRate
         coordinator.onBoostChange = onBoostChange
+        coordinator.onTouchDebug = onTouchDebug
         coordinator.videoGravity = videoGravity
         if coordinator.language != language {
             coordinator.language = language
@@ -3105,6 +3127,9 @@ struct PlayerControllerView: UIViewControllerRepresentable {
             }
             vc.onBoostEnd = { [weak coordinator] in
                 coordinator?.endBoost()
+            }
+            vc.onTouchDebug = { [weak coordinator] in
+                coordinator?.onTouchDebug($0)
             }
         }
     }
@@ -3162,6 +3187,7 @@ final class SuzuhanaPlayerViewController: AVPlayerViewController,
     var onControlsVisibility: ((Bool) -> Void)?
     var onBoostStart: (() -> Void)?
     var onBoostEnd: (() -> Void)?
+    var onTouchDebug: ((String) -> Void)?
     /// Resting-finger detection: a touch that stays put for
     /// a short delay with no press and no swipe is a light
     /// rest on the touch surface. Swipes (focus/scrub) and
@@ -3182,8 +3208,35 @@ final class SuzuhanaPlayerViewController: AVPlayerViewController,
         // the controller's view receives the resting finger
         // regardless; it must not cancel touches or block the
         // system's own recognizers (focus / scrub / click).
+        // Root cause of touch-boost never firing: gesture
+        // recognizers default to allowedTouchTypes [.direct],
+        // and Siri Remote touches are .indirect, so the
+        // recognizer silently received nothing. tvOS pan /
+        // long-press recognizers must opt into indirect
+        // touches explicitly (WWDC16 session 210).
+        let recognizer = makeBoostRecognizer()
+        view.addGestureRecognizer(recognizer)
+        boostRecognizer = recognizer
+        // Also on the content overlay: indirect touches are
+        // delivered to the focused view, and the overlay sits
+        // in that hierarchy above the video.
+        if let overlay = contentOverlayView {
+            overlay.addGestureRecognizer(makeBoostRecognizer())
+        }
+        let pan = UIPanGestureRecognizer(
+            target: self, action: #selector(boostPan(_:)))
+        pan.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirect.rawValue)]
+        pan.allowedPressTypes = []
+        pan.cancelsTouchesInView = false
+        pan.delegate = self
+        view.addGestureRecognizer(pan)
+    }
+
+    private func makeBoostRecognizer() -> UILongPressGestureRecognizer {
         let recognizer = UILongPressGestureRecognizer(
             target: self, action: #selector(boostGesture(_:)))
+        recognizer.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirect.rawValue)]
+        recognizer.allowedPressTypes = []
         recognizer.minimumPressDuration = 0.35
         // Indirect-touch locations map the small touch
         // surface onto the whole screen, so a resting finger
@@ -3192,8 +3245,21 @@ final class SuzuhanaPlayerViewController: AVPlayerViewController,
         recognizer.allowableMovement = 1_000
         recognizer.cancelsTouchesInView = false
         recognizer.delegate = self
-        view.addGestureRecognizer(recognizer)
-        boostRecognizer = recognizer
+        return recognizer
+    }
+
+    @objc private func boostPan(_ recognizer: UIPanGestureRecognizer) {
+        // Diagnostic + fallback: a resting finger that drifts
+        // slightly begins a pan; report it so the user can see
+        // whether indirect touches reach the player at all.
+        if recognizer.state == .began {
+            onTouchDebug?("觸控：偵測到輕觸（pan）")
+        } else if recognizer.state == .ended
+                    || recognizer.state == .cancelled {
+            if !boostTouchActive {
+                onTouchDebug?("觸控：放開")
+            }
+        }
     }
 
     func gestureRecognizer(
@@ -3212,7 +3278,9 @@ final class SuzuhanaPlayerViewController: AVPlayerViewController,
         _ recognizer: UILongPressGestureRecognizer) {
         switch recognizer.state {
         case .began:
-            guard presentedViewController == nil, !pressDown,
+            onTouchDebug?("觸控：輕觸加速觸發")
+            guard !boostTouchActive,
+                  presentedViewController == nil, !pressDown,
                   player?.rate ?? 0 > 0 else { return }
             cancelBoostPending()
             boostTouchActive = true
@@ -3231,6 +3299,7 @@ final class SuzuhanaPlayerViewController: AVPlayerViewController,
                 boostTouchStart = translation
             }
         case .ended, .cancelled, .failed:
+            onTouchDebug?("觸控：放開，回復速度")
             endBoostTouch()
         default:
             break
@@ -3333,6 +3402,7 @@ final class SuzuhanaPlayerViewController: AVPlayerViewController,
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        onTouchDebug?("觸控：touchesBegan \(touches.first?.type == .indirect ? "indirect" : "other")")
         noteInteraction()
         super.touchesBegan(touches, with: event)
         guard presentedViewController == nil, !pressDown,
