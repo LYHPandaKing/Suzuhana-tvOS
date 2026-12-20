@@ -30,7 +30,7 @@ private func appText(_ zhHant: String, _ zhHans: String,
 
 struct BangumiItem: Identifiable, Codable, Hashable {
     let id: Int
-    let name: String
+    var name: String
     var nameCn: String?
     var summary: String?
     var images: Images?
@@ -2975,6 +2975,13 @@ struct DetailView: View {
                                        headers: ["User-Agent": "Suzuhana/1.0"]) as? [String: Any]
         else { return }
         var merged = item
+        // Bangumi's original name (often kana) is the
+        // wording Kitsu matching and logo lookup need;
+        // stale records may carry only the Chinese title.
+        if let n = obj["name"] as? String, !n.isEmpty {
+            merged.name = n
+            if merged.titleJa == nil { merged.titleJa = n }
+        }
         if let s = obj["summary"] as? String, !s.isEmpty { merged.summary = s }
         if let n = obj["name_cn"] as? String, !n.isEmpty { merged.nameCn = n }
         if let images = obj["images"] as? [String: Any] {

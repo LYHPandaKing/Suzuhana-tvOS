@@ -637,7 +637,7 @@ enum AniSkip {
         // V3: V2 entries were poisoned by the exact-match-only
         // regression below (a week-long negative cache for
         // shows whose logo exists), so they must not be read.
-        let cacheKey = "logoCacheV3"
+        let cacheKey = "logoCacheV4"
         let entryKey = "\(bgmId)-\(L.lang.rawValue)-\(AnimeLogo.tmdbKey == nil ? 0 : 1)\(AnimeLogo.fanartKey == nil ? 0 : 1)"
         if bgmId > 0, let hit = LookupCache.read(cacheKey, entry: entryKey),
            hit.fresh {
@@ -651,6 +651,24 @@ enum AniSkip {
             }
         }
         uniqueQueries = Array(uniqueQueries.prefix(8))
+        // The wording that actually matches Kitsu is often
+        // Bangumi's original name (kana, e.g. じょしらく),
+        // which stale history/favourite records may not
+        // carry: their titles are all Chinese, Kitsu text
+        // search returns nothing for those, and the empty
+        // result was negative-cached. Ask Bangumi for the
+        // original name and put it first.
+        if bgmId > 0 {
+            let (bgmObj, _) = await FeatureNet.json(
+                "https://api.bgm.tv/v0/subjects/\(bgmId)",
+                headers: ["User-Agent": "Suzuhana/1.0"])
+            if let bgm = bgmObj as? [String: Any],
+               let original = bgm["name"] as? String,
+               original.count >= 2,
+               !uniqueQueries.contains(original) {
+                uniqueQueries.insert(original, at: 0)
+            }
+        }
         var found: String?
         var sawResponse = false
         var sawFailure = false

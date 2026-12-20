@@ -16,7 +16,7 @@ import UIKit
 /// the player / reload probe fall through the rest on
 /// failure instead of showing 🚫.
 enum StreamAsset {
-    static let variantCount = 4
+    static let variantCount = 5
 
     /// A referer is only usable when it is a page, never
     /// the media URL itself.
@@ -42,6 +42,20 @@ enum StreamAsset {
             return AVPlayerItem(asset: asset)
         }
         switch variant {
+        case 4:
+            // Last resort for direct media files: AVPlayer's
+            // own network stack fails on some CDNs from the
+            // device (giriGiriLove MP4: every header variant
+            // failed on Apple TV while the same URL returned
+            // 206 to curl and to URLSession in-app). Route
+            // the bytes through URLSession via a resource
+            // loader instead. HLS keeps the plain item: a
+            // playlist proxy would need segment rewriting.
+            if url.pathExtension.lowercased() == "m3u8" {
+                return item([:])
+            }
+            return ProxyStreamLoader.makeItem(
+                url: url, referer: page)
         case 1:
             // Plain, unless variant 0 already was plain
             // (no usable page referer), then UA only.
@@ -81,6 +95,187 @@ enum StreamAsset {
             try? await Task.sleep(nanoseconds: 250_000_000)
         }
         return item.status == .readyToPlay
+    }
+}
+
+
+/// URLSession-backed byte proxy for direct media files,
+/// used only after every direct AVPlayer header variant
+/// has failed. AVPlayer asks this loader for byte ranges;
+/// each range is fetched with URLSession (the same stack
+/// that successfully talks to the source APIs in-app) and
+/// handed back, so a CDN that rejects AVPlayer's own
+/// requests still plays.
+final class ProxyStreamLoader: NSObject,
+    AVAssetResourceLoaderDelegate {
+    private let originalURL: URL
+    private let referer: String?
+    private let queue = DispatchQueue(
+        label: "suzuhana.proxy-stream")
+    private var tasks: [ObjectIdentifier: Task<Void, Never>] = [:]
+    private var contentLength: Int64?
+    private var contentType: String?
+
+    private init(url: URL, referer: String?) {
+        originalURL = url
+        self.referer = referer
+    }
+
+    static func makeItem(url: URL, referer: String?)
+        -> AVPlayerItem {
+        var comps = URLComponents(url: url,
+                                  resolvingAgainstBaseURL: false)
+        comps?.scheme = "suzuhana-proxy"
+        guard let proxyURL = comps?.url else {
+            return AVPlayerItem(url: url)
+        }
+        let asset = AVURLAsset(url: proxyURL)
+        let loader = ProxyStreamLoader(url: url,
+                                       referer: referer)
+        asset.resourceLoader.setDelegate(loader,
+                                         queue: loader.queue)
+        let item = AVPlayerItem(asset: asset)
+        // The resource loader delegate is weak; keep the
+        // loader alive for the item's lifetime.
+        objc_setAssociatedObject(
+            item, &ProxyStreamLoader.assocKey, loader,
+            .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        return item
+    }
+    private static var assocKey: UInt8 = 0
+
+    private func request(range: String) -> URLRequest {
+        var req = URLRequest(url: originalURL,
+                             timeoutInterval: 30)
+        req.setValue(range, forHTTPHeaderField: "Range")
+        req.setValue(Net.ua, forHTTPHeaderField: "User-Agent")
+        if let referer {
+            req.setValue(referer,
+                         forHTTPHeaderField: "Referer")
+        }
+        return req
+    }
+
+    func resourceLoader(
+        _ resourceLoader: AVAssetResourceLoader,
+        shouldWaitForLoadingOfRequestedResource
+            loadingRequest: AVAssetResourceLoadingRequest
+    ) -> Bool {
+        let id = ObjectIdentifier(loadingRequest)
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await self.serve(loadingRequest)
+            self.queue.async { self.tasks[id] = nil }
+        }
+        tasks[id] = task
+        return true
+    }
+
+    func resourceLoader(
+        _ resourceLoader: AVAssetResourceLoader,
+        didCancel loadingRequest: AVAssetResourceLoadingRequest
+    ) {
+        let id = ObjectIdentifier(loadingRequest)
+        tasks[id]?.cancel()
+        tasks[id] = nil
+    }
+
+    private func serve(
+        _ loadingRequest: AVAssetResourceLoadingRequest
+    ) async {
+        do {
+            if loadingRequest.contentInformationRequest != nil {
+                try await fillContentInfo(loadingRequest)
+            }
+            if let dataRequest = loadingRequest.dataRequest {
+                try await fillData(dataRequest)
+            }
+            if !Task.isCancelled {
+                loadingRequest.finishLoading()
+            }
+        } catch {
+            if !Task.isCancelled {
+                loadingRequest.finishLoading(with: error)
+            }
+        }
+    }
+
+    private func fillContentInfo(
+        _ loadingRequest: AVAssetResourceLoadingRequest
+    ) async throws {
+        if contentLength == nil {
+            let (_, response) = try await URLSession.shared
+                .data(for: request(range: "bytes=0-0"))
+            guard let http = response as? HTTPURLResponse,
+                  (200..<300).contains(http.statusCode)
+            else { throw URLError(.badServerResponse) }
+            if let range = http.value(
+                forHTTPHeaderField: "Content-Range"),
+               let total = range.split(separator: "/").last,
+               let value = Int64(total) {
+                contentLength = value
+            } else if http.expectedContentLength > 0 {
+                contentLength = http.expectedContentLength
+            }
+            contentType = http.mimeType
+        }
+        guard let info =
+                loadingRequest.contentInformationRequest
+        else { return }
+        info.contentType = contentType ?? "video/mp4"
+        if let contentLength {
+            info.contentLength = contentLength
+        }
+        info.isByteRangeAccessSupported = true
+    }
+
+    private func fillData(
+        _ dataRequest: AVAssetResourceLoadingDataRequest
+    ) async throws {
+        var offset = dataRequest.requestedOffset
+        if dataRequest.currentOffset > offset {
+            offset = dataRequest.currentOffset
+        }
+        let end: Int64
+        if dataRequest.requestsAllDataToEndOfResource {
+            if contentLength == nil {
+                // Learn the length first (range probe).
+                let (_, response) = try await URLSession.shared
+                    .data(for: request(range: "bytes=0-0"))
+                if let http = response as? HTTPURLResponse,
+                   let range = http.value(
+                       forHTTPHeaderField: "Content-Range"),
+                   let total = range.split(separator: "/").last {
+                    contentLength = Int64(total)
+                }
+            }
+            end = contentLength ?? (offset + 8_388_608)
+        } else {
+            end = offset + Int64(dataRequest.requestedLength)
+        }
+        let chunk: Int64 = 2_097_152
+        while offset < end {
+            if Task.isCancelled { return }
+            let last = min(end, offset + chunk) - 1
+            let (data, response) = try await URLSession.shared
+                .data(for: request(
+                    range: "bytes=\(offset)-\(last)"))
+            guard let http = response as? HTTPURLResponse,
+                  (200..<300).contains(http.statusCode),
+                  !data.isEmpty
+            else { throw URLError(.badServerResponse) }
+            if http.statusCode == 200, offset > 0 {
+                // Server ignored Range and sent the whole
+                // file; handing it over at this offset
+                // would corrupt playback.
+                throw URLError(.badServerResponse)
+            }
+            dataRequest.respond(with: data)
+            offset += Int64(data.count)
+            if Int64(data.count) < last - (offset - Int64(data.count)) + 1 {
+                break
+            }
+        }
     }
 }
 
@@ -2681,7 +2876,7 @@ struct PlayerControllerView: UIViewControllerRepresentable {
                 coordinator?.resumeTarget = effective
                 let target = CMTime(seconds: effective,
                                     preferredTimescale: 600)
-                for tolerance in [0.0, 1.0, 3.0] {
+                for tolerance in [2.0, 5.0] {
                     if Task.isCancelled { break }
                     let ok = await item.seek(
                         to: target,
