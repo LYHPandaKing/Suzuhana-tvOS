@@ -60,6 +60,7 @@ enum FeatureNet {
     }
 
     private static func isPrivateIPv4(_ b: [UInt8]) -> Bool {
+        guard b.count >= 4 else { return true }
         switch (b[0], b[1]) {
         case (0, _), (10, _), (127, _): return true
         case (169, 254): return true                    // link-local
@@ -117,6 +118,7 @@ enum FeatureNet {
     }
 
     private static func isPrivateIPv6(_ b: [UInt8]) -> Bool {
+        guard b.count == 16 else { return true }
         if b.allSatisfy({ $0 == 0 }) { return true }               // ::
         if b.dropLast().allSatisfy({ $0 == 0 }) && b[15] == 1 {
             return true                                            // ::1
@@ -1036,7 +1038,11 @@ enum SubtitleParser {
                   let start = time(sides[0]),
                   let end = time(String(sides[1].split(separator: " ").first ?? ""))
             else { continue }
-            let text = stripTags(lines[(timeIndex + 1)...].joined(separator: "\n"))
+            // dropFirst, not lines[(timeIndex + 1)...]: a block
+            // whose last line is the time line made that range
+            // start past the end and trapped (app to desktop).
+            let text = stripTags(
+                lines.dropFirst(timeIndex + 1).joined(separator: "\n"))
             if !text.isEmpty, start.isFinite, end.isFinite,
                start >= 0, end >= start, end < 24 * 3600 {
                 cues.append(SubtitleCue(start: start, end: end, text: text))
@@ -1991,6 +1997,20 @@ struct PlaybackSettingsView: View {
                     Text("2×").tag(2.0)
                 }
                 .pickerStyle(.segmented)
+            }
+            Section(L.t("touchBoostRate")) {
+                Text(L.t("touchBoostRate")).font(.headline)
+                Picker(L.t("touchBoostRate"), selection: Binding(
+                    get: { store.touchBoostRate },
+                    set: { store.touchBoostRate = $0 })) {
+                    Text("1.25×").tag(1.25)
+                    Text("1.5×").tag(1.5)
+                    Text("2×").tag(2.0)
+                    Text("2.5×").tag(2.5)
+                    Text("3×").tag(3.0)
+                }
+                .pickerStyle(.segmented)
+                Text(L.t("touchBoostHint")).foregroundColor(.secondary)
             }
             Section(L.t("aspectRatio")) {
                 Text(L.t("aspectRatio")).font(.headline)

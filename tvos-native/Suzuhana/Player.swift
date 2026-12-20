@@ -178,6 +178,8 @@ final class ProxyStreamLoader: NSObject,
         let id = ObjectIdentifier(loadingRequest)
         tasks[id]?.cancel()
         tasks[id] = nil
+        // serve() checks Task.isCancelled before finishing;
+        // finishing a cancelled request can crash in AVKit.
     }
 
     private func serve(
@@ -212,7 +214,7 @@ final class ProxyStreamLoader: NSObject,
             if let range = http.value(
                 forHTTPHeaderField: "Content-Range"),
                let total = range.split(separator: "/").last,
-               let value = Int64(total) {
+               let value = Int64(total), value > 0 {
                 contentLength = value
             } else if http.expectedContentLength > 0 {
                 contentLength = http.expectedContentLength
@@ -232,7 +234,7 @@ final class ProxyStreamLoader: NSObject,
     private func fillData(
         _ dataRequest: AVAssetResourceLoadingDataRequest
     ) async throws {
-        var offset = dataRequest.requestedOffset
+        var offset = max(0, dataRequest.requestedOffset)
         if dataRequest.currentOffset > offset {
             offset = dataRequest.currentOffset
         }
@@ -270,6 +272,7 @@ final class ProxyStreamLoader: NSObject,
                 // would corrupt playback.
                 throw URLError(.badServerResponse)
             }
+            if Task.isCancelled { return }
             dataRequest.respond(with: data)
             offset += Int64(data.count)
             if Int64(data.count) < last - (offset - Int64(data.count)) + 1 {
@@ -1125,6 +1128,8 @@ struct PlayerView: View {
     @State private var confirmCancelDownload = false
     @State private var logoURL: URL?
     @State private var showDebugInfo = false
+    /// Effective rate while touch-boosting (nil = not boosting).
+    @State private var boostRateShown: Double?
     @State private var debugRows: [(String, String)] = []
     @State private var debugError = ""
 
@@ -1228,6 +1233,7 @@ struct PlayerView: View {
                 aiEnabled: store.aiSubtitleEnabled,
                 onAIStatus: { aiStatus = $0 },
                 playbackRate: store.playbackRate,
+                touchBoostRate: store.touchBoostRate,
                 language: store.language,
                 currentDownloadActive: activeCurrentDownload != nil,
                 debugInfoOn: showDebugInfo,
@@ -1237,6 +1243,9 @@ struct PlayerView: View {
                 onDanmakuToggle: { store.danmakuSettings.enabled = $0 },
                 onReload: { Task { await reloadStream() } },
                 onToggleDebugInfo: { showDebugInfo.toggle() },
+                onBoostChange: { active, rate in
+                    boostRateShown = active ? rate : nil
+                },
                 onPlaybackFailed: { playbackFailed = true },
                 onGravityChange: { store.videoGravity = $0 },
                 onDownloadCurrent: {
@@ -1359,52 +1368,61 @@ struct PlayerView: View {
             .animation(.easeInOut(duration: 0.35), value: controlsVisible)
 
             if showDebugInfo {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text(L.t("debugInfo"))
-                            .font(.title2.bold()).foregroundColor(.white)
+                            .font(.system(size: 26, weight: .bold))
+                            .foregroundColor(.white)
                         Spacer()
                         Circle().fill(Color.green)
-                            .frame(width: 14, height: 14)
+                            .frame(width: 9, height: 9)
                         Text(L.t("debugEverySecond"))
-                            .font(.headline)
+                            .font(.system(size: 16))
                             .foregroundColor(.white.opacity(0.85))
                     }
                     ForEach(Array(debugRows.enumerated()),
                             id: \.offset) { _, row in
                         HStack(alignment: .firstTextBaseline,
-                               spacing: 24) {
+                               spacing: 16) {
                             Text(row.0)
                                 .foregroundColor(.white.opacity(0.75))
-                            Spacer(minLength: 24)
+                            Spacer(minLength: 16)
                             Text(row.1)
                                 .foregroundColor(.white)
                                 .multilineTextAlignment(.trailing)
+                                .lineLimit(1)
                         }
-                        .font(.headline)
+                        .font(.system(size: 20))
                     }
                     if !debugError.isEmpty {
                         Text(debugError)
-                            .font(.subheadline)
+                            .font(.system(size: 16))
                             .foregroundColor(.red)
                             .lineLimit(2)
                     }
-                    Divider().background(Color.white.opacity(0.4))
-                    Text(L.t("debugToggleHint"))
-                        .font(.subheadline)
-                        .foregroundColor(.white.opacity(0.75))
                 }
-                .padding(.horizontal, 28).padding(.vertical, 20)
-                .frame(width: 680, alignment: .leading)
+                .padding(.horizontal, 20).padding(.vertical, 16)
+                .frame(width: 440, alignment: .leading)
                 .background(
-                    RoundedRectangle(cornerRadius: 20)
-                        .fill(Color.black.opacity(0.45))
+                    RoundedRectangle(cornerRadius: 16)
+                        .fill(Color.black.opacity(0.55))
                         .shadow(color: .black.opacity(0.5),
                                 radius: 12, x: 0, y: 4))
                 .padding(.trailing, 48).padding(.top, 36)
                 .frame(maxWidth: .infinity, maxHeight: .infinity,
                        alignment: .topTrailing)
                 .allowsHitTesting(false)
+            }
+            if let boost = boostRateShown {
+                Text("\(L.t("boostPlaying")) \(String(format: "%.2g×", boost))")
+                    .font(.system(size: 26, weight: .bold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 28).padding(.vertical, 12)
+                    .background(Capsule().fill(Color.black.opacity(0.55)))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity,
+                           alignment: .top)
+                    .padding(.top, 40)
+                    .allowsHitTesting(false)
             }
             if !resolvingEpisodeName.isEmpty || resolveFailed || playbackFailed {
                 VStack(spacing: 18) {
@@ -1941,7 +1959,11 @@ enum DebugInfoSnapshot {
             playState = L.t("debugWaiting")
         @unknown default: playState = dash
         }
-        let rate = String(format: "%.2g×", player.rate)
+        let rate: String = {
+            var text = String(format: "%.2f", player.rate)
+            if text.hasSuffix("0") { text.removeLast() }
+            return text + "×"
+        }()
         let now = CMTimeGetSeconds(item.currentTime())
         var duration = CMTimeGetSeconds(item.duration)
         if !duration.isFinite || duration <= 0 {
@@ -1997,19 +2019,17 @@ enum DebugInfoSnapshot {
                 }
             }
         }
-        let resolution = size.width > 0
-            ? "\(Int(size.width)) × \(Int(size.height))"
+        let resolution = size.width > 0 && size.width.isFinite
+            && size.height.isFinite
+            ? "\(Int(min(size.width, 100_000))) × \(Int(min(size.height, 100_000)))"
                 + (fps > 0 ? String(format: " · %.2f fps", fps) : "")
             : dash
         let codecs = [videoCodec, audioCodec]
             .filter { !$0.isEmpty }.joined(separator: " / ")
         let event = item.accessLog()?.events.last
-        func mbps(_ v: Double?) -> String {
-            guard let v, v > 0 else { return dash }
-            return String(format: "%.2f Mbps", v / 1_000_000)
-        }
-        // Buffered range covering (or just ahead of) now.
-        var buffered = dash
+        // Buffered range covering (or just ahead of) now,
+        // merged with downloaded MB into one compact line.
+        var aheadSeconds: Int?
         let ranges = item.loadedTimeRanges.map { v -> (Double, Double) in
             let r = v.timeRangeValue
             let a = CMTimeGetSeconds(r.start)
@@ -2017,27 +2037,35 @@ enum DebugInfoSnapshot {
         }.filter { $0.1.isFinite }
         if let r = ranges.first(where: { now >= $0.0 - 1 && now <= $0.1 })
             ?? ranges.first(where: { $0.0 > now }) {
-            let ahead = max(0, r.1 - now)
-            buffered = "\(L.t("debugBufferedTo")) \(mmss(r.1))"
-                + "（\(L.t("debugAhead")) \(Int(ahead.rounded()))"
-                + "\(L.t("debugSeconds"))）"
+            // Clamp: a bogus huge loaded range would trap Int().
+            aheadSeconds = Int(min(max(0, r.1 - now), 86_400).rounded())
         }
-        var downloaded = dash
-        if let event {
-            var parts: [String] = []
-            if event.numberOfSegmentsDownloaded > 0 {
-                parts.append("\(event.numberOfSegmentsDownloaded) "
-                             + L.t("debugSegments"))
-            }
-            if event.numberOfBytesTransferred > 0 {
-                parts.append(String(
-                    format: "%.1f MB",
-                    Double(event.numberOfBytesTransferred) / 1_000_000))
-            }
-            if !parts.isEmpty {
-                downloaded = parts.joined(separator: " · ")
-            }
+        var bufferParts: [String] = []
+        if let aheadSeconds {
+            bufferParts.append(
+                "\(L.t("debugAhead")) \(aheadSeconds)\(L.t("debugSeconds"))")
         }
+        if let event, event.numberOfBytesTransferred > 0 {
+            bufferParts.append(String(
+                format: "%.1f MB",
+                Double(event.numberOfBytesTransferred) / 1_000_000))
+        }
+        let bufferLine = bufferParts.isEmpty
+            ? dash : bufferParts.joined(separator: " · ")
+        var bitrateParts: [String] = []
+        if let v = event?.observedBitrate, v > 0 {
+            bitrateParts.append(String(
+                format: "%@ %.1f", L.t("debugObservedShort"),
+                v / 1_000_000))
+        }
+        if let v = event?.indicatedBitrate, v > 0 {
+            bitrateParts.append(String(
+                format: "%@ %.2f", L.t("debugIndicatedShort"),
+                v / 1_000_000))
+        }
+        let bitrate = bitrateParts.isEmpty
+            ? dash
+            : bitrateParts.joined(separator: " · ") + " Mbps"
         var stalls = dash
         if let event {
             stalls = "\(event.numberOfStalls) \(L.t("debugTimes"))"
@@ -2050,15 +2078,15 @@ enum DebugInfoSnapshot {
         }
         let rows: [(String, String)] = [
             (L.t("debugStatus"),
-             "\(status) · \(playState) · \(rate)"),
+             status == "readyToPlay"
+                ? "\(playState) · \(rate)"
+                : "\(status) · \(playState) · \(rate)"),
             (L.t("debugPosition"),
              "\(mmss(now)) / \(mmss(duration))"),
-            (L.t("resolution"), resolution),
+            (L.t("debugPicture"), resolution),
             (L.t("codec"), codecs.isEmpty ? dash : codecs),
-            (L.t("debugObservedBitrate"), mbps(event?.observedBitrate)),
-            (L.t("debugIndicatedBitrate"), mbps(event?.indicatedBitrate)),
-            (L.t("debugBuffer"), buffered),
-            (L.t("debugDownloaded"), downloaded),
+            (L.t("debugBitrate"), bitrate),
+            (L.t("debugBuffer"), bufferLine),
             (L.t("debugStalls"), stalls),
             (L.t("debugHost"), streamURL?.host ?? dash),
         ]
@@ -2107,6 +2135,7 @@ struct PlayerControllerView: UIViewControllerRepresentable {
     let aiEnabled: Bool
     let onAIStatus: (String) -> Void
     let playbackRate: Double
+    let touchBoostRate: Double
     let language: AppLanguage
     let currentDownloadActive: Bool
     let debugInfoOn: Bool
@@ -2116,6 +2145,7 @@ struct PlayerControllerView: UIViewControllerRepresentable {
     let onDanmakuToggle: (Bool) -> Void
     let onReload: () -> Void
     let onToggleDebugInfo: () -> Void
+    let onBoostChange: (Bool, Double) -> Void
     let onPlaybackFailed: () -> Void
     let onGravityChange: (String) -> Void
     let onDownloadCurrent: () -> Void
@@ -2156,6 +2186,32 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         var secondaryOffset: Double = 0
         var onAIStatus: (String) -> Void = { _ in }
         var playbackRate: Double = 1.0
+        var touchBoostRate: Double = 2.0
+        var onBoostChange: (Bool, Double) -> Void = { _, _ in }
+        /// Finger resting on the touch surface: playback (and
+        /// danmaku, which is drawn from player.currentTime, so
+        /// it advances in lock-step) runs at the boost rate
+        /// until the finger lifts / presses / swipes.
+        private(set) var boostActive = false
+        private var boostEffectiveRate: Double = 2.0
+
+        func startBoost() {
+            guard let player, player.rate > 0, !boostActive
+            else { return }
+            boostEffectiveRate = max(playbackRate, touchBoostRate)
+            boostActive = true
+            player.rate = Float(boostEffectiveRate)
+            onBoostChange(true, boostEffectiveRate)
+        }
+        func endBoost() {
+            guard boostActive else { return }
+            boostActive = false
+            // Restore the configured rate; never un-pause.
+            if let player, player.rate > 0 {
+                player.rate = Float(playbackRate)
+            }
+            onBoostChange(false, playbackRate)
+        }
         var danmakuEnabled = true
         var onDanmakuToggle: (Bool) -> Void = { _ in }
         var onReload: () -> Void = {}
@@ -2570,6 +2626,7 @@ struct PlayerControllerView: UIViewControllerRepresentable {
                                 state: rate == playbackRate ? .on : .off) {
                     [weak self] _ in
                     guard let self else { return }
+                    self.endBoost()
                     self.playbackRate = rate
                     self.onRateChange(rate)
                     self.applyPlaybackSettings()
@@ -2695,6 +2752,10 @@ struct PlayerControllerView: UIViewControllerRepresentable {
 
         func tick(_ time: CMTime) {
             guard let player else { return }
+            if boostActive, player.rate > 0,
+               abs(Double(player.rate) - boostEffectiveRate) > 0.01 {
+                player.rate = Float(boostEffectiveRate)
+            }
             let seconds = CMTimeGetSeconds(time)
             guard seconds.isFinite else { return }
             // Progress saving every 5 seconds (10 x 0.5s ticks).
@@ -2754,6 +2815,8 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         coordinator.aiEnabled = aiEnabled
         coordinator.onAIStatus = onAIStatus
         coordinator.playbackRate = playbackRate
+        coordinator.touchBoostRate = touchBoostRate
+        coordinator.onBoostChange = onBoostChange
         coordinator.language = language
         coordinator.videoGravity = videoGravity
         coordinator.sheetContent = sheetContent
@@ -2778,6 +2841,12 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         let vc = SuzuhanaPlayerViewController()
         vc.onMenuExit = onMenuExit
         vc.onControlsVisibility = onControlsVisibility
+        vc.onBoostStart = { [weak coordinator] in
+            coordinator?.startBoost()
+        }
+        vc.onBoostEnd = { [weak coordinator] in
+            coordinator?.endBoost()
+        }
         vc.player = player
         vc.showsPlaybackControls = true
         coordinator.viewController = vc
@@ -2945,6 +3014,8 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         // first item (episodes) after every action.
         coordinator.danmakuEnabled = settings.enabled
         coordinator.playbackRate = playbackRate
+        coordinator.touchBoostRate = touchBoostRate
+        coordinator.onBoostChange = onBoostChange
         coordinator.videoGravity = videoGravity
         if coordinator.language != language {
             coordinator.language = language
@@ -2963,6 +3034,12 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         if let vc = vc as? SuzuhanaPlayerViewController {
             vc.onMenuExit = onMenuExit
             vc.onControlsVisibility = onControlsVisibility
+            vc.onBoostStart = { [weak coordinator] in
+                coordinator?.startBoost()
+            }
+            vc.onBoostEnd = { [weak coordinator] in
+                coordinator?.endBoost()
+            }
         }
     }
 
@@ -2988,6 +3065,7 @@ struct PlayerControllerView: UIViewControllerRepresentable {
             NotificationCenter.default.removeObserver($0)
         }
         coordinator.aiExtractor?.detach()
+        coordinator.endBoost()
         coordinator.player?.pause()
         coordinator.player?.replaceCurrentItem(with: nil)
     }
@@ -3004,6 +3082,29 @@ struct PlayerControllerView: UIViewControllerRepresentable {
 final class SuzuhanaPlayerViewController: AVPlayerViewController {
     var onMenuExit: (() -> Void)?
     var onControlsVisibility: ((Bool) -> Void)?
+    var onBoostStart: (() -> Void)?
+    var onBoostEnd: (() -> Void)?
+    /// Resting-finger detection: a touch that stays put for
+    /// a short delay with no press and no swipe is a light
+    /// rest on the touch surface. Swipes (focus/scrub) and
+    /// presses (click) cancel it, so normal remote use never
+    /// triggers the boost by accident.
+    private var boostPending: DispatchWorkItem?
+    private var boostTouchStart: CGPoint?
+    private var boostTouchActive = false
+
+    private func cancelBoostPending() {
+        boostPending?.cancel()
+        boostPending = nil
+        boostTouchStart = nil
+    }
+    private func endBoostTouch() {
+        cancelBoostPending()
+        if boostTouchActive {
+            boostTouchActive = false
+            onBoostEnd?()
+        }
+    }
     private(set) var controlsVisible = true {
         didSet {
             if oldValue != controlsVisible {
@@ -3019,6 +3120,7 @@ final class SuzuhanaPlayerViewController: AVPlayerViewController {
     }
 
     override func viewWillDisappear(_ animated: Bool) {
+        endBoostTouch()
         super.viewWillDisappear(animated)
         // No timer may outlive the player: the paused re-check
         // loop otherwise kept rescheduling after exit.
@@ -3050,6 +3152,9 @@ final class SuzuhanaPlayerViewController: AVPlayerViewController {
     }
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        // Any real press (click / arrows / menu) is not a
+        // light rest: cancel/end the boost first.
+        endBoostTouch()
         // A sheet is presented above the player: Menu belongs
         // to that sheet (one layer back), never to playback.
         if presentedViewController != nil {
@@ -3076,6 +3181,45 @@ final class SuzuhanaPlayerViewController: AVPlayerViewController {
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         noteInteraction()
         super.touchesBegan(touches, with: event)
+        guard presentedViewController == nil,
+              player?.rate ?? 0 > 0,
+              let touch = touches.first else { return }
+        cancelBoostPending()
+        boostTouchStart = touch.location(in: view)
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.presentedViewController == nil,
+                  self.player?.rate ?? 0 > 0 else { return }
+            self.boostTouchActive = true
+            self.onBoostStart?()
+        }
+        boostPending = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 0.35, execute: work)
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesMoved(touches, with: event)
+        guard let start = boostTouchStart,
+              let touch = touches.first else { return }
+        let now = touch.location(in: view)
+        let dx = now.x - start.x, dy = now.y - start.y
+        let distance = (dx * dx + dy * dy).squareRoot()
+        // A swipe is focus/scrub navigation, not a rest.
+        if boostTouchActive {
+            if distance > 140 { endBoostTouch() }
+        } else if distance > 60 {
+            cancelBoostPending()
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        endBoostTouch()
+        super.touchesEnded(touches, with: event)
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        endBoostTouch()
+        super.touchesCancelled(touches, with: event)
     }
 }
 

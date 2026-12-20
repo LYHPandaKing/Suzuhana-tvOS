@@ -960,6 +960,12 @@ final class AppStore: ObservableObject {
         return allowed.min(by: { abs($0 - value) < abs($1 - value) })
             ?? 1.0
     }
+    static func snappedTouchBoostRate(_ value: Double) -> Double {
+        guard value.isFinite else { return 2.0 }
+        let allowed = [1.25, 1.5, 2.0, 2.5, 3.0]
+        return allowed.min(by: { abs($0 - value) < abs($1 - value) })
+            ?? 2.0
+    }
     static func validatedDefaultPlayer(_ value: String) -> String {
         let allowed = ["ask", "internal"]
             + ExternalPlayer.all.map(\.id)
@@ -991,6 +997,16 @@ final class AppStore: ObservableObject {
             let snapped = Self.snappedPlaybackRate(playbackRate)
             if snapped != playbackRate { playbackRate = snapped }
             saveSetting(playbackRate, "playbackRate")
+        }
+    }
+    /// Speed while a finger rests lightly on the remote
+    /// touch surface during playback (default 2x, persisted
+    /// across relaunch / power-off like playbackRate).
+    @Published var touchBoostRate: Double = 2.0 {
+        didSet {
+            let snapped = Self.snappedTouchBoostRate(touchBoostRate)
+            if snapped != touchBoostRate { touchBoostRate = snapped }
+            saveSetting(touchBoostRate, "touchBoostRate")
         }
     }
     @Published var videoGravity = "aspect" {
@@ -1235,6 +1251,10 @@ final class AppStore: ObservableObject {
             playbackRate = Self.snappedPlaybackRate(
                 defaults.double(forKey: "playbackRate"))
         }
+        if defaults.object(forKey: "touchBoostRate") != nil {
+            touchBoostRate = Self.snappedTouchBoostRate(
+                defaults.double(forKey: "touchBoostRate"))
+        }
         if let v = defaults.string(forKey: "videoGravity") {
             videoGravity = Self.validatedVideoGravity(v)
         }
@@ -1328,6 +1348,7 @@ final class AppStore: ObservableObject {
         save(danmakuSettings, "danmakuSettings")
         saveSetting(defaultPlayer, "defaultPlayer")
         saveSetting(playbackRate, "playbackRate")
+        saveSetting(touchBoostRate, "touchBoostRate")
         saveSetting(videoGravity, "videoGravity")
         saveSetting(subtitleFontSize, "subtitleFontSize")
         saveSetting(secondarySubtitleFontSize,
