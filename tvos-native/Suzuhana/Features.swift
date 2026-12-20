@@ -464,10 +464,15 @@ enum AnimeLogo {
     static var fanartKey: String? {
         get { read("fanart") } set { write("fanart", newValue) }
     }
-    static func fetch(bgmId: Int, japaneseTitle: String,
-                      showTitle: String) async -> URL? {
-        await AniSkip.fetchLogo(bgmId: bgmId, japaneseTitle: japaneseTitle,
-                            showTitle: showTitle)
+    /// `titles` is every known wording of the show (Japanese,
+    /// romaji, English, Chinese, aliases), best first. Passing
+    /// only the Japanese + localised titles lost most logos:
+    /// Bangumi writes the Japanese title in kanji (女子落語)
+    /// while Kitsu's ja_jp is kana (じょしらく), so an exact
+    /// match never happens, whereas the romaji wording
+    /// (Joshiraku) matches Kitsu exactly.
+    static func fetch(bgmId: Int, titles: [String]) async -> URL? {
+        await AniSkip.fetchLogo(bgmId: bgmId, titles: titles)
     }
     private static func read(_ account: String) -> String? {
         let query: [String: Any] = [
@@ -628,27 +633,41 @@ enum AniSkip {
         return await skipTimes(malId: mal, episode: episode)
     }
 
-    static func fetchLogo(bgmId: Int, japaneseTitle: String,
-                      showTitle: String) async -> URL? {
-        let cacheKey = "logoCacheV2"
+    static func fetchLogo(bgmId: Int, titles: [String]) async -> URL? {
+        // V3: V2 entries were poisoned by the exact-match-only
+        // regression below (a week-long negative cache for
+        // shows whose logo exists), so they must not be read.
+        let cacheKey = "logoCacheV3"
         let entryKey = "\(bgmId)-\(L.lang.rawValue)-\(AnimeLogo.tmdbKey == nil ? 0 : 1)\(AnimeLogo.fanartKey == nil ? 0 : 1)"
         if bgmId > 0, let hit = LookupCache.read(cacheKey, entry: entryKey),
            hit.fresh {
             return hit.value.isEmpty ? nil : URL(string: hit.value)
         }
-        let queries = [japaneseTitle, showTitle]
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
         var uniqueQueries: [String] = []
-        for query in queries where !uniqueQueries.contains(query) {
-            uniqueQueries.append(query)
+        for title in titles {
+            let query = title.trimmingCharacters(in: .whitespaces)
+            if query.count >= 2 && !uniqueQueries.contains(query) {
+                uniqueQueries.append(query)
+            }
         }
+        uniqueQueries = Array(uniqueQueries.prefix(8))
         var found: String?
         var sawResponse = false
         var sawFailure = false
-        // Only an exact (normalised) title match is accepted;
-        // never the first Kitsu result.
-        for query in uniqueQueries where found == nil {
+        // Resolve the Kitsu id. Exact (normalised) title match
+        // across every known wording wins, then a containment
+        // match, then Kitsu's own top hit for the first query
+        // that returned anything. Exact-only matching (the
+        // build #87-#90 audit change) silently dropped most
+        // logos: Bangumi's Japanese title is kanji while
+        // Kitsu's ja_jp is kana for many shows, and the
+        // localised Chinese title matches nothing on Kitsu.
+        // AniSkip keeps exact-only, where a wrong show would
+        // skip the wrong seconds; a logo only decorates.
+        var kitsuId: String?
+        var containmentId: String?
+        var topHitId: String?
+        for query in uniqueQueries where kitsuId == nil {
             let (obj, reachable) = await FeatureNet.json(
                 "https://kitsu.io/api/edge/anime?filter%5Btext%5D=\(FeatureNet.enc(query))&page%5Blimit%5D=5",
                 headers: ["Accept": "application/vnd.api+json"])
@@ -656,18 +675,43 @@ enum AniSkip {
             sawFailure = sawFailure || !reachable
             guard let obj = obj as? [String: Any],
                   let data = obj["data"] as? [[String: Any]],
-                  let pick = data.first(where: {
-                      FeatureNet.exactTitleMatch(
-                          candidates: AniSkip.kitsuTitles($0),
-                          queries: uniqueQueries)
-                  }),
-                  let kitsuId = pick["id"] as? String,
-                  kitsuId.allSatisfy({ $0.isNumber }) else { continue }
+                  !data.isEmpty else { continue }
+            func validId(_ entry: [String: Any]) -> String? {
+                guard let id = entry["id"] as? String,
+                      !id.isEmpty, id.allSatisfy({ $0.isNumber })
+                else { return nil }
+                return id
+            }
+            if topHitId == nil { topHitId = validId(data[0]) }
+            if let pick = data.first(where: {
+                FeatureNet.exactTitleMatch(
+                    candidates: AniSkip.kitsuTitles($0),
+                    queries: uniqueQueries)
+            }) {
+                kitsuId = validId(pick)
+                continue
+            }
+            if containmentId == nil {
+                let wanted = uniqueQueries
+                    .map(FeatureNet.normalizedTitle)
+                    .filter { $0.count >= 4 }
+                containmentId = data.first(where: { entry in
+                    AniSkip.kitsuTitles(entry).contains { candidate in
+                        let norm = FeatureNet.normalizedTitle(candidate)
+                        return norm.count >= 4 && wanted.contains {
+                            norm.contains($0) || $0.contains(norm)
+                        }
+                    }
+                }).flatMap(validId)
+            }
+        }
+        kitsuId = kitsuId ?? containmentId ?? topHitId
+        if let kitsuId {
             let (mapObj, mapReachable) = await FeatureNet.json(
                 "https://api.ani.zip/mappings?kitsu_id=\(kitsuId)")
             sawResponse = sawResponse || mapReachable
             sawFailure = sawFailure || !mapReachable
-            guard let map = mapObj as? [String: Any] else { continue }
+            if let map = mapObj as? [String: Any] {
             let mappings = map["mappings"] as? [String: Any] ?? [:]
             // Language-specific logo via optional TMDB key. The
             // key goes only to api.themoviedb.org (fixed host).
@@ -726,9 +770,7 @@ enum AniSkip {
                     ($0["coverType"] as? String) == "Clearlogo"
                 }?["url"] as? String
             }
-            // An exact show was identified; a second query would
-            // only re-find the same show, so stop either way.
-            break
+            }
         }
         // Only public HTTPS logo URLs are used or cached.
         if let candidate = found,

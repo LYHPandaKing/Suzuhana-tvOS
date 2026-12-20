@@ -2716,11 +2716,12 @@ struct DetailView: View {
                             AnimeLogoView(url: logoURL, height: 150, maxWidth: 620)
                             Text(shown.title).font(.largeTitle.bold())
                         }
-                        .task(id: "\(shown.id)-\(L.lang.rawValue)") {
+                        .task(id: "\(shown.id)-\(L.lang.rawValue)-\(shown.titleRomaji ?? "")-\(shown.titleJa ?? "")") {
                             logoURL = await AnimeLogo.fetch(
                                 bgmId: shown.id,
-                                japaneseTitle: shown.titleJa ?? shown.name,
-                                showTitle: shown.title)
+                                titles: [shown.name, shown.titleJa,
+                                         shown.titleRomaji, shown.titleEn]
+                                    .compactMap { $0 } + aliasTitles)
                         }
                         if shown.name != shown.title {
                             Text(shown.name).font(.title3).foregroundColor(.secondary)

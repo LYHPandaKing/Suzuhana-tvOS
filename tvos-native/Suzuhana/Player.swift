@@ -1094,10 +1094,12 @@ struct PlayerView: View {
                     .shadow(color: .black.opacity(0.5),
                             radius: 12, x: 0, y: 4))
             .padding(.leading, 48).padding(.top, 36)
-            .task(id: req.bgmId) {
+            .task(id: "\(req.bgmId)-\(L.lang.rawValue)") {
                 logoURL = await AnimeLogo.fetch(
-                    bgmId: req.bgmId, japaneseTitle: req.japaneseTitle,
-                    showTitle: req.showTitle)
+                    bgmId: req.bgmId,
+                    titles: [req.japaneseTitle, req.romajiTitle,
+                             req.englishTitle]
+                        + req.aliasTitles + [req.showTitle])
             }
             .allowsHitTesting(false)
             // Fade together with the built-in floating UI.
