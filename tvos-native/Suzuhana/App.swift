@@ -2645,6 +2645,97 @@ private final class SourceSearchBox: @unchecked Sendable {
     }
 }
 
+
+/// Full synopsis sheet. The synopsis is split into
+/// focusable paragraphs: on tvOS a ScrollView only scrolls
+/// when focus moves, so one long Text with a single Close
+/// button below the fold could not be scrolled with the
+/// remote at all. Moving down paragraph by paragraph
+/// scrolls the page; Close sits after the last paragraph
+/// (and Menu exits from anywhere).
+struct FullSummaryView: View {
+    let item: BangumiItem
+    let note: String
+    let onClose: () -> Void
+    @FocusState private var focusedParagraph: Int?
+
+    /// Paragraphs as written, with very long ones split at
+    /// sentence ends so each focus step moves a readable
+    /// amount instead of a whole screen at once.
+    var paragraphs: [String] {
+        let raw = item.localizedSummary ?? ""
+        var out: [String] = []
+        for block in raw.components(separatedBy: "\n") {
+            let text = block.trimmingCharacters(in: .whitespaces)
+            if text.isEmpty { continue }
+            if text.count <= 320 { out.append(text); continue }
+            var chunk = ""
+            for ch in text {
+                chunk.append(ch)
+                if chunk.count >= 280
+                    && "。！？.!?".contains(ch) {
+                    out.append(chunk)
+                    chunk = ""
+                }
+            }
+            if !chunk.isEmpty { out.append(chunk) }
+        }
+        return out.isEmpty ? [raw] : out
+    }
+
+    var body: some View {
+        ScrollView {
+            HStack(alignment: .top, spacing: 40) {
+                CachedCoverImage(url: item.cover, title: item.title)
+                    .frame(width: 280, height: 373)
+                    .clipped()
+                    .cornerRadius(16)
+                VStack(alignment: .leading, spacing: 20) {
+                    Text(item.title).font(.largeTitle.bold())
+                    Text("\(L.t("fullSummary")) · \(note)")
+                        .font(.title3.bold())
+                        .foregroundColor(.secondary)
+                    ForEach(Array(paragraphs.enumerated()),
+                            id: \.offset) { index, paragraph in
+                        Text(paragraph)
+                            .font(.body)
+                            .frame(maxWidth: .infinity,
+                                   alignment: .leading)
+                            .padding(16)
+                            .background(
+                                RoundedRectangle(cornerRadius: 16)
+                                    .fill(Color.white.opacity(
+                                        focusedParagraph == index
+                                            ? 0.14 : 0)))
+                            .focusable()
+                            .focused($focusedParagraph,
+                                     equals: index)
+                    }
+                    Button(L.t("close")) { onClose() }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .focusSection()
+            }
+            .padding(48)
+            .frame(maxWidth: 1500)
+            .background(Color.white.opacity(0.08))
+            .cornerRadius(24)
+            .padding(48)
+            .frame(maxWidth: .infinity)
+        }
+        .opaquePage()
+        .onAppear {
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                if focusedParagraph == nil {
+                    focusedParagraph = 0
+                }
+            }
+        }
+        .onExitCommand { onClose() }
+    }
+}
+
 struct DetailView: View {
     let item: BangumiItem
     @EnvironmentObject var store: AppStore
@@ -2942,36 +3033,9 @@ struct DetailView: View {
             }
         }
         .sheet(isPresented: $showFullSummary) {
-            // Centred card with the cover, on a solid
-            // background (was text in the top-left of a
-            // mostly empty black page).
-            ScrollView {
-                HStack(alignment: .top, spacing: 40) {
-                    CachedCoverImage(url: shown.cover, title: shown.title)
-                        .frame(width: 280, height: 373)
-                        .clipped()
-                        .cornerRadius(16)
-                    VStack(alignment: .leading, spacing: 20) {
-                        Text(shown.title).font(.largeTitle.bold())
-                        Text("\(L.t("fullSummary")) · \(summaryNote)")
-                            .font(.title3.bold())
-                            .foregroundColor(.secondary)
-                        Text(shown.localizedSummary ?? "")
-                            .font(.body)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        Button(L.t("close")) { showFullSummary = false }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .padding(48)
-                .frame(maxWidth: 1500)
-                .background(Color.white.opacity(0.08))
-                .cornerRadius(24)
-                .padding(48)
-                .frame(maxWidth: .infinity)
+            FullSummaryView(item: shown, note: summaryNote) {
+                showFullSummary = false
             }
-            .opaquePage()
-            .onExitCommand { showFullSummary = false }
         }
         .sheet(item: Binding(
             get: { editingRule.map { EditingRule(name: $0) } },
