@@ -4884,6 +4884,7 @@ struct ContentView: View {
     @StateObject private var uploads = UploadStore()
     @ObservedObject private var bangumi = BangumiSync.shared
     @State private var selectedTab = 0
+    @State private var crashReport: String?
     var body: some View {
         // No exit handler here: Menu must pop one navigation
         // level at a time on every page, and the download
@@ -4927,11 +4928,34 @@ struct ContentView: View {
             BangumiConflictView(conflict: conflict)
                 .environmentObject(store)
         }
+        .onAppear {
+            // Previous run crashed: show what was captured
+            // (signal/exception, breadcrumb, backtrace) so it
+            // can be photographed and reported. Dismissing
+            // clears it; it is never shown twice.
+            crashReport = CrashReporter.pendingReport()
+        }
+        .alert(L.t("crashReportTitle"),
+               isPresented: Binding(
+                get: { crashReport != nil },
+                set: { if !$0 { crashReport = nil } })) {
+            Button(L.t("crashReportDismiss")) {
+                CrashReporter.clearReport()
+                crashReport = nil
+            }
+        } message: {
+            Text(String((crashReport ?? "").prefix(1800)))
+        }
     }
 }
 
 @main
 struct SuzuhanaApp: App {
+    init() {
+        // First thing: capture uncaught exceptions and fatal
+        // signals to a file shown on next launch.
+        CrashReporter.install()
+    }
     var body: some Scene {
         WindowGroup { ContentView().preferredColorScheme(.dark) }
     }

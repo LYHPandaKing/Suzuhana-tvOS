@@ -207,6 +207,8 @@ enum L {
         "exitAnyway": [.zhHant: "是，退出", .zhHans: "是，退出", .en: "Yes, exit", .ja: "はい、終了"],
         "stayHere": [.zhHant: "否，留在程式", .zhHans: "否，留在程序", .en: "No, stay", .ja: "いいえ、留まる"],
         "downloadQueued": [.zhHant: "已加入下載任務", .zhHans: "已加入下载任务", .en: "Added to download tasks", .ja: "ダウンロードタスクに追加しました"],
+        "crashReportTitle": [.zhHant: "上次異常退出紀錄", .zhHans: "上次异常退出记录", .en: "Last crash report", .ja: "前回のクラッシュ記録"],
+        "crashReportDismiss": [.zhHant: "關閉並清除", .zhHans: "关闭并清除", .en: "Dismiss and clear", .ja: "閉じて消去"],
         "close": [.zhHant: "關閉", .zhHans: "关闭", .en: "Close", .ja: "閉じる"],
         "ruleRepo": [.zhHant: "規則來源（Repo）", .zhHans: "规则来源（Repo）", .en: "Rule source (repo)", .ja: "ルールソース（リポジトリ）"],
         "ruleRepoCurrent": [.zhHant: "目前讀取及更新的 Repo 網址", .zhHans: "目前读取及更新的 Repo 网址", .en: "Repo URL currently read and updated from", .ja: "現在読み込み・更新しているリポジトリ URL"],

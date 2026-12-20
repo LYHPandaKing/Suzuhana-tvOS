@@ -113,8 +113,23 @@ final class ProxyStreamLoader: NSObject,
     private let queue = DispatchQueue(
         label: "suzuhana.proxy-stream")
     private var tasks: [ObjectIdentifier: Task<Void, Never>] = [:]
-    private var contentLength: Int64?
-    private var contentType: String?
+    // Written by whichever serve task probes first, read by
+    // the others: unsynchronised, that was a data race on a
+    // String/Int64 pair across concurrent range fetches.
+    private var _contentLength: Int64?
+    private var _contentType: String?
+    private var contentLength: Int64? {
+        get { stateLock.lock(); defer { stateLock.unlock() }
+              return _contentLength }
+        set { stateLock.lock(); _contentLength = newValue
+              stateLock.unlock() }
+    }
+    private var contentType: String? {
+        get { stateLock.lock(); defer { stateLock.unlock() }
+              return _contentType }
+        set { stateLock.lock(); _contentType = newValue
+              stateLock.unlock() }
+    }
     /// Loading requests AVFoundation has cancelled. Finishing
     /// or responding to one after cancellation can crash in
     /// AVKit, and the check-then-finish race is real when the
@@ -147,6 +162,12 @@ final class ProxyStreamLoader: NSObject,
     func cancelAll() {
         stateLock.lock()
         let pending = Array(tasks.values)
+        // Mark every in-flight request cancelled BEFORE
+        // cancelling its task. Previously only didCancel
+        // marked IDs, so a serve task whose download landed
+        // just as the player was torn down still responded
+        // to a request whose asset was being deallocated.
+        cancelledIDs.formUnion(tasks.keys)
         tasks = [:]
         stateLock.unlock()
         pending.forEach { $0.cancel() }
@@ -243,7 +264,7 @@ final class ProxyStreamLoader: NSObject,
         let id = ObjectIdentifier(loadingRequest)
         do {
             if loadingRequest.contentInformationRequest != nil {
-                try await fillContentInfo(loadingRequest)
+                try await fillContentInfo(loadingRequest, id: id)
             }
             if let dataRequest = loadingRequest.dataRequest {
                 try await fillData(dataRequest, id: id)
@@ -261,7 +282,8 @@ final class ProxyStreamLoader: NSObject,
     }
 
     private func fillContentInfo(
-        _ loadingRequest: AVAssetResourceLoadingRequest
+        _ loadingRequest: AVAssetResourceLoadingRequest,
+        id: ObjectIdentifier
     ) async throws {
         if contentLength == nil {
             var probe = request(range: "bytes=0-0")
@@ -281,14 +303,20 @@ final class ProxyStreamLoader: NSObject,
             }
             contentType = http.mimeType
         }
-        guard let info =
-                loadingRequest.contentInformationRequest
-        else { return }
-        info.contentType = contentType ?? "video/mp4"
-        if let contentLength {
-            info.contentLength = contentLength
+        // Writing content info after AVFoundation cancelled
+        // the request (player dismissed mid-probe) touched a
+        // dead request; respond/finish were guarded, this
+        // was not. Same loader-queue guard as respond.
+        let type = contentType ?? "video/mp4"
+        let length = contentLength
+        onLoaderQueue(id) {
+            guard let info =
+                    loadingRequest.contentInformationRequest
+            else { return }
+            info.contentType = type
+            if let length { info.contentLength = length }
+            info.isByteRangeAccessSupported = true
         }
-        info.isByteRangeAccessSupported = true
     }
 
     private func fillData(
@@ -320,7 +348,7 @@ final class ProxyStreamLoader: NSObject,
         }
         let chunk: Int64 = 2_097_152
         while offset < end {
-            if Task.isCancelled { return }
+            if Task.isCancelled || isCancelled(id) { return }
             let last = min(end, offset + chunk) - 1
             let (data, response) = try await URLSession.shared
                 .data(for: request(
@@ -335,7 +363,7 @@ final class ProxyStreamLoader: NSObject,
                 // would corrupt playback.
                 throw URLError(.badServerResponse)
             }
-            if Task.isCancelled { return }
+            if Task.isCancelled || isCancelled(id) { return }
             // Never hand over more than was asked for in this
             // chunk: a server that ignores Range at offset 0
             // returns the whole file, and responding with
@@ -1002,6 +1030,15 @@ final class DanmakuOverlayView: UIView {
         if settings.enabled { setNeedsDisplay() }
     }
 
+    /// CADisplayLink retains its target, so overlay+link is
+    /// a cycle until invalidated. didMoveToWindow(nil) does
+    /// it, but dismantle calls this explicitly so teardown
+    /// never depends on window-removal ordering.
+    func stop() {
+        link?.invalidate()
+        link = nil
+    }
+
     private var screenWidth: CGFloat { max(bounds.width, 1920) }
     private var screenHeight: CGFloat { max(bounds.height, 1080) }
     private var lineHeight: CGFloat { CGFloat(settings.fontSize) * 1.35 }
@@ -1577,7 +1614,13 @@ struct PlayerView: View {
             switchGeneration += 1
             loadGeneration += 1
             reloading = false
+            CrashReporter.breadcrumb("player view disappear")
             playerRef?.pause()
+            // Release our strong reference; dismantle keeps
+            // the player alive briefly on its own so AVKit
+            // can cancel loading requests in order.
+            playerRef = nil
+            playerRefID = nil
         }
         .confirmationDialog(
             L.t("cancelDownloadCurrentConfirm"),
@@ -1829,6 +1872,10 @@ struct PlayerView: View {
             }
         }
         probe.replaceCurrentItem(with: nil)
+        // Exiting during the probe/seek bumps the generation
+        // (onDisappear): never swap into (and play from) a
+        // dismissed player.
+        guard generation == switchGeneration else { return }
         // 4) Swap into the same player: danmaku, subtitles,
         //    transport bar and position all stay. Roll back
         //    to the old item if the new one dies on swap.
@@ -1846,6 +1893,10 @@ struct PlayerView: View {
         resolvingEpisodeName = ""
         if let player = ownPlayer {
             let oldItem = player.currentItem
+            // Stop the old item's proxy fetches before the
+            // swap; rollback re-attaches it and AVFoundation
+            // issues fresh loading requests then.
+            ProxyStreamLoader.cancel(item: oldItem)
             player.replaceCurrentItem(with: item)
             if wasPlaying { player.play() }
             let swappedReady = await StreamAsset.waitReady(
@@ -2308,6 +2359,24 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         var onPlaybackFailed: () -> Void = {}
         var itemObservers: [NSKeyValueObservation] = []
         var notificationObservers: [NSObjectProtocol] = []
+        /// Set in dismantle: late KVO/notification/tick
+        /// deliveries after teardown must not touch the
+        /// player, swap items, or report failure to a
+        /// dismissed view.
+        var tornDown = false
+
+        deinit {
+            // Safety net if dismantle was ever skipped:
+            // KVO/notification observers and the periodic
+            // time observer must not outlive the coordinator.
+            itemObservers.forEach { $0.invalidate() }
+            notificationObservers.forEach {
+                NotificationCenter.default.removeObserver($0)
+            }
+            if let timeObserver, let player {
+                player.removeTimeObserver(timeObserver)
+            }
+        }
         weak var observedItem: AVPlayerItem?
         /// Header-variant fallback for the current stream:
         /// on failure the next variant is swapped in at the
@@ -2318,7 +2387,7 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         var fallbackPosition: Double = 0
 
         func tryNextHeaderVariant(failedItem: AVPlayerItem) -> Bool {
-            guard let player, let streamURL,
+            guard !tornDown, let player, let streamURL,
                   player.currentItem === failedItem,
                   headerVariant + 1 < StreamAsset.variantCount
             else { return false }
@@ -2368,7 +2437,7 @@ struct PlayerControllerView: UIViewControllerRepresentable {
                     [weak self] item, _ in
                     if item.status == .failed {
                         DispatchQueue.main.async {
-                            guard let self else { return }
+                            guard let self, !self.tornDown else { return }
                             if !self.tryNextHeaderVariant(
                                 failedItem: item) {
                                 self.onPlaybackFailed()
@@ -2381,7 +2450,7 @@ struct PlayerControllerView: UIViewControllerRepresentable {
                 NotificationCenter.default.addObserver(
                     forName: .AVPlayerItemFailedToPlayToEndTime,
                     object: item, queue: .main) { [weak self] _ in
-                    guard let self else { return }
+                    guard let self, !self.tornDown else { return }
                     // Only fall through header variants when
                     // playback never really started; a failure
                     // deep into the episode is the reload
@@ -2408,7 +2477,8 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         /// so sheets can never stack or show through each
         /// other.
         func presentSheet(_ which: PlayerView.PlayerSheet) {
-            guard let vc = viewController, !presentingSheet,
+            CrashReporter.breadcrumb("present sheet \(which)")
+            guard !tornDown, let vc = viewController, !presentingSheet,
                   let content = sheetContent else { return }
             if let presented = vc.presentedViewController {
                 presentingSheet = true
@@ -2866,7 +2936,7 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         }
 
         func tick(_ time: CMTime) {
-            guard let player else { return }
+            guard !tornDown, let player else { return }
             if boostActive, player.rate > 0,
                abs(Double(player.rate) - boostEffectiveRate) > 0.01 {
                 player.rate = Float(boostEffectiveRate)
@@ -2915,6 +2985,7 @@ struct PlayerControllerView: UIViewControllerRepresentable {
     }
 
     func makeUIViewController(context: Context) -> AVPlayerViewController {
+        CrashReporter.breadcrumb("player make")
         let item = request.preloadedItem ?? StreamAsset.make(url: request.url, referer: request.referer.isEmpty ? request.episodePageURL : request.referer)
         let player = AVPlayer(playerItem: item)
         let coordinator = context.coordinator
@@ -3161,6 +3232,8 @@ struct PlayerControllerView: UIViewControllerRepresentable {
 
     static func dismantleUIViewController(_ vc: AVPlayerViewController,
                                           coordinator: Coordinator) {
+        CrashReporter.breadcrumb("player dismantle start")
+        coordinator.tornDown = true
         // Last position out before teardown (episode switch or
         // exit); onProgress is bound to this episode.
         if let player = coordinator.player {
@@ -3173,31 +3246,54 @@ struct PlayerControllerView: UIViewControllerRepresentable {
         }
         if let observer = coordinator.timeObserver {
             coordinator.player?.removeTimeObserver(observer)
+            coordinator.timeObserver = nil
         }
         coordinator.itemObservers.forEach { $0.invalidate() }
+        coordinator.itemObservers = []
         coordinator.notificationObservers.forEach {
             NotificationCenter.default.removeObserver($0)
         }
+        coordinator.notificationObservers = []
+        coordinator.observedItem = nil
         coordinator.aiExtractor?.detach()
+        coordinator.aiExtractor = nil
         coordinator.endBoost()
-        coordinator.player?.pause()
-        ProxyStreamLoader.cancel(
-            item: coordinator.player?.currentItem)
-        // Keep the player/item (and its proxy resource
-        // loader) alive briefly after dismissal so in-flight
-        // loading requests are cancelled by AVFoundation
-        // instead of the item deallocating under them,
-        // which crashed about a second after returning to
-        // the episode list.
-        if let player = coordinator.player {
+        coordinator.overlay?.stop()
+        coordinator.overlay?.removeFromSuperview()
+        coordinator.overlay = nil
+        coordinator.subtitleLabel = nil
+        coordinator.secondaryLabel = nil
+        coordinator.aiLabel = nil
+        coordinator.sheetContent = nil
+        let player = coordinator.player
+        player?.pause()
+        ProxyStreamLoader.cancel(item: player?.currentItem)
+        // Detach the player from the view controller while
+        // we still hold it, so AVKit cancels its loading
+        // requests against a live item instead of the item
+        // deallocating under in-flight requests (the crash
+        // about a second after returning to the episode
+        // list). Then keep player/item alive briefly.
+        if let playerVC = vc as? SuzuhanaPlayerViewController {
+            playerVC.onMenuExit = nil
+            playerVC.onControlsVisibility = nil
+            playerVC.onBoostStart = nil
+            playerVC.onBoostEnd = nil
+            playerVC.teardown()
+        }
+        vc.transportBarCustomMenuItems = []
+        vc.player = nil
+        coordinator.viewController = nil
+        coordinator.player = nil
+        if let player {
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
                 ProxyStreamLoader.cancel(item: player.currentItem)
                 player.replaceCurrentItem(with: nil)
+                CrashReporter.breadcrumb(
+                    "player teardown grace elapsed")
             }
         }
-        coordinator.player = nil
-        coordinator.overlay?.removeFromSuperview()
-        coordinator.overlay = nil
+        CrashReporter.breadcrumb("player dismantle end")
     }
 }
 
@@ -3353,6 +3449,27 @@ final class SuzuhanaPlayerViewController: AVPlayerViewController,
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         noteInteraction()
+    }
+
+    /// Called from dismantle: no timer, pending boost work
+    /// or gesture may outlive the player.
+    func teardown() {
+        endBoostTouch()
+        boostPending?.cancel()
+        boostPending = nil
+        hideTimer?.invalidate()
+        hideTimer = nil
+        view.gestureRecognizers?.forEach {
+            view.removeGestureRecognizer($0)
+        }
+        contentOverlayView?.gestureRecognizers?.forEach {
+            contentOverlayView?.removeGestureRecognizer($0)
+        }
+    }
+
+    deinit {
+        hideTimer?.invalidate()
+        boostPending?.cancel()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
