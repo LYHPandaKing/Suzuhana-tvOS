@@ -2545,7 +2545,7 @@ struct ItemGrid: View {
     var focus: FocusState<Int?>.Binding? = nil
     var showProgress = false
     var body: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 232), spacing: 28)], spacing: 28) {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 28), count: 6), spacing: 32) {
             ForEach(items) { item in
                 NavigationLink(value: item) {
                     CoverCard(item: item, showProgress: showProgress)
@@ -4266,17 +4266,48 @@ struct TimelineView: View {
     var body: some View {
         NavigationStack(path: $path) {
             ScrollView {
-                VStack(alignment: .leading, spacing: 28) {
-                    Text(L.t("timeline")).font(.largeTitle.bold())
-                    HStack(spacing: 16) {
-                        ForEach(store.days) { day in
-                            SelectedChip(
-                                label: dayLabel(day),
-                                selected: (selectedDay ?? store.todayId) == day.id,
-                                fixedWidth: 190
-                            ) { selectedDay = day.id }
+                VStack(alignment: .leading, spacing: 32) {
+                    HStack(alignment: .firstTextBaseline, spacing: 24) {
+                        Text(L.t("timeline")).font(.largeTitle.bold())
+                        if let day = store.days.first(where: {
+                            $0.id == (selectedDay ?? store.todayId)
+                        }) {
+                            Text("\(dayLabel(day)) · \(day.items.count) \(L.t("titlesUnit"))")
+                                .font(.title3)
+                                .foregroundColor(.secondary)
                         }
                     }
+                    // Seven equal-width day buttons spanning
+                    // the full content width: no overflow,
+                    // no wrapping, selected day filled,
+                    // today marked with a dot under the label.
+                    HStack(spacing: 16) {
+                        ForEach(store.days) { day in
+                            let selected = (selectedDay ?? store.todayId) == day.id
+                            Button {
+                                selectedDay = day.id
+                            } label: {
+                                VStack(spacing: 6) {
+                                    Text(dayLabel(day))
+                                        .font(.headline)
+                                        .lineLimit(1)
+                                    Circle()
+                                        .fill(day.id == store.todayId
+                                              ? Color.green : Color.clear)
+                                        .frame(width: 8, height: 8)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 14)
+                                .background(selected
+                                            ? Color.green.opacity(0.85)
+                                            : Color.white.opacity(0.10))
+                                .cornerRadius(16)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(selected ? .isSelected : [])
+                        }
+                    }
+                    .focusSection()
                     if store.loading && store.days.isEmpty { ProgressView(L.t("loading")) }
                     if store.calendarFailed && store.days.isEmpty {
                         Text(L.t("loadFail"))
@@ -4290,7 +4321,8 @@ struct TimelineView: View {
                     }?.items ?? [])
                 }
                 .focusSection()
-                .padding(48)
+                .padding(.horizontal, 80)
+                .padding(.vertical, 40)
             }
             .opaquePage()
             .modifier(RootExitWarning(path: $path, tab: 1))
