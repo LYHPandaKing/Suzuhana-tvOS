@@ -2244,8 +2244,11 @@ struct ExternalPlayer: Identifiable {
 /// also hide their own scroll background for the same reason.
 struct OpaquePage: ViewModifier {
     func body(content: Content) -> some View {
-        content
-            .background(Color.black.ignoresSafeArea())
+        ZStack {
+            Color.black.ignoresSafeArea()
+            content
+                .scrollContentBackground(.hidden)
+        }
     }
 }
 
@@ -4224,6 +4227,7 @@ struct RecommendView: View {
                         }
                     }
                 }
+                .focusSection()
                 .padding(40)
             }
             .opaquePage()
@@ -4285,6 +4289,7 @@ struct TimelineView: View {
                         $0.id == (selectedDay ?? store.todayId)
                     }?.items ?? [])
                 }
+                .focusSection()
                 .padding(48)
             }
             .opaquePage()
@@ -4450,6 +4455,7 @@ struct SearchView: View {
                         }, focus: $gridFocus)
                     }
                 }
+                .focusSection()
                 .padding(40)
             }
             .opaquePage()
@@ -4614,6 +4620,7 @@ struct CollectView: View {
                         .buttonStyle(.card)
                     }
                 }
+                .focusSection()
                 .padding(48)
             }
             .opaquePage()
@@ -4664,28 +4671,55 @@ struct MyView: View {
             Spacer()
             Text(value).foregroundColor(.secondary)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// Section group in the ScrollView layout: header
+    /// text above a stack of card rows.
+    @ViewBuilder
+    private func group<Content: View>(_ title: String? = nil,
+                                      @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if let title {
+                Text(title).font(.headline)
+                    .foregroundColor(.secondary)
+            }
+            content()
+        }
     }
 
     var body: some View {
         NavigationStack(path: $path) {
-            List {
-                Section {
+            // ScrollView + LazyVStack, NOT a grouped List:
+            // in a TabView the tvOS tab bar hides when a
+            // List scrolls down and List focus cannot move
+            // above its first row (the in-page title and
+            // section header are not focusable), so the
+            // top menu never came back. The other four
+            // tabs are ScrollViews and return to the tab
+            // bar fine; Mine now matches them, with
+            // focusSection so up from the first row
+            // reaches the tab bar.
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 36) {
+
+                group {
                     Text(L.t("mine")).font(.largeTitle.bold())
                 }
-                Section(L.t("general")) {
+                group(L.t("general")) {
                     NavigationLink(value: "language") {
                         valueRow(title: L.t("language"),
                                  systemImage: "globe",
                                  value: store.language.label)
                     }
                 }
-                Section(L.t("playback")) {
+                group(L.t("playback")) {
                     NavigationLink(value: "danmaku") {
-                        Label(L.t("danmakuSettings"), systemImage: "text.bubble")
+                        Label(L.t("danmakuSettings"), systemImage: "text.bubble").frame(maxWidth: .infinity, alignment: .leading)
                     }
                     NavigationLink(value: "playbackSettings") {
                         Label(L.t("playbackSettings"),
-                              systemImage: "play.rectangle.on.rectangle")
+                              systemImage: "play.rectangle.on.rectangle").frame(maxWidth: .infinity, alignment: .leading)
                     }
                     NavigationLink(value: "defaultPlayer") {
                         valueRow(title: L.t("defaultPlayer"),
@@ -4693,7 +4727,7 @@ struct MyView: View {
                                  value: defaultPlayerLabel)
                     }
                 }
-                Section {
+                group {
                     NavigationLink(value: "uploads") {
                         valueRow(title: L.t("myUploads"),
                                  systemImage: "qrcode",
@@ -4704,7 +4738,7 @@ struct MyView: View {
                     }
                     NavigationLink(value: "bangumi") {
                         Label(L.t("bangumiAccount"),
-                              systemImage: "person.crop.circle.badge.checkmark")
+                              systemImage: "person.crop.circle.badge.checkmark").frame(maxWidth: .infinity, alignment: .leading)
                     }
                     NavigationLink(value: "rules") {
                         valueRow(title: L.t("ruleSettings"),
@@ -4712,19 +4746,19 @@ struct MyView: View {
                                  value: "\(RuleStore.shared.all.count)")
                     }
                 }
-                Section(L.t("data")) {
+                group(L.t("data")) {
                     NavigationLink(value: "exportImport") {
                         Label(L.t("exportImport"),
-                              systemImage: "square.and.arrow.up.on.square")
+                              systemImage: "square.and.arrow.up.on.square").frame(maxWidth: .infinity, alignment: .leading)
                     }
                     NavigationLink(value: "crashReport") {
                         Label(L.t("crashReportTitle"),
-                              systemImage: "exclamationmark.triangle")
+                              systemImage: "exclamationmark.triangle").frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
                 // Destructive actions live in their own group,
                 // away from everyday rows, and always confirm.
-                Section(L.t("dangerZone")) {
+                group(L.t("dangerZone")) {
                     Button(role: .destructive) {
                         confirmClear = "history"
                     } label: {
@@ -4742,15 +4776,13 @@ struct MyView: View {
                     }
                     .disabled(store.favourites.isEmpty)
                 }
+                .padding(.horizontal, 80)
+                .padding(.vertical, 40)
+                .focusSection()
             }
-            .listStyle(.grouped)
+            .buttonStyle(.card)
             .opaquePage()
             .modifier(RootExitWarning(path: $path, tab: 4))
-            // Root page: do not hide the navigation bar
-            // here (pushed pages do), and keep the top
-            // tab menu visible so scrolling this List
-            // can never make it disappear for good.
-            .toolbar(.visible, for: .tabBar)
             .confirmationDialog(
                 confirmClear == "history" ? L.t("clearHistory")
                                           : L.t("clearFav"),
@@ -5188,18 +5220,23 @@ struct ContentView: View {
         // still switch language in place, on the same page.
         TabView(selection: $selectedTab) {
             RecommendView()
+                .background(Color.black.ignoresSafeArea())
                 .tabItem { Label(L.t("recommend"), systemImage: "play.tv") }
                 .tag(0)
             TimelineView()
+                .background(Color.black.ignoresSafeArea())
                 .tabItem { Label(L.t("timeline"), systemImage: "calendar") }
                 .tag(1)
             SearchView()
+                .background(Color.black.ignoresSafeArea())
                 .tabItem { Label(L.t("search"), systemImage: "magnifyingglass") }
                 .tag(2)
             CollectView()
+                .background(Color.black.ignoresSafeArea())
                 .tabItem { Label(L.t("collect"), systemImage: "heart") }
                 .tag(3)
             MyView()
+                .background(Color.black.ignoresSafeArea())
                 .tabItem { Label(L.t("mine"), systemImage: "person.crop.circle") }
                 .tag(4)
         }
