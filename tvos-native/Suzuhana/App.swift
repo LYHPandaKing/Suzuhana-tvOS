@@ -614,7 +614,7 @@ extension DanmakuSettings {
 /// pink) is the default; green stays available. The choice
 /// persists and every accent / selected / checkmark /
 /// progress colour in the app reads `Color.theme`.
-enum ThemeColor: String, CaseIterable {
+nonisolated enum ThemeColor: String, CaseIterable {
     case pink, blue, purple, orange, red, green
     var color: Color {
         switch self {
@@ -641,7 +641,7 @@ enum ThemeColor: String, CaseIterable {
     }
 }
 extension Color {
-    static var theme: Color { ThemeColor.current.color }
+    nonisolated static var theme: Color { ThemeColor.current.color }
 }
 
 final class AppStore: ObservableObject {
