@@ -2361,15 +2361,30 @@ struct EmptyStateView: View {
 struct SelectedChip: View {
     let label: String
     let selected: Bool
+    /// Fixed label width for rows that must stay uniform
+    /// (timeline weekdays): every chip is the same size
+    /// whether selected or not.
+    var fixedWidth: CGFloat? = nil
     let action: () -> Void
     var body: some View {
         Button(action: action) {
             HStack(spacing: 8) {
-                if selected {
-                    Image(systemName: "checkmark").font(.subheadline.bold())
-                }
-                Text(label).fontWeight(selected ? .bold : .regular)
+                // The checkmark space is always reserved
+                // (invisible when unselected) and the label
+                // weight never changes, so selecting a chip
+                // cannot widen it. Without this the timeline
+                // row overflowed and SwiftUI compressed the
+                // first weekday chips until 星期一／二 wrapped
+                // onto two lines.
+                Image(systemName: "checkmark")
+                    .font(.subheadline.bold())
+                    .opacity(selected ? 1 : 0)
+                Text(label)
+                    .fontWeight(.semibold)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
+            .frame(width: fixedWidth)
         }
         .buttonStyle(.bordered)
         .tint(selected ? .green : .gray)
@@ -4198,7 +4213,8 @@ struct TimelineView: View {
                         ForEach(store.days) { day in
                             SelectedChip(
                                 label: dayLabel(day),
-                                selected: (selectedDay ?? store.todayId) == day.id
+                                selected: (selectedDay ?? store.todayId) == day.id,
+                                fixedWidth: 190
                             ) { selectedDay = day.id }
                         }
                     }
