@@ -544,7 +544,7 @@ struct BangumiAccountView: View {
                 Label(L.t("bangumiSyncDone"),
                       systemImage: "checkmark.circle.fill")
                     .font(.headline)
-                    .foregroundColor(.green)
+                    .foregroundColor(.theme)
                 Text(bangumiText("上次同步：\(formatted(lastSync))",
                                  "上次同步：\(formatted(lastSync))",
                                  "Last synced: \(formatted(lastSync))",
@@ -1071,14 +1071,14 @@ struct BangumiConflictView: View {
                              "Watched up to episode \(episode)",
                              "第\(episode)話まで視聴"))
                 .font(.title3)
-                .foregroundColor(isNewer ? .green : .secondary)
+                .foregroundColor(isNewer ? Color.theme : .secondary)
             if isNewer {
                 Text(bangumiText("較新", "较新", "Newer", "新しい"))
                     .font(.headline.bold())
-                    .foregroundColor(.green)
+                    .foregroundColor(.theme)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 6)
-                    .background(Color.green.opacity(0.18))
+                    .background(Color.theme.opacity(0.18))
                     .cornerRadius(10)
             }
         }
@@ -1110,7 +1110,7 @@ struct BangumiConflictView: View {
                                      "Recommended: keep the newer record",
                                      "推奨：新しい記録を保持"))
                         .font(.subheadline)
-                        .foregroundColor(.green)
+                        .foregroundColor(.theme)
                 }
             }
             .frame(maxWidth: .infinity)

@@ -540,7 +540,7 @@ struct OnOffRow: View {
                     .padding(.vertical, 8)
                     .background(
                         Capsule().fill(isOn
-                            ? Color.green
+                            ? Color.theme
                             : Color.white.opacity(0.14)))
             }
             .padding(.vertical, 4)
@@ -749,7 +749,7 @@ struct DanmakuSettingsView: View {
                                                    alignment: .leading)
                                         if ep.number == initialEpisode {
                                             Image(systemName: "checkmark")
-                                                .foregroundColor(.green)
+                                                .foregroundColor(.theme)
                                         }
                                     }
                                     .padding(.vertical, 4)
@@ -1498,7 +1498,7 @@ struct PlayerView: View {
                             .font(.system(size: 26, weight: .bold))
                             .foregroundColor(.white)
                         Spacer()
-                        Circle().fill(Color.green)
+                        Circle().fill(Color.theme)
                             .frame(width: 9, height: 9)
                         Text(L.t("debugEverySecond"))
                             .font(.system(size: 16))
@@ -2044,14 +2044,14 @@ struct PlayerEpisodeListView: View {
                                        alignment: .leading)
                             if ep.name == request.episodeName {
                                 Image(systemName: "play.fill")
-                                    .foregroundColor(.green)
+                                    .foregroundColor(.theme)
                             } else if store.isWatched(
                                 bgmId: request.bgmId,
                                 episodeNumber: ep.number) {
                                 Label(L.t("completed"),
                                       systemImage: "checkmark.circle.fill")
                                     .font(.subheadline)
-                                    .foregroundColor(.green)
+                                    .foregroundColor(.theme)
                             }
                             if resolvingName == ep.name {
                                 ProgressView()

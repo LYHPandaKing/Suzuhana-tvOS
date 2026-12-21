@@ -2066,7 +2066,7 @@ struct DownloadTasksView: View {
                     .multilineTextAlignment(.center)
                 if let url = task.url {
                     QRCodeView(text: url)
-                    Text(url).font(.headline).foregroundColor(.green)
+                    Text(url).font(.headline).foregroundColor(.theme)
                 }
                 if let expires = DownloadTask.formattedExpiry(task.expiresAt) {
                     Text("\(L.t("expires"))：\(expires)")

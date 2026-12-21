@@ -609,6 +609,41 @@ extension DanmakuSettings {
 // MARK: - App store (catalogue, favourites, history, settings)
 
 @MainActor
+
+/// User-selectable accent theme. Pink (the Suzuhana chick
+/// pink) is the default; green stays available. The choice
+/// persists and every accent / selected / checkmark /
+/// progress colour in the app reads `Color.theme`.
+enum ThemeColor: String, CaseIterable {
+    case pink, blue, purple, orange, red, green
+    var color: Color {
+        switch self {
+        case .pink: return Color(red: 0.98, green: 0.55, blue: 0.72)
+        case .blue: return .blue
+        case .purple: return .purple
+        case .orange: return .orange
+        case .red: return .red
+        case .green: return .green
+        }
+    }
+    var label: String {
+        switch self {
+        case .pink: return appText("粉紅", "粉红", "Pink", "ピンク")
+        case .blue: return appText("藍色", "蓝色", "Blue", "ブルー")
+        case .purple: return appText("紫色", "紫色", "Purple", "パープル")
+        case .orange: return appText("橙色", "橙色", "Orange", "オレンジ")
+        case .red: return appText("紅色", "红色", "Red", "レッド")
+        case .green: return appText("綠色", "绿色", "Green", "グリーン")
+        }
+    }
+    static var current: ThemeColor {
+        ThemeColor(rawValue: UserDefaults.standard.string(forKey: "themeColor") ?? "") ?? .pink
+    }
+}
+extension Color {
+    static var theme: Color { ThemeColor.current.color }
+}
+
 final class AppStore: ObservableObject {
     @Published var days: [CalendarDay] = []
     @Published var seasonItems: [BangumiItem] = []
@@ -1082,6 +1117,9 @@ final class AppStore: ObservableObject {
     @Published var aiSubtitleEnabled = false {
         didSet { saveSetting(aiSubtitleEnabled, "aiSubtitleEnabled") }
     }
+    @Published var themeColor: ThemeColor = .pink {
+        didSet { saveSetting(themeColor.rawValue, "themeColor") }
+    }
     @Published var language: AppLanguage = .zhHant {
         didSet { L.lang = language; saveSetting(language.rawValue, "language") }
     }
@@ -1296,6 +1334,8 @@ final class AppStore: ObservableObject {
             subtitleConversion = DanmakuTextConversion(rawValue: v)
         }
         aiSubtitleEnabled = defaults.bool(forKey: "aiSubtitleEnabled")
+        if let v = defaults.string(forKey: "themeColor"),
+           let t = ThemeColor(rawValue: v) { themeColor = t }
         if let v = defaults.string(forKey: "language"),
            let lang = AppLanguage(rawValue: v) { language = lang }
         L.lang = language
@@ -2390,7 +2430,7 @@ struct SelectedChip: View {
             .frame(width: fixedWidth)
         }
         .buttonStyle(.bordered)
-        .tint(selected ? .green : .gray)
+        .tint(selected ? Color.theme : .gray)
     }
 }
 
@@ -2478,7 +2518,7 @@ struct CoverCard: View {
                 if let fraction = store.progressFraction(
                     bgmId: item.id, episodeName: entry.episodeName) {
                     ProgressView(value: fraction)
-                        .tint(.green)
+                        .tint(.theme)
                         .frame(width: 220)
                 }
                 Text("\(L.t("continueWatching")) · \(entry.episodeName)")
@@ -3731,7 +3771,7 @@ struct EpisodeListView: View {
                                                    episodeNumber: ep.number) {
                                     Label(L.t("completed"),
                                           systemImage: "checkmark.circle.fill")
-                                        .font(.subheadline).foregroundColor(.green)
+                                        .font(.subheadline).foregroundColor(.theme)
                                 } else if pos > 0 {
                                     Text("\(L.t("watchedTo")) \(Self.mmss(pos))")
                                         .font(.subheadline).foregroundColor(.secondary)
@@ -3935,7 +3975,7 @@ struct EpisodeListView: View {
                 Text("\(resume.0.name) · \(L.t("watchedTo")) \(Self.mmss(resume.1))")
                 if let fraction = store.progressFraction(
                     bgmId: item.id, episodeName: resume.0.name) {
-                    ProgressView(value: fraction).tint(.green)
+                    ProgressView(value: fraction).tint(.theme)
                 }
             } else {
                 Text(L.t("noResumeInfo")).foregroundColor(.secondary)
@@ -4293,13 +4333,13 @@ struct TimelineView: View {
                                         .lineLimit(1)
                                     Circle()
                                         .fill(day.id == store.todayId
-                                              ? Color.green : Color.clear)
+                                              ? Color.theme : Color.clear)
                                         .frame(width: 8, height: 8)
                                 }
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 14)
                                 .background(selected
-                                            ? Color.green.opacity(0.85)
+                                            ? Color.theme.opacity(0.85)
                                             : Color.white.opacity(0.10))
                                 .cornerRadius(16)
                             }
@@ -4589,7 +4629,7 @@ struct CollectView: View {
                                         bgmId: entry.item.id,
                                         episodeName: entry.episodeName) {
                                         ProgressView(value: fraction)
-                                            .tint(.green)
+                                            .tint(.theme)
                                             .frame(maxWidth: 720)
                                     }
                                 }
@@ -4635,7 +4675,7 @@ struct CollectView: View {
                                         bgmId: entry.item.id,
                                         episodeName: entry.episodeName) {
                                         ProgressView(value: fraction)
-                                            .tint(.green)
+                                            .tint(.theme)
                                             .frame(maxWidth: 560)
                                     }
                                 }
@@ -4644,7 +4684,7 @@ struct CollectView: View {
                                     Label(L.t("continueWatching"),
                                           systemImage: "play.fill")
                                         .font(.subheadline)
-                                        .foregroundColor(.green)
+                                        .foregroundColor(.theme)
                                 }
                             }
                             .padding(.vertical, 8)
@@ -4744,6 +4784,11 @@ struct MyView: View {
                                  systemImage: "globe",
                                  value: store.language.label)
                     }
+                    NavigationLink(value: "theme") {
+                        valueRow(title: appText("主題色", "主题色", "Theme colour", "テーマカラー"),
+                                 systemImage: "paintpalette",
+                                 value: store.themeColor.label)
+                    }
                 }
                 group(L.t("playback")) {
                     NavigationLink(value: "danmaku") {
@@ -4840,6 +4885,7 @@ struct MyView: View {
             .navigationDestination(for: String.self) { route in
                 switch route {
                 case "language": LanguageSettingsView()
+                case "theme": ThemeSettingsView()
                 case "defaultPlayer": DefaultPlayerSettingsView()
                 case "uploads": UploadsView()
                 case "danmaku": DanmakuSettingsView()
@@ -4879,6 +4925,39 @@ private struct CheckmarkRow: View {
 /// a language applies it in place (labels switch on
 /// this page too) and stays here, like tvOS Settings;
 /// Menu returns to Mine, whose row shows the new value.
+struct ThemeSettingsView: View {
+    @EnvironmentObject var store: AppStore
+    var body: some View {
+        List {
+            Section {
+                Text(appText("主題色", "主题色", "Theme colour", "テーマカラー"))
+                    .font(.largeTitle.bold())
+            }
+            Section {
+                ForEach(ThemeColor.allCases, id: \.rawValue) { theme in
+                    Button {
+                        store.themeColor = theme
+                    } label: {
+                        HStack(spacing: 24) {
+                            Circle().fill(theme.color)
+                                .frame(width: 44, height: 44)
+                            Text(theme.label)
+                            Spacer()
+                            Image(systemName: "checkmark")
+                                .foregroundColor(theme.color)
+                                .opacity(store.themeColor == theme ? 1 : 0)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .accessibilityAddTraits(store.themeColor == theme ? .isSelected : [])
+                }
+            }
+        }
+        .opaquePage()
+        .toolbar(.hidden, for: .navigationBar)
+    }
+}
+
 struct LanguageSettingsView: View {
     @EnvironmentObject var store: AppStore
     var body: some View {
@@ -5169,7 +5248,7 @@ struct RulesView: View {
                             if store.enabledRules.contains(rule.name) {
                                 Label(L.t("on"),
                                       systemImage: "checkmark.circle.fill")
-                                    .foregroundColor(.green)
+                                    .foregroundColor(.theme)
                             } else {
                                 Label(L.t("off"), systemImage: "circle")
                                     .foregroundColor(.secondary)
@@ -5273,6 +5352,7 @@ struct ContentView: View {
                 .tag(4)
         }
         .background(Color.black.ignoresSafeArea())
+        .tint(store.themeColor.color)
         .onExitCommand {
             _ = ExitRouter.shared.handle(
                 tab: selectedTab,
