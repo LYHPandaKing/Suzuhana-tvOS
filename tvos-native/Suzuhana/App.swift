@@ -4564,14 +4564,26 @@ struct MyView: View {
                     Text(L.t("mine")).font(.largeTitle.bold())
                 }
                 Section(L.t("general")) {
-                    Picker(L.t("language"), selection: Binding(
-                        get: { store.language },
-                        set: { store.language = $0 })) {
-                        ForEach(AppLanguage.allCases, id: \.rawValue) { lang in
-                            Text(lang.label).tag(lang)
+                    // Chips, not a segmented Picker: the
+                    // segmented control at the top of this
+                    // List trapped upward focus, so after
+                    // scrolling down the top tab menu never
+                    // came back even at the first row.
+                    // Plain buttons let focus move up to
+                    // the tab bar again.
+                    VStack(alignment: .leading, spacing: 16) {
+                        Text(L.t("language"))
+                        HStack(spacing: 16) {
+                            ForEach(AppLanguage.allCases,
+                                    id: \.rawValue) { lang in
+                                SelectedChip(
+                                    label: lang.label,
+                                    selected: store.language == lang
+                                ) { store.language = lang }
+                            }
                         }
                     }
-                    .pickerStyle(.segmented)
+                    .padding(.vertical, 8)
                 }
                 Section(L.t("playback")) {
                     NavigationLink(value: "danmaku") {
@@ -4581,17 +4593,27 @@ struct MyView: View {
                         Label(L.t("playbackSettings"),
                               systemImage: "play.rectangle.on.rectangle")
                     }
-                    Picker(L.t("defaultPlayer"), selection: Binding(
-                        get: { store.defaultPlayer },
-                        set: { store.defaultPlayer = $0 })) {
-                        Text(L.t("askEach")).tag("ask")
-                        Text(L.t("internal")).tag("internal")
-                        ForEach(ExternalPlayer.selectable(
-                            defaultId: store.defaultPlayer)) { player in
-                            Text(player.selectionLabel).tag(player.id)
+                    VStack(alignment: .leading, spacing: 16) {
+                        Text(L.t("defaultPlayer"))
+                        HStack(spacing: 16) {
+                            SelectedChip(
+                                label: L.t("askEach"),
+                                selected: store.defaultPlayer == "ask"
+                            ) { store.defaultPlayer = "ask" }
+                            SelectedChip(
+                                label: L.t("internal"),
+                                selected: store.defaultPlayer == "internal"
+                            ) { store.defaultPlayer = "internal" }
+                            ForEach(ExternalPlayer.selectable(
+                                defaultId: store.defaultPlayer)) { player in
+                                SelectedChip(
+                                    label: player.selectionLabel,
+                                    selected: store.defaultPlayer == player.id
+                                ) { store.defaultPlayer = player.id }
+                            }
                         }
                     }
-                    .pickerStyle(.segmented)
+                    .padding(.vertical, 8)
                 }
                 Section {
                     NavigationLink(value: "uploads") {
@@ -4615,6 +4637,10 @@ struct MyView: View {
                         Label(L.t("exportImport"),
                               systemImage: "square.and.arrow.up.on.square")
                     }
+                    NavigationLink(value: "crashReport") {
+                        Label(L.t("crashReportTitle"),
+                              systemImage: "exclamationmark.triangle")
+                    }
                 }
                 // Destructive actions live in their own group,
                 // away from everyday rows, and always confirm.
@@ -4637,7 +4663,11 @@ struct MyView: View {
             }
             .opaquePage()
             .modifier(RootExitWarning(path: $path))
-            .toolbar(.hidden, for: .navigationBar) // no floating grey title overlay
+            // Root page: do not hide the navigation bar
+            // here (pushed pages do), and keep the top
+            // tab menu visible so scrolling this List
+            // can never make it disappear for good.
+            .toolbar(.visible, for: .tabBar)
             .confirmationDialog(
                 confirmClear == "history" ? L.t("clearHistory")
                                           : L.t("clearFav"),
@@ -4667,9 +4697,73 @@ struct MyView: View {
                 case "bangumi": BangumiAccountView()
                 case "playbackSettings": PlaybackSettingsView()
                 case "exportImport": ExportImportView()
+                case "crashReport": CrashReportView()
                 default: RulesView()
                 }
             }
+        }
+    }
+}
+
+extension Array {
+    func chunked(into size: Int) -> [[Element]] {
+        stride(from: 0, to: count, by: size).map {
+            Array(self[$0..<Swift.min($0 + size, count)])
+        }
+    }
+}
+
+/// Manual entry for the crash record (My > Data), so it
+/// can be found even if the launch alert was missed or
+/// no report was captured. Shows the full report and
+/// the last breadcrumb either way.
+struct CrashReportView: View {
+    @State private var report: String?
+    @State private var breadcrumb: String?
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
+                Text(L.t("crashReportTitle"))
+                    .font(.largeTitle.bold())
+                Text(L.t("crashReportHint"))
+                    .foregroundColor(.secondary)
+                if let breadcrumb {
+                    Text(breadcrumb)
+                        .font(.system(.callout, design: .monospaced))
+                        .foregroundColor(.secondary)
+                }
+                if let report {
+                    // Focusable chunks so the remote can
+                    // scroll a long backtrace.
+                    ForEach(Array(report
+                        .components(separatedBy: "\n")
+                        .chunked(into: 12).enumerated()),
+                        id: \.offset) { _, lines in
+                        Text(lines.joined(separator: "\n"))
+                            .font(.system(.callout,
+                                          design: .monospaced))
+                            .focusable()
+                    }
+                    Button(role: .destructive) {
+                        CrashReporter.clearReport()
+                        self.report = nil
+                    } label: {
+                        Label(L.t("crashReportDismiss"),
+                              systemImage: "trash")
+                    }
+                } else {
+                    Text(L.t("crashReportNone"))
+                        .foregroundColor(.secondary)
+                }
+            }
+            .padding(48)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .opaquePage()
+        .toolbar(.hidden, for: .navigationBar)
+        .onAppear {
+            report = CrashReporter.pendingReport()
+            breadcrumb = CrashReporter.lastBreadcrumb()
         }
     }
 }
@@ -4931,9 +5025,18 @@ struct ContentView: View {
         .onAppear {
             // Previous run crashed: show what was captured
             // (signal/exception, breadcrumb, backtrace) so it
-            // can be photographed and reported. Dismissing
-            // clears it; it is never shown twice.
+            // can be photographed and reported.
             crashReport = CrashReporter.pendingReport()
+        }
+        .task {
+            // Re-check after launch settles: an alert set
+            // during the first onAppear can be swallowed
+            // while the TabView is still being presented.
+            // The same record is also under My > Data.
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            if crashReport == nil {
+                crashReport = CrashReporter.pendingReport()
+            }
         }
         .alert(L.t("crashReportTitle"),
                isPresented: Binding(

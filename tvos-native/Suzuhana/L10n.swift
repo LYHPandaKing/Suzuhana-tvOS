@@ -208,6 +208,8 @@ enum L {
         "stayHere": [.zhHant: "否，留在程式", .zhHans: "否，留在程序", .en: "No, stay", .ja: "いいえ、留まる"],
         "downloadQueued": [.zhHant: "已加入下載任務", .zhHans: "已加入下载任务", .en: "Added to download tasks", .ja: "ダウンロードタスクに追加しました"],
         "crashReportTitle": [.zhHant: "上次異常退出紀錄", .zhHans: "上次异常退出记录", .en: "Last crash report", .ja: "前回のクラッシュ記録"],
+        "crashReportNone": [.zhHant: "目前沒有異常退出紀錄。若程式曾彈回桌面但這裡沒有紀錄，代表系統在程式能記錄之前已將它結束，請把當時畫面拍下回報。", .zhHans: "目前没有异常退出记录。若程序曾弹回桌面但这里没有记录，代表系统在程序能记录之前已将它结束，请把当时画面拍下回报。", .en: "No crash report is stored. If the app dropped to the Home screen but nothing is recorded here, the system ended it before it could record; please photograph what was on screen.", .ja: "クラッシュ記録はありません。ホーム画面に戻ったのに記録がない場合、記録前にシステムに終了されています。その時の画面を撮影してください。"],
+        "crashReportHint": [.zhHant: "程式異常退出後，下次開啟會自動彈出此紀錄；亦可隨時在此查看。", .zhHans: "程序异常退出后，下次开启会自动弹出此记录；也可随时在此查看。", .en: "After a crash this record pops up on next launch; you can also view it here any time.", .ja: "クラッシュ後は次回起動時に自動表示されます。ここでもいつでも確認できます。"],
         "crashReportDismiss": [.zhHant: "關閉並清除", .zhHans: "关闭并清除", .en: "Dismiss and clear", .ja: "閉じて消去"],
         "close": [.zhHant: "關閉", .zhHans: "关闭", .en: "Close", .ja: "閉じる"],
         "ruleRepo": [.zhHant: "規則來源（Repo）", .zhHans: "规则来源（Repo）", .en: "Rule source (repo)", .ja: "ルールソース（リポジトリ）"],

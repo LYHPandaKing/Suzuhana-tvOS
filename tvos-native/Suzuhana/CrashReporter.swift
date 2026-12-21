@@ -148,6 +148,17 @@ enum CrashReporter {
         return text
     }
 
+    /// Last breadcrumb, shown in the manual crash
+    /// record page even when no report was captured.
+    static func lastBreadcrumb() -> String? {
+        guard let text = try? String(contentsOf: breadcrumbURL,
+                                     encoding: .utf8),
+              !text.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty
+        else { return nil }
+        return text
+    }
+
     static func clearReport() {
         try? FileManager.default.removeItem(at: reportURL)
     }
