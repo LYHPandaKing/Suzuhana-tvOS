@@ -42,6 +42,7 @@ enum L {
         "defaultPlayer": [.zhHant: "預設播放器", .zhHans: "默认播放器", .en: "Default player", .ja: "デフォルトプレーヤー"],
         "askEach": [.zhHant: "每次詢問", .zhHans: "每次询问", .en: "Ask each time", .ja: "毎回確認"],
         "internal": [.zhHant: "Suzuhana 內置", .zhHans: "Suzuhana 内置", .en: "Suzuhana built-in", .ja: "Suzuhana 内蔵"],
+        "externalPlayer": [.zhHant: "外部播放器", .zhHans: "外部播放器", .en: "External player", .ja: "外部プレーヤー"],
         "sources": [.zhHant: "播放來源", .zhHans: "播放来源", .en: "Sources", .ja: "再生ソース"],
         "data": [.zhHant: "資料", .zhHans: "资料", .en: "Data", .ja: "データ"],
         "clearHistory": [.zhHant: "清除觀看歷史", .zhHans: "清除观看历史", .en: "Clear watch history", .ja: "視聴履歴を消去"],

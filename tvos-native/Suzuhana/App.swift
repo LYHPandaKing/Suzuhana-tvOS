@@ -3850,6 +3850,22 @@ struct EpisodeListView: View {
         .fullScreenCover(item: $playing) { req in
             PlayerView(request: req).environmentObject(store).environmentObject(uploads)
         }
+        .onChange(of: playing?.id) { id in
+            // Player dismissed: put focus back on an episode
+            // row. If focus restoration lands on the tab bar
+            // instead, the next Menu press used to suspend
+            // the app from the episode list.
+            if id == nil {
+                let restore = focusedEpisode
+                    ?? sortedEpisodes.first?.id
+                focusedEpisode = nil
+                Task { @MainActor in
+                    try? await Task.sleep(
+                        nanoseconds: 250_000_000)
+                    focusedEpisode = restore
+                }
+            }
+        }
         .confirmationDialog(L.t("choosePlayer"), isPresented: Binding(
             get: { picker != nil },
             set: { if !$0 { picker = nil } })) {
@@ -4040,28 +4056,67 @@ struct EpisodeListView: View {
 }
 
 
-// MARK: - Root exit warning
+// MARK: - Exit (Menu) routing
 //
-// Attached ONLY to the home (Recommend) tab root. The exit
-// warning may appear only there: Menu on a pushed page pops
-// one navigation level, and Menu at any other tab root keeps
-// the system behaviour. The handler checks the navigation
-// path itself, so it stays correct even though the root view
-// remains in the hierarchy under a pushed page (which is how
-// the warning used to surface from other pages).
+// Root cause of "back drops to the tvOS home screen from
+// anywhere": onExitCommand is delivered through the focus
+// chain. When a page has no focusable element (or focus
+// restoration after the player lands nowhere), focus sits
+// on the top tab bar, which is OUTSIDE every tab's
+// NavigationStack, so no page handler ever sees Menu and
+// the system suspends the app. It was never a crash.
+//
+// Defence in depth:
+// 1. Every page keeps a focusable element (audited; empty
+//    states have a real back button).
+// 2. Each tab root registers its navigation path here and
+//    ContentView puts an onExitCommand on the TabView
+//    itself, so Menu pressed while focus is on the tab bar
+//    still pops one level instead of exiting.
+// 3. Only the home (Recommend) root may exit the app;
+//    Menu at any other tab root returns to the home tab.
+final class ExitRouter {
+    static let shared = ExitRouter()
+    var paths: [Int: Binding<NavigationPath>] = [:]
+    /// Set by ContentView: switch to the home tab.
+    var goHome: () -> Void = {}
+    private init() {}
+
+    /// Returns true when the exit was handled here.
+    func handle(tab: Int, uploadsActive: Bool,
+                showWarning: () -> Void) -> Bool {
+        if var path = paths[tab], !path.wrappedValue.isEmpty {
+            path.wrappedValue.removeLast()
+            return true
+        }
+        if tab != 0 {
+            goHome()
+            return true
+        }
+        if uploadsActive {
+            showWarning()
+        } else {
+            RootExitWarning.suspendApp()
+        }
+        return true
+    }
+}
+
 struct RootExitWarning: ViewModifier {
     @Binding var path: NavigationPath
+    var tab: Int = 0
     @EnvironmentObject var uploads: UploadStore
     @State private var showWarning = false
     func body(content: Content) -> some View {
         content
+            .onAppear {
+                ExitRouter.shared.paths[tab] = $path
+            }
             .onExitCommand {
-                if !path.isEmpty {
-                    path.removeLast()
-                } else if uploads.activeCount > 0 {
+                _ = ExitRouter.shared.handle(
+                    tab: tab,
+                    uploadsActive: uploads.activeCount > 0) {
                     showWarning = true
-                } else {
-                    Self.suspendApp()
                 }
             }
             .confirmationDialog(L.t("exitInterruptTitle"),
@@ -4172,7 +4227,7 @@ struct RecommendView: View {
                 .padding(40)
             }
             .opaquePage()
-            .modifier(RootExitWarning(path: $path))
+            .modifier(RootExitWarning(path: $path, tab: 0))
             .navigationDestination(for: BangumiItem.self) { DetailView(item: $0) }
         }
         .task {
@@ -4233,7 +4288,7 @@ struct TimelineView: View {
                 .padding(48)
             }
             .opaquePage()
-            .modifier(RootExitWarning(path: $path))
+            .modifier(RootExitWarning(path: $path, tab: 1))
             .navigationDestination(for: BangumiItem.self) { DetailView(item: $0) }
         }
         .task { await store.loadCalendar() }
@@ -4398,7 +4453,7 @@ struct SearchView: View {
                 .padding(40)
             }
             .opaquePage()
-            .modifier(RootExitWarning(path: $path))
+            .modifier(RootExitWarning(path: $path, tab: 2))
             .navigationDestination(for: BangumiItem.self) { DetailView(item: $0) }
         }
         .onChange(of: query) { newValue in
@@ -4511,12 +4566,14 @@ struct CollectView: View {
                     if store.favourites.isEmpty {
                         Text(L.t("noFav"))
                             .foregroundColor(.secondary)
+                            .focusable()
                     } else {
                         ItemGrid(items: store.favourites, showProgress: true)
                     }
                     Text(L.t("history")).font(.title2.bold()).padding(.top, 16)
                     if store.history.isEmpty {
                         Text(L.t("noHistory")).foregroundColor(.secondary)
+                            .focusable()
                     }
                     ForEach(store.history) { entry in
                         NavigationLink(value: entry.item) {
@@ -4560,12 +4617,22 @@ struct CollectView: View {
                 .padding(48)
             }
             .opaquePage()
-            .modifier(RootExitWarning(path: $path))
+            .modifier(RootExitWarning(path: $path, tab: 3))
             .navigationDestination(for: BangumiItem.self) { DetailView(item: $0) }
         }
     }
 }
 
+/// "Mine" tab, laid out like the Apple TV Settings app:
+/// a standard grouped List whose rows are plain
+/// NavigationLinks / Buttons with a Label and, where a
+/// setting has a current value, that value on the right
+/// (the chevron is the system's). No custom chips or
+/// small buttons, so every row gets the standard tvOS
+/// focus magnification and focus moves row to row, up
+/// to the tab bar included. Single-choice settings
+/// (language, default player) push a checkmark list
+/// instead of stacking options inline.
 struct MyView: View {
     @EnvironmentObject var store: AppStore
     @EnvironmentObject var uploads: UploadStore
@@ -4573,6 +4640,32 @@ struct MyView: View {
     /// Which destructive clear is awaiting confirmation:
     /// "history" or "favourites".
     @State private var confirmClear: String?
+
+    /// Current default-player choice as shown on the row:
+    /// ask / built-in / the external player's own name
+    /// (with its not-installed note when applicable).
+    private var defaultPlayerLabel: String {
+        switch store.defaultPlayer {
+        case "ask": return L.t("askEach")
+        case "internal": return L.t("internal")
+        default:
+            return ExternalPlayer.all
+                .first { $0.id == store.defaultPlayer }?
+                .selectionLabel ?? L.t("askEach")
+        }
+    }
+
+    /// Standard settings row: Label on the left, current
+    /// value in secondary colour on the right.
+    private func valueRow(title: String, systemImage: String,
+                          value: String) -> some View {
+        HStack {
+            Label(title, systemImage: systemImage)
+            Spacer()
+            Text(value).foregroundColor(.secondary)
+        }
+    }
+
     var body: some View {
         NavigationStack(path: $path) {
             List {
@@ -4580,26 +4673,11 @@ struct MyView: View {
                     Text(L.t("mine")).font(.largeTitle.bold())
                 }
                 Section(L.t("general")) {
-                    // Chips, not a segmented Picker: the
-                    // segmented control at the top of this
-                    // List trapped upward focus, so after
-                    // scrolling down the top tab menu never
-                    // came back even at the first row.
-                    // Plain buttons let focus move up to
-                    // the tab bar again.
-                    VStack(alignment: .leading, spacing: 16) {
-                        Text(L.t("language"))
-                        HStack(spacing: 16) {
-                            ForEach(AppLanguage.allCases,
-                                    id: \.rawValue) { lang in
-                                SelectedChip(
-                                    label: lang.label,
-                                    selected: store.language == lang
-                                ) { store.language = lang }
-                            }
-                        }
+                    NavigationLink(value: "language") {
+                        valueRow(title: L.t("language"),
+                                 systemImage: "globe",
+                                 value: store.language.label)
                     }
-                    .padding(.vertical, 8)
                 }
                 Section(L.t("playback")) {
                     NavigationLink(value: "danmaku") {
@@ -4609,32 +4687,17 @@ struct MyView: View {
                         Label(L.t("playbackSettings"),
                               systemImage: "play.rectangle.on.rectangle")
                     }
-                    VStack(alignment: .leading, spacing: 16) {
-                        Text(L.t("defaultPlayer"))
-                        HStack(spacing: 16) {
-                            SelectedChip(
-                                label: L.t("askEach"),
-                                selected: store.defaultPlayer == "ask"
-                            ) { store.defaultPlayer = "ask" }
-                            SelectedChip(
-                                label: L.t("internal"),
-                                selected: store.defaultPlayer == "internal"
-                            ) { store.defaultPlayer = "internal" }
-                            ForEach(ExternalPlayer.selectable(
-                                defaultId: store.defaultPlayer)) { player in
-                                SelectedChip(
-                                    label: player.selectionLabel,
-                                    selected: store.defaultPlayer == player.id
-                                ) { store.defaultPlayer = player.id }
-                            }
-                        }
+                    NavigationLink(value: "defaultPlayer") {
+                        valueRow(title: L.t("defaultPlayer"),
+                                 systemImage: "play.tv",
+                                 value: defaultPlayerLabel)
                     }
-                    .padding(.vertical, 8)
                 }
                 Section {
                     NavigationLink(value: "uploads") {
-                        Label("\(L.t("myUploads")) (\(uploads.totalCount))",
-                              systemImage: "qrcode")
+                        valueRow(title: L.t("myUploads"),
+                                 systemImage: "qrcode",
+                                 value: "\(uploads.totalCount)")
                     }
                     if uploads.busy || !uploads.status.isEmpty {
                         Text(uploads.status).foregroundColor(.secondary)
@@ -4644,8 +4707,9 @@ struct MyView: View {
                               systemImage: "person.crop.circle.badge.checkmark")
                     }
                     NavigationLink(value: "rules") {
-                        Label("\(L.t("ruleSettings")) (\(RuleStore.shared.all.count))",
-                              systemImage: "list.bullet.rectangle")
+                        valueRow(title: L.t("ruleSettings"),
+                                 systemImage: "list.bullet.rectangle",
+                                 value: "\(RuleStore.shared.all.count)")
                     }
                 }
                 Section(L.t("data")) {
@@ -4664,21 +4728,24 @@ struct MyView: View {
                     Button(role: .destructive) {
                         confirmClear = "history"
                     } label: {
-                        Label("\(L.t("clearHistory")) (\(store.history.count))",
-                              systemImage: "trash")
+                        valueRow(title: L.t("clearHistory"),
+                                 systemImage: "trash",
+                                 value: "\(store.history.count)")
                     }
                     .disabled(store.history.isEmpty)
                     Button(role: .destructive) {
                         confirmClear = "favourites"
                     } label: {
-                        Label("\(L.t("clearFav")) (\(store.favourites.count))",
-                              systemImage: "trash")
+                        valueRow(title: L.t("clearFav"),
+                                 systemImage: "trash",
+                                 value: "\(store.favourites.count)")
                     }
                     .disabled(store.favourites.isEmpty)
                 }
             }
+            .listStyle(.grouped)
             .opaquePage()
-            .modifier(RootExitWarning(path: $path))
+            .modifier(RootExitWarning(path: $path, tab: 4))
             // Root page: do not hide the navigation bar
             // here (pushed pages do), and keep the top
             // tab menu visible so scrolling this List
@@ -4708,6 +4775,8 @@ struct MyView: View {
             .navigationDestination(for: BangumiItem.self) { DetailView(item: $0) }
             .navigationDestination(for: String.self) { route in
                 switch route {
+                case "language": LanguageSettingsView()
+                case "defaultPlayer": DefaultPlayerSettingsView()
                 case "uploads": UploadsView()
                 case "danmaku": DanmakuSettingsView()
                 case "bangumi": BangumiAccountView()
@@ -4718,6 +4787,98 @@ struct MyView: View {
                 }
             }
         }
+    }
+}
+
+/// One checkmark row of a single-choice settings list.
+/// A plain Button in a grouped List, so it takes the
+/// standard tvOS focus treatment; the checkmark space
+/// is always reserved so labels never shift.
+private struct CheckmarkRow: View {
+    let title: String
+    let selected: Bool
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            HStack {
+                Text(title)
+                Spacer()
+                Image(systemName: "checkmark")
+                    .opacity(selected ? 1 : 0)
+            }
+        }
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+/// Language picker pushed from Mine > General. Picking
+/// a language applies it in place (labels switch on
+/// this page too) and stays here, like tvOS Settings;
+/// Menu returns to Mine, whose row shows the new value.
+struct LanguageSettingsView: View {
+    @EnvironmentObject var store: AppStore
+    var body: some View {
+        List {
+            Section {
+                Text(L.t("language")).font(.largeTitle.bold())
+            }
+            Section {
+                ForEach(AppLanguage.allCases, id: \.rawValue) { lang in
+                    CheckmarkRow(title: lang.label,
+                                 selected: store.language == lang) {
+                        store.language = lang
+                    }
+                }
+            }
+        }
+        .listStyle(.grouped)
+        .opaquePage()
+        .toolbar(.hidden, for: .navigationBar)
+    }
+}
+
+/// Default-player picker pushed from Mine > Playback:
+/// ask each time, the built-in player, or an installed
+/// external player. The saved default stays listed
+/// (marked not installed) even if its app was removed,
+/// so the current selection is never blank.
+struct DefaultPlayerSettingsView: View {
+    @EnvironmentObject var store: AppStore
+    var body: some View {
+        List {
+            Section {
+                Text(L.t("defaultPlayer")).font(.largeTitle.bold())
+            }
+            Section {
+                CheckmarkRow(title: L.t("askEach"),
+                             selected: store.defaultPlayer == "ask") {
+                    store.defaultPlayer = "ask"
+                }
+                CheckmarkRow(title: L.t("internal"),
+                             selected: store.defaultPlayer == "internal") {
+                    store.defaultPlayer = "internal"
+                }
+            }
+            // Hidden entirely when no external player is
+            // installed (and none is the saved default),
+            // rather than showing an empty group.
+            if !ExternalPlayer.selectable(
+                defaultId: store.defaultPlayer).isEmpty {
+                Section(L.t("externalPlayer")) {
+                    ForEach(ExternalPlayer.selectable(
+                        defaultId: store.defaultPlayer)) { player in
+                        CheckmarkRow(
+                            title: player.selectionLabel,
+                            selected: store.defaultPlayer == player.id) {
+                            store.defaultPlayer = player.id
+                        }
+                    }
+                }
+            }
+        }
+        .listStyle(.grouped)
+        .opaquePage()
+        .toolbar(.hidden, for: .navigationBar)
     }
 }
 
@@ -4735,7 +4896,8 @@ extension Array {
 /// the last breadcrumb either way.
 struct CrashReportView: View {
     @State private var report: String?
-    @State private var breadcrumb: String?
+    @State private var sessionLog: String?
+    @Environment(\.dismiss) private var dismiss
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
@@ -4743,33 +4905,34 @@ struct CrashReportView: View {
                     .font(.largeTitle.bold())
                 Text(L.t("crashReportHint"))
                     .foregroundColor(.secondary)
-                if let breadcrumb {
-                    Text(breadcrumb)
-                        .font(.system(.callout, design: .monospaced))
-                        .foregroundColor(.secondary)
-                }
+                // Always a focusable back button: with no
+                // report this page previously had nothing
+                // focusable, focus sat on the tab bar, and
+                // Menu suspended the app instead of popping.
+                Button(L.t("back")) { dismiss() }
                 if let report {
-                    // Focusable chunks so the remote can
-                    // scroll a long backtrace.
-                    ForEach(Array(report
-                        .components(separatedBy: "\n")
-                        .chunked(into: 12).enumerated()),
-                        id: \.offset) { _, lines in
-                        Text(lines.joined(separator: "\n"))
-                            .font(.system(.callout,
-                                          design: .monospaced))
-                            .focusable()
-                    }
+                    chunks(report)
+                } else {
+                    Text(L.t("crashReportNone"))
+                        .foregroundColor(.secondary)
+                        .focusable()
+                }
+                if let sessionLog {
+                    // Recent sessions' breadcrumbs (kept
+                    // across launches, newest last), so the
+                    // trail before an exit is still here
+                    // after relaunching.
+                    chunks(sessionLog)
+                }
+                if report != nil || sessionLog != nil {
                     Button(role: .destructive) {
-                        CrashReporter.clearReport()
-                        self.report = nil
+                        CrashReporter.clearAll()
+                        report = nil
+                        sessionLog = nil
                     } label: {
                         Label(L.t("crashReportDismiss"),
                               systemImage: "trash")
                     }
-                } else {
-                    Text(L.t("crashReportNone"))
-                        .foregroundColor(.secondary)
                 }
             }
             .padding(48)
@@ -4777,9 +4940,22 @@ struct CrashReportView: View {
         }
         .opaquePage()
         .toolbar(.hidden, for: .navigationBar)
+        .onExitCommand { dismiss() }
         .onAppear {
             report = CrashReporter.pendingReport()
-            breadcrumb = CrashReporter.lastBreadcrumb()
+            sessionLog = CrashReporter.sessionLog()
+        }
+    }
+    /// Focusable chunks so the remote can scroll long text.
+    @ViewBuilder
+    private func chunks(_ text: String) -> some View {
+        ForEach(Array(text
+            .components(separatedBy: "\n")
+            .chunked(into: 12).enumerated()),
+            id: \.offset) { _, lines in
+            Text(lines.joined(separator: "\n"))
+                .font(.system(.callout, design: .monospaced))
+                .focusable()
         }
     }
 }
@@ -4995,11 +5171,16 @@ struct ContentView: View {
     @ObservedObject private var bangumi = BangumiSync.shared
     @State private var selectedTab = 0
     @State private var crashReport: String?
+    @State private var showExitWarning = false
     var body: some View {
-        // No exit handler here: Menu must pop one navigation
-        // level at a time on every page, and the download
-        // exit warning appears only at the home tab root
-        // (RootExitWarning, attached to RecommendView only).
+        // Exit handler on the TabView itself: when focus is
+        // on the top tab bar (page below has nothing
+        // focusable, or focus restoration after the player
+        // landed nowhere), Menu never reaches any page's
+        // onExitCommand and the system would suspend the
+        // app from any level. This handler pops one level
+        // instead; only the home root may exit. When focus
+        // is inside a page, that page's nearer handler wins.
         // Deliberately no .id(store.language): that rebuilt
         // the whole TabView on every language change, resetting
         // the selected tab and focus and flashing covers back
@@ -5023,6 +5204,23 @@ struct ContentView: View {
                 .tag(4)
         }
         .background(Color.black.ignoresSafeArea())
+        .onExitCommand {
+            _ = ExitRouter.shared.handle(
+                tab: selectedTab,
+                uploadsActive: uploads.activeCount > 0) {
+                showExitWarning = true
+            }
+        }
+        .confirmationDialog(L.t("exitInterruptTitle"),
+                            isPresented: $showExitWarning,
+                            titleVisibility: .visible) {
+            Button(L.t("exitAnyway"), role: .destructive) {
+                RootExitWarning.suspendApp()
+            }
+            Button(L.t("stayHere"), role: .cancel) {}
+        } message: {
+            Text(L.t("exitInterruptMessage"))
+        }
         .environmentObject(store)
         .environmentObject(uploads)
         .task {
@@ -5039,6 +5237,7 @@ struct ContentView: View {
                 .environmentObject(store)
         }
         .onAppear {
+            ExitRouter.shared.goHome = { selectedTab = 0 }
             // Previous run crashed: show what was captured
             // (signal/exception, breadcrumb, backtrace) so it
             // can be photographed and reported.
