@@ -3405,6 +3405,7 @@ final class SuzuhanaPlayerViewController: AVPlayerViewController,
             cancelBoostPending()
             boostTouchActive = true
             onBoostStart?()
+            suppressControlsForBoost()
         case .changed:
             // A real swipe (focus / scrub) ends the boost;
             // small resting drift does not.
@@ -3435,7 +3436,34 @@ final class SuzuhanaPlayerViewController: AVPlayerViewController,
         if boostTouchActive {
             boostTouchActive = false
             onBoostEnd?()
+            restoreControlsAfterBoost()
         }
+    }
+    /// The resting finger itself wakes AVKit's transport bar,
+    /// so during touch-boost the floating UI (progress bar /
+    /// transport row / title overlay) floated up over the
+    /// video. Suppress playback controls for the whole boost;
+    /// only the top boost-rate capsule (a separate SwiftUI
+    /// overlay, not tied to controlsVisible) stays.
+    private func suppressControlsForBoost() {
+        hideTimer?.invalidate()
+        hideTimer = nil
+        showsPlaybackControls = false
+        controlsVisible = false
+    }
+    private func restoreControlsAfterBoost() {
+        // Re-enabling shows the bar again; mirror that and
+        // restart the auto-hide so Menu behaviour stays in
+        // sync (first Menu hides, second exits). Skipped
+        // while tearing down / disappearing, where reviving
+        // controls on a dying player is pointless.
+        guard viewIfLoaded?.window != nil,
+              presentedViewController == nil else {
+            showsPlaybackControls = true
+            return
+        }
+        showsPlaybackControls = true
+        noteInteraction()
     }
     private(set) var controlsVisible = true {
         didSet {
@@ -3555,6 +3583,7 @@ final class SuzuhanaPlayerViewController: AVPlayerViewController,
                   self.player?.rate ?? 0 > 0 else { return }
             self.boostTouchActive = true
             self.onBoostStart?()
+            self.suppressControlsForBoost()
         }
         boostPending = work
         DispatchQueue.main.asyncAfter(
