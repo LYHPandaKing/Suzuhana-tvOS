@@ -608,8 +608,6 @@ extension DanmakuSettings {
 
 // MARK: - App store (catalogue, favourites, history, settings)
 
-@MainActor
-
 /// User-selectable accent theme. Pink (the Suzuhana chick
 /// pink) is the default; green stays available. The choice
 /// persists and every accent / selected / checkmark /
@@ -644,6 +642,7 @@ extension Color {
     nonisolated static var theme: Color { ThemeColor.current.color }
 }
 
+@MainActor
 final class AppStore: ObservableObject {
     @Published var days: [CalendarDay] = []
     @Published var seasonItems: [BangumiItem] = []
