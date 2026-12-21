@@ -2287,7 +2287,6 @@ struct OpaquePage: ViewModifier {
         ZStack {
             Color.black.ignoresSafeArea()
             content
-                .scrollContentBackground(.hidden)
         }
     }
 }
@@ -4852,6 +4851,7 @@ struct MyView: View {
                                  value: "\(store.favourites.count)")
                     }
                     .disabled(store.favourites.isEmpty)
+                }
                 }
                 .padding(.horizontal, 80)
                 .padding(.vertical, 40)
